@@ -1710,6 +1710,11 @@ pub const runtime_schema = [_][]const u8{
     // sesión MCP que la pidió ("" = cabina o fila anterior). Persistirlo hace
     // que la propiedad sobreviva a reiniciar el proceso devagents-mcp.
     \\ALTER TABLE approvals ADD COLUMN origin TEXT NOT NULL DEFAULT ''
+    ,
+    // V53: id de la tarea del plan ("t1", "t2"…) que originó la
+    // fila. Sin él la autoría por línea (artifact_line_authorship) no puede
+    // resolver tasks.id desde el task_id que viaja en los eventos.
+    \\ALTER TABLE tasks ADD COLUMN plan_task_id TEXT
 };
 
 /// Esquema de catalog.db (proveedores, claves y modelos).

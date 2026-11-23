@@ -1161,15 +1161,61 @@ pub fn resolveAllowedExeExt(allocator: std.mem.Allocator, base: []const u8, ext:
     // Defensa en profundidad: saca el cwd del orden de búsqueda por defecto del proceso.
     _ = SetSearchPathMode(BASE_SEARCH_PATH_ENABLE_SAFE_SEARCHMODE | BASE_SEARCH_PATH_PERMANENT);
 
-    const name_z = allocator.dupeZ(u8, base) catch return error.OutOfMemory;
-    defer allocator.free(name_z);
-
     // PATH del proceso. EXPLÍCITO ⇒ SearchPathA NO incluye el directorio actual.
     const path_env = getEnvAlloc(allocator, "PATH") catch return error.ExeNotResolved;
     defer allocator.free(path_env);
 
+    return resolveAllowedExeFromPath(allocator, base, ext, path_env);
+}
+
+/// `true` si `dir` es la carpeta de alias de aplicaciones de Microsoft Store
+/// (`...\Microsoft\WindowsApps`), comparando sin distinguir mayúsculas y
+/// aceptando `\` o `/` como separador.
+fn isStoreAppsDir(dir: []const u8) bool {
+    var end = dir.len;
+    while (end > 0 and (dir[end - 1] == '\\' or dir[end - 1] == '/')) end -= 1;
+    const needle = "microsoft\\windowsapps";
+    if (end < needle.len) return false;
+    const tail = dir[end - needle.len .. end];
+    for (tail, needle) |c, n| {
+        const lc = std.ascii.toLower(c);
+        const ln = std.ascii.toLower(n);
+        if (lc == ln or (lc == '/' and ln == '\\')) continue;
+        return false;
+    }
+    return true;
+}
+
+/// U3-a: los alias de Store (`...\Microsoft\WindowsApps\python.exe` y compañía)
+/// son puntos de reanálisis de 0 bytes que lanzan apps MSIX fuera del Job Object
+/// —la gobernanza de procesos no los alcanza— o abren la tienda si la app no está
+/// instalada. Se quitan del PATH de resolución: un exe allowlistado debe ser un
+/// binario real. Fail-closed: si no queda ningún directorio, la resolución falla.
+fn filterStoreAppsPath(a: std.mem.Allocator, path: [:0]const u8) error{OutOfMemory}![:0]u8 {
+    var out = std.ArrayList(u8).empty;
+    defer out.deinit(a);
+    var first = true;
+    var it = std.mem.splitScalar(u8, path, ';');
+    while (it.next()) |dir| {
+        if (dir.len == 0 or isStoreAppsDir(dir)) continue;
+        if (!first) try out.append(a, ';');
+        first = false;
+        try out.appendSlice(a, dir);
+    }
+    return try out.toOwnedSliceSentinel(a, 0);
+}
+
+/// Resolución sobre un PATH dado ya filtrado de alias de Store; separada para
+/// poder probarla con un PATH artificial sin tocar el entorno del proceso.
+fn resolveAllowedExeFromPath(allocator: std.mem.Allocator, base: []const u8, ext: [:0]const u8, path_env: [:0]const u8) ExecutorError![:0]u8 {
+    const safe_path = filterStoreAppsPath(allocator, path_env) catch return error.OutOfMemory;
+    defer allocator.free(safe_path);
+
+    const name_z = allocator.dupeZ(u8, base) catch return error.OutOfMemory;
+    defer allocator.free(name_z);
+
     var buf: [32768]u8 = undefined;
-    const n = SearchPathA(path_env.ptr, name_z.ptr, ext.ptr, buf.len, &buf, null);
+    const n = SearchPathA(safe_path.ptr, name_z.ptr, ext.ptr, buf.len, &buf, null);
     if (n == 0 or n >= buf.len) return error.ExeNotResolved;
     const resolved = buf[0..n];
 
@@ -3183,4 +3229,35 @@ test "T9 POSIX executor: fixed path, filtered environment, timeout and partial c
     const fixed = try oemAUtf8(a, "ok\xff");
     defer a.free(fixed);
     try std.testing.expectEqualStrings("ok\u{FFFD}", fixed);
+}
+
+test "U3-a: la resolucion de exe allowlistado salta los alias de Microsoft Store" {
+    if (builtin.os.tag != .windows) return @import("platform.zig").skip("SearchPathA: solo Windows");
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(root);
+    const store_dir = try std.fs.path.join(a, &.{ root, "tienda", "Microsoft", "WindowsApps" });
+    defer a.free(store_dir);
+    const real_dir = try std.fs.path.join(a, &.{ root, "python-real" });
+    defer a.free(real_dir);
+    try tmp.dir.createDirPath(io, "tienda/Microsoft/WindowsApps");
+    try tmp.dir.createDirPath(io, "python-real");
+    try tmp.dir.writeFile(io, .{ .sub_path = "tienda/Microsoft/WindowsApps/python.exe", .data = "alias" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "python-real/python.exe", .data = "real" });
+    // El alias de Store va PRIMERO en el PATH: sin el filtro ganaria la resolucion.
+    const path_str = try std.fmt.allocPrint(a, "{s};{s}", .{ store_dir, real_dir });
+    defer a.free(path_str);
+    const path_z = try a.dupeZ(u8, path_str);
+    defer a.free(path_z);
+    const resolved = try resolveAllowedExeFromPath(a, "python", ".exe", path_z);
+    defer a.free(resolved);
+    try std.testing.expect(std.mem.indexOf(u8, resolved, "python-real") != null);
+    try std.testing.expect(std.mem.indexOf(u8, resolved, "WindowsApps") == null);
+    // Y el filtro conserva el resto de directorios, incluidas mayusculas mezcladas.
+    const filtered = try filterStoreAppsPath(a, "C:\\Windows;C:\\Workspace\\X\\AppData\\Local\\Microsoft\\WindowsApps\\;D:\\Python");
+    defer a.free(filtered);
+    try std.testing.expectEqualStrings("C:\\Windows;D:\\Python", filtered);
 }

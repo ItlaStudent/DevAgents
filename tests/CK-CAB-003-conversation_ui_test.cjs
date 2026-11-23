@@ -612,21 +612,27 @@ module.exports = async function cab003ConversationUi() {
           { id: 2, ts: 2, source: 'superagente', kind: 'approval_needed', payload: { approval_id: 41, tool: 'run_command', reason: 'Aprobar este comando exacto: git mv a b' } },
         ];
         P.setPhase('running'); P.renderBody();
-        const card = document.querySelector('[data-thread-approval="41"]');
-        const before = { card: !!card, approve: !!document.querySelector('[data-thread-approve="41"]'), reject: !!document.querySelector('[data-thread-reject="41"]') };
-        document.querySelector('[data-thread-approve="41"]').click();
+        // 23-nov (decisión de producto): la aprobación se contesta en la capa sobre el chat
+        // (U5) y el hilo NO la repite con otros botones.
+        const ap = '#approval-overlay [data-u5="approve"][data-u5-id="41"]';
+        const before = { card: !!document.querySelector('#approval-overlay .approval-overlay'), approve: !!document.querySelector(ap), reject: !!document.querySelector('#approval-overlay [data-u5="reject"][data-u5-id="41"]'), duplicada: !!document.querySelector('[data-thread-approval], [data-thread-approve]') };
+        document.querySelector(ap).click();
         await waitFor(() => m.log.resolved.length === 1);
-        await waitFor(() => document.querySelector('[data-thread-approve="41"]')?.disabled === true);
-        const busy = { disabled: document.querySelector('[data-thread-approve="41"]')?.disabled === true };
+        await waitFor(() => document.querySelector(ap)?.disabled === true);
+        const busy = { disabled: document.querySelector(ap)?.disabled === true };
         P.events.push({ id: 3, ts: 3, source: 'core', kind: 'approval_resolved', payload: { approval_id: 41, approved: true } });
         P.renderBody();
-        const after = { card: !!document.querySelector('[data-thread-approval="41"]') };
+        const after = { card: !!document.querySelector(ap) };
+        // 23-nov: el comando a aprobar se lee como en una terminal, no como JSON.
+        const legible = P.constructor.detalleLegible('Aprobar este comando exacto: {"exe":"powershell","args":["-Command","Start-Process notepad.exe"],"cwd":"C:/tmp/p"}');
         P.newConversation();
-        return { before, busy, after, resolved: m.log.resolved };
+        return { before, busy, after, resolved: m.log.resolved, legible };
       })()`);
-      check('CK-PUB-011: la tarjeta de aprobación del hilo trae Aprobar y Rechazar', r.before.card && r.before.approve && r.before.reject, r);
-      check('CK-PUB-011: Aprobar en el hilo resuelve esa solicitud y desactiva los botones', JSON.stringify(r.resolved) === '[[41,true]]' && r.busy.disabled, r);
-      check('CK-PUB-011: resuelta en el motor, la tarjeta sale del hilo', !r.after.card, r);
+      check('CK-PUB-011: la capa de aprobación trae Aprobar y Rechazar', r.before.card && r.before.approve && r.before.reject, r);
+      check('23-nov: la aprobación no se repite en el hilo con otros botones', !r.before.duplicada, r);
+      check('CK-PUB-011: Aprobar en la capa resuelve esa solicitud y desactiva los botones', JSON.stringify(r.resolved) === '[[41,true]]' && r.busy.disabled, r);
+      check('CK-PUB-011: resuelta en el motor, la aprobación sale de la capa', !r.after.card, r);
+      check('23-nov: la capa muestra el comando legible y la carpeta aparte, sin JSON', r.legible.includes('powershell -Command "Start-Process notepad.exe"') && r.legible.includes('En: C:/tmp/p') && !r.legible.includes('{"exe"'), r.legible);
     });
 
     // ---- P1-4 (11-nov): la madre no ofrece «Reintentar» si ninguna hija sin auditar conserva su copia ----

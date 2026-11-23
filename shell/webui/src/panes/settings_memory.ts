@@ -16,11 +16,12 @@ import {
   CliAccountsState,
 } from '../bridge/core_api';
 import { icons } from '../design/icons';
-import { updatePermissionBadge, formatEngineVersion } from '../layout/layout';
+import { updatePermissionBadge, formatEngineVersion, LAYOUT_IDS } from '../layout/layout';
 import { bindableCommands, comboFromEvent, effectiveShortcut, isAssignable, isCustomized, resetShortcut, setShortcut } from '../app/keybindings';
 import { getLang, setLang } from '../i18n/i18n';
 import { UpdateController, sharedUpdateController } from '../components/update_view';
 import { raiseAlert, clearAlert } from '../design/alerts';
+import { confirmModal, promptModal } from '../design/modal';
 
 /**
  * Panel de Configuración.
@@ -788,11 +789,11 @@ export class UnifiedSettingsPanel {
         </button>
         <form id="form-add-provider" class="col" style="gap:10px;margin-top:10px;${this.addProviderOpen ? '' : 'display:none'}">
           <div class="field">
-            <label class="field__label">Nombre</label>
+            <label class="field__label" for="np-name">Nombre</label>
             <input class="input" id="np-name" placeholder="mi_proveedor" />
           </div>
           <div class="field">
-            <label class="field__label">Estilo de API</label>
+            <label class="field__label" for="np-style">Estilo de API</label>
             <select class="select" id="np-style">
               <option value="openai">openai</option>
               <option value="anthropic">anthropic</option>
@@ -801,7 +802,7 @@ export class UnifiedSettingsPanel {
             </select>
           </div>
           <div class="field">
-            <label class="field__label">URL base</label>
+            <label class="field__label" for="np-url">URL base</label>
             <input class="input" id="np-url" placeholder="https://api.miproveedor.com" />
           </div>
           <div class="row" style="justify-content:space-between;align-items:center">
@@ -835,16 +836,16 @@ export class UnifiedSettingsPanel {
           </div>
           <form id="form-add-key" class="col" style="gap:10px;margin-top:10px">
             <div class="field">
-              <label class="field__label">Proveedor</label>
+              <label class="field__label" for="key-provider">Proveedor</label>
               <select class="select" id="key-provider">${providerOptions || '<option value="">Sin proveedores</option>'}</select>
             </div>
             <div class="field">
-              <label class="field__label">Etiqueta de la cuenta</label>
+              <label class="field__label" for="key-label">Etiqueta de la cuenta</label>
               <input class="input" id="key-label" placeholder="GEMINI_01" value="${escapeAttribute(suggested)}" />
               <span class="field__hint">Etiqueta libre sugerida automáticamente a partir de las claves existentes; cámbiala si prefieres otra.</span>
             </div>
             <div class="field">
-              <label class="field__label">Clave API</label>
+              <label class="field__label" for="key-value">Clave API</label>
               <input class="input" type="password" id="key-value" placeholder="sk-..." autocomplete="off" />
             </div>
             <div class="row" style="justify-content:space-between;align-items:center">
@@ -924,7 +925,9 @@ export class UnifiedSettingsPanel {
         const label = btn.dataset.label || '';
         const curPriority = btn.dataset.priority || '0';
         const curQuota = btn.dataset.quota || '0';
-        const prStr = window.prompt(`Prioridad de "${label}" (mayor = se intenta antes). Actual: ${curPriority}`, curPriority);
+        // WebView2 desactiva window.prompt (devuelve null sin mostrar nada):
+        // con él este botón no hacía nada. Ver design/modal.ts.
+        const prStr = await promptModal({ title: `Prioridad de «${label}»`, label: 'Mayor número = se intenta antes.', initial: curPriority });
         if (prStr === null) return;
         const priority = parseInt(prStr, 10);
         if (isNaN(priority) || priority < 0) {
@@ -933,7 +936,7 @@ export class UnifiedSettingsPanel {
           this.bindProvidersEvents(body);
           return;
         }
-        const qStr = window.prompt(`Cuota máxima de "${label}" por ventana (0 = sin tope). Actual: ${curQuota}`, curQuota);
+        const qStr = await promptModal({ title: `Cuota máxima de «${label}»`, label: 'Llamadas por ventana; 0 = sin tope.', initial: curQuota });
         if (qStr === null) return;
         const quotaLimit = parseInt(qStr, 10);
         if (isNaN(quotaLimit) || quotaLimit < 0) {
@@ -960,6 +963,15 @@ export class UnifiedSettingsPanel {
         if (!this.core) return;
         const provider = btn.dataset.provider || '';
         const label = btn.dataset.label || '';
+        // Un clic en el icono borraba la clave sin preguntar (la batería del
+        // 23-nov se llevó así las tres claves de la copia).
+        const ok = await confirmModal({
+          title: `¿Eliminar la clave «${label}»?`,
+          paragraphs: [`Se borra de este equipo la clave de ${provider}. Para volver a usarla tendrás que pegarla otra vez.`],
+          confirmLabel: 'Eliminar clave',
+          danger: true,
+        });
+        if (!ok) return;
         try {
           await this.core.removeKey(provider, label);
           this.keyFormMsg = { type: 'ok', text: `Clave "${label}" eliminada.` };
@@ -1919,7 +1931,11 @@ export class UnifiedSettingsPanel {
     // markdown, no en listas. La primera versión de este panel solo miraba
     // sessions/findings/lessons y habría anunciado "memoria vacía" teniendo
     // 875 observaciones guardadas.
-    const resultText = typeof ctx.result === 'string' ? ctx.result : '';
+    // Sin memorias, Engram contesta en inglés («No previous session memories
+    // found.»): eso no es contenido, es su estado vacío, y se pintaba tal cual
+    // en la interfaz en español (23-nov). Se trata como memoria vacía.
+    const rawResult = typeof ctx.result === 'string' ? ctx.result.trim() : '';
+    const resultText = /^no previous session memories found\.?$/i.test(rawResult) ? '' : rawResult;
     const note = typeof ctx.note === 'string' ? ctx.note : '';
     const projectPath = typeof ctx.project_path === 'string' ? ctx.project_path : '';
     const projectName = typeof ctx.project === 'string' ? ctx.project : 'default';
@@ -2036,8 +2052,17 @@ export class UnifiedSettingsPanel {
       if (!this.core || !label) return;
       void done(this.core.addCliAccount(cli, label), 'Cuenta creada. Pulsa «Iniciar sesión» para entrar con ella.');
     }));
-    body.querySelectorAll<HTMLButtonElement>('.acc-remove').forEach((btn) => btn.addEventListener('click', () => {
-      if (!this.core || !confirm('¿Quitar la cuenta y borrar su carpeta? Tendrás que volver a iniciar sesión si la añades otra vez.')) return;
+    body.querySelectorAll<HTMLButtonElement>('.acc-remove').forEach((btn) => btn.addEventListener('click', async () => {
+      if (!this.core) return;
+      // window.confirm está desactivado en WebView2 (devuelve false): con él
+      // ninguna cuenta se podía quitar.
+      const ok = await confirmModal({
+        title: '¿Quitar la cuenta?',
+        paragraphs: ['Se borra su carpeta. Tendrás que volver a iniciar sesión si la añades otra vez.'],
+        confirmLabel: 'Quitar cuenta',
+        danger: true,
+      });
+      if (!ok) return;
       void done(this.core.removeCliAccount(btn.dataset.id ?? ''), 'Cuenta quitada.');
     }));
     body.querySelectorAll<HTMLSelectElement>('.acc-select').forEach((sel) => sel.addEventListener('change', () => {
@@ -2110,7 +2135,7 @@ export class UnifiedSettingsPanel {
     const cfg = loadHooksFromStorage();
     const field = (id: string, label: string, hint: string, value: string, ph: string): string => `
       <div class="field" style="margin-top:12px">
-        <span class="field__label">${esc(label)}</span>
+        <label class="field__label" for="${id}">${esc(label)}</label>
         <span class="card__subtitle" style="margin-bottom:6px">${hint}</span>
         <input class="input mono" id="${id}" value="${escapeAttribute(value)}" placeholder="${escapeAttribute(ph)}" />
       </div>`;
@@ -2448,7 +2473,7 @@ export class UnifiedSettingsPanel {
     // flechas cambian entre las disponibles; tras repintar, el foco vuelve a
     // la tarjeta elegida para no perder la posición del teclado.
     const choose = (id: string | undefined): void => {
-      if (id !== 'A' && id !== 'B') return;
+      if (!id || !(LAYOUT_IDS as readonly string[]).includes(id)) return;
       document.dispatchEvent(new CustomEvent('devagents:set-layout', { detail: id }));
       this.renderAppearanceSection();
       body.querySelector<HTMLElement>(`.btn-layout[data-layout="${id}"]`)?.focus();
@@ -2674,7 +2699,7 @@ export class UnifiedSettingsPanel {
         <div class="card__title">${esc(a.display || a.cli)} <span class="settings-tag settings-tag--ok">detectado${a.version ? ' ' + esc(a.version) : ''}</span></div>
         <div class="card__subtitle">${esc(sessionText[a.session] ?? a.session)}${a.authenticode ? ' · ' + esc(({ trusted: 'firma verificada', not_trusted: 'firma sin verificar', unsigned: 'sin firma' } as Record<string, string>)[a.authenticode] ?? a.authenticode) : ''}${a.session_reason ? ' · ' + esc(a.session_reason) : ''}</div>
         ${row('Activo en DevAgents', 'Apagado no se desinstala: deja de salir en Modelo y en Colmena y DevAgents no lo usa en Automático.', `<input type="checkbox" class="sw agent-active" data-cli="${id}" ${active ? 'checked' : ''} aria-label="Activo en DevAgents: ${escapeAttribute(a.display || a.cli)}" />`)}
-        ${row('Ruta del ejecutable', 'Vacía = versión más reciente detectada.', `<input class="input agent-path" id="agent-path-${id}" aria-label="Ruta del ejecutable de ${escapeAttribute(a.display || a.cli)}" placeholder="Automática" value="${escapeAttribute(paths[cli] ?? '')}" /><button class="btn agent-path-apply" data-cli="${id}" type="button">Aplicar</button>`)}
+        ${row('Ruta del ejecutable', 'Vacía = versión más reciente detectada.', `<input class="input agent-path" id="agent-path-${id}" aria-label="Ruta del ejecutable de ${escapeAttribute(a.display || a.cli)}" placeholder="Automática" value="${escapeAttribute(paths[cli] ?? '')}" /><button class="btn agent-path-apply" data-cli="${id}" type="button" disabled title="Cambia la ruta para poder aplicarla">Aplicar</button>`)}
         ${a.exe ? `<div class="card__subtitle" style="margin-top:4px">En uso: <code>${esc(a.exe)}</code></div>` : ''}
         ${a.acl_orphan_note ? `<div class="card__subtitle agent-orphan" style="margin-top:4px">Permisos de la instalación: ${esc(a.acl_orphan_note)}</div>` : ''}
         ${(a.acl_appcontainer_writers ?? []).map((w) => `<div class="card__subtitle agent-acl-writer" style="margin-top:4px">Permisos de la instalación: ${w.app ? `la app «${esc(w.app)}»` : 'una app ya desinstalada'} (<code>${esc(w.sid)}</code>) puede modificarla. Se acepta porque es una sola aplicación y no otro usuario; «Comprobar equipo», en Ayuda, explica cómo quitar ese permiso.</div>`).join('')}
@@ -2717,15 +2742,27 @@ export class UnifiedSettingsPanel {
       try { await core.refreshExternalAgents(); await this.renderAgentsSection(); }
       catch (e) { msg('agents-msg', 'No se pudo volver a detectar: ' + errText(e), false); }
     });
+    // 23-nov (batería, visto en pantalla): «Aplicar» sin haber cambiado nada
+    // pedía un permiso NATIVO de la cabina («Rutas: {}») para guardar lo mismo.
+    // El botón solo se activa cuando la ruta escrita difiere de la guardada.
+    body.querySelectorAll<HTMLInputElement>('.agent-path').forEach((input) => {
+      input.addEventListener('input', () => {
+        const cli = input.id.replace(/^agent-path-/, '');
+        const btn = body.querySelector<HTMLButtonElement>(`.agent-path-apply[data-cli="${cli}"]`);
+        if (btn) btn.disabled = input.value.trim() === (paths[cli] ?? '');
+      });
+    });
     body.querySelectorAll<HTMLButtonElement>('.agent-path-apply').forEach((btn) => {
       btn.addEventListener('click', async () => {
         const cli = btn.dataset.cli || '';
         const value = body.querySelector<HTMLInputElement>(`#agent-path-${cli}`)?.value.trim() ?? '';
+        if (value === (paths[cli] ?? '')) { btn.disabled = true; return; }
         try {
           const next = { ...paths, [cli]: value };
           if (!value) delete next[cli];
           await core.setExternalPaths(next);
           paths = next;
+          btn.disabled = true;
           msg(`agent-msg-${cli}`, value ? 'Ruta aplicada.' : 'Vuelve a la versión más reciente.', true);
         } catch (e) { msg(`agent-msg-${cli}`, 'No se pudo aplicar la ruta: ' + errText(e), false); }
       });

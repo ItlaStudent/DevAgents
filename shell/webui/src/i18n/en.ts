@@ -6,6 +6,13 @@
  * No incluye contenido del usuario (títulos de sesión, mensajes, respuestas).
  */
 export const EN_EXACT: Record<string, string> = {
+  'No se pudo guardar si el recuadro de actividad queda abierto.': 'Could not save whether the activity box stays open.',
+  'Eliminar clave': 'Delete key',
+  '¿Quitar la cuenta?': 'Remove the account?',
+  'Se borra su carpeta. Tendrás que volver a iniciar sesión si la añades otra vez.': 'Its folder is deleted. You will have to sign in again if you add it back.',
+  'Quitar cuenta': 'Remove account',
+  'Mayor número = se intenta antes.': 'Higher number = tried first.',
+  'Llamadas por ventana; 0 = sin tope.': 'Calls per window; 0 = no limit.',
   '1 = sin replanificar. Cada paso extra observa, replanifica y gasta modelo.': '1 = no replanning. Each extra step observes, replans and spends model calls.',
   '1. Elige con qué IA trabajar': '1. Choose which AI to work with',
   '; las tools de lectura funcionan sin él.': '; read-only tools work without it.',
@@ -703,6 +710,7 @@ export const EN_EXACT: Record<string, string> = {
   'AUDITORÍA': 'AUDIT',
   'Búsqueda web': 'Web search',
   'En curso': 'In progress',
+  'Esperando tu aprobación': 'Waiting for your approval',
   'Esta orden no construyó mapa del repositorio.': 'This order did not build a repository map.',
   'La instrucción del usuario, sus adjuntos y los modos con que se lanzó la orden.': 'The user instruction, its attachments and the modes the order was launched with.',
   'La orden empezó a ejecutarse.': 'The order started running.',
@@ -878,6 +886,15 @@ export const EN_EXACT: Record<string, string> = {
   'Clave API': 'API key',
   'Guardar clave': 'Save key',
   'Multi-cuenta: puedes registrar varias claves para el mismo proveedor usando etiquetas distintas (por ejemplo GEMINI_01, GEMINI_02). El motor rota automáticamente entre ellas cuando una recibe un error 429.': 'Multi-account: you can register several keys for the same provider using different labels (for example GEMINI_01, GEMINI_02). The engine rotates between them automatically when one gets a 429 error.',
+  'Aprobar': 'Approve',
+  'Rechazar': 'Reject',
+  'Hace falta tu aprobación': 'Approval needed',
+  'Una aprobación te espera': 'One approval is waiting for you',
+  '1 aprobación pendiente — Revisar': '1 approval pending — Review',
+  'Minimizar (Esc)': 'Minimize (Esc)',
+  'Permite esta acción una vez': 'Allow this action once',
+  'No la ejecuta; el agente recibe el rechazo': 'Does not run it; the agent receives the rejection',
+  'Personalización': 'Customizations',
 };
 
 /** Patrones para textos con números o nombres: [expresión, reemplazo]. */
@@ -936,6 +953,8 @@ export const EN_PATTERNS: Array<[RegExp, string | ((substring: string, ...groups
   [/^Plan de (\d+) tareas?$/, 'Plan with $1 task(s)'],
   [/^Lo que hizo el agente \(orden #(\d+)\)$/, 'What the agent did (order #$1)'],
   [/^Trabajando · (.+)$/, 'Working · $1'],
+  [/^Esperando tu aprobación desde hace (.+)$/, 'Waiting for your approval for $1'],
+  [/^Esperando tu aprobación · (.+)$/, 'Waiting for your approval · $1'],
   [/^Probando con (.+)\.$/, 'Trying $1.'],
   [/^En uso: (.+)$/, 'In use: $1'],
   [/^Se encontró también (.+), descartada: (.+)$/, 'Also found $1, discarded: $2'],
@@ -1052,5 +1071,7 @@ export const EN_PATTERNS: Array<[RegExp, string | ((substring: string, ...groups
   [/^Verificación semántica ejecutada$/, 'Semantic verification ran'],
   [/^pass Sin ejecutar$/, 'pass Not executed'],
   [/^Ejecutó (\d+) tareas? · usó (\d+) herramientas? · probó (\d+) proveedor(?:es)? · escribió (\d+) archivos? · auditó (\d+) tareas? · (.+)$/, 'Ran $1 task(s) · used $2 tool(s) · tried $3 provider(s) · wrote $4 file(s) · audited $5 task(s) · $6'],
+  [/^(\d+) aprobaciones te esperan$/, '$1 approvals are waiting for you'],
+  [/^(\d+) aprobaciones pendientes — Revisar$/, '$1 approvals pending — Review'],
 ];
 

@@ -1040,6 +1040,42 @@ export class CoreApi {
     return this.call('core.approvals.resolveScoped', { approvalId, approved, scope });
   }
 
+  // --- Notas humanas sobre el diff --------------------
+  /** Notas abiertas/enviadas de una tarea (orderId/taskId del motor). */
+  reviewNotesList(orderId: number, taskId: number): Promise<unknown[]> {
+    return this.call<unknown[]>('core.review.notes.list', { orderId, taskId }).then((r) => r || []);
+  }
+  /**
+   * Envío en lote: una transacción en el motor; una nota inválida revierte
+   * el lote entero. notesJson es el array JSON serializado como string.
+   */
+  reviewNotesSubmit(orderId: number, taskId: number, notes: unknown[]): Promise<unknown> {
+    return this.call('core.review.notes.submit', {
+      orderId,
+      taskId,
+      notesJson: JSON.stringify(notes),
+    });
+  }
+  /** Marca una línea del lado 'new' como editada por el humano. */
+  reviewMarkHuman(orderId: number, taskId: number, filePath: string, line: number): Promise<unknown> {
+    return this.call('core.review.markHuman', { orderId, taskId, filePath, line });
+  }
+  /** Rangos de autoría (ai/human) de un archivo y lado para el visor de diff. */
+  reviewAuthorship(orderId: number, taskId: number, filePath: string, side: 'old' | 'new'): Promise<unknown[]> {
+    return this.call<unknown[]>('core.review.authorship', { orderId, taskId, filePath, side }).then((r) => r || []);
+  }
+  /** Resuelve el rowid de tasks para el id de tarea del plan ("t1"…); 0 = sin fila. */
+  reviewTaskId(orderId: number, planTaskId: string): Promise<number> {
+    return this.call<{ taskId: number }>('core.review.taskId', { orderId, planTaskId }).then((r) => r?.taskId ?? 0);
+  }
+  /** Contenido de un artefacto del worktree de la orden (lectura confinada en el motor). */
+  reviewFileRead(orderId: number, filePath: string): Promise<{
+    path: string; content: string; bytes: number; too_large: boolean;
+    line_hashes: string[]; context_hashes: string[];
+  }> {
+    return this.call('core.review.fileRead', { orderId, filePath });
+  }
+
   // --- Aprendizaje del router ---------------------------------------------
   /** Puntuación por modelo y tipo de tarea: la tierlist que el motor ya calcula. */
   modelScores(): Promise<unknown[]> {

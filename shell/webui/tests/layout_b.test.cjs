@@ -66,7 +66,7 @@ module.exports = async function layoutB() {
       }
     }
     const ts = require('../node_modules/typescript');
-    const files = { layout: 'src/layout/layout.ts', icons: 'src/design/icons.ts', style: 'src/design/stylesheet.ts', tokens: 'src/design/tokens.ts', html: 'src/design/html.ts', router: 'src/app/view_router.ts', sg: 'src/session_groups.ts', sl: 'src/design/status_labels.ts' };
+    const files = { layout: 'src/layout/layout.ts', icons: 'src/design/icons.ts', style: 'src/design/stylesheet.ts', tokens: 'src/design/tokens.ts', html: 'src/design/html.ts', router: 'src/app/view_router.ts', sg: 'src/session_groups.ts', sl: 'src/design/status_labels.ts', en: 'src/i18n/en.ts', i18n: 'src/i18n/i18n.ts' };
     const sources = Object.fromEntries(Object.entries(files).map(([name, file]) => {
       const input = fs.readFileSync(path.join(__dirname, '..', file), 'utf8');
       const out = ts.transpileModule(input, { reportDiagnostics: true, compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2020 } });
@@ -94,6 +94,7 @@ module.exports = async function layoutB() {
       load('style').injectStylesheet();
       const layout=load('layout'); imports['../layout/layout']=layout;
       imports['../session_groups']=load('sg'); imports['../design/status_labels']=load('sl');
+      imports['./en']=load('en'); window.i18n=load('i18n');
       layout.renderLayout(document.body);
       window.layoutMod=layout;
       layout.initLayout();
@@ -179,7 +180,7 @@ module.exports = async function layoutB() {
     await click('sb-sec-agent'); await settle();
     s = await st();
     assert.deepEqual(s.open, ['explorer'], 'Cerrar Sesiones deja Archivos abierta');
-    assert.equal(s.savedOpen, '["explorer"]', 'Las secciones abiertas se recuerdan');
+    assert.deepEqual(JSON.parse(await evaluate(`localStorage.getItem('devagents.sections.v1')`)).secs, ['explorer'], 'Las secciones abiertas se recuerdan');
     assert.equal(await evaluate('document.activeElement && document.activeElement.id'), 'sb-sec-agent', 'El foco sigue en la cabecera pulsada');
     await click('sb-sec-agent'); await settle();
 
@@ -341,6 +342,68 @@ module.exports = async function layoutB() {
       window.router.show('agent'); window.router.showEditor(); window.router.show('agent');
       document.removeEventListener('devagents:view-changed', f); return v; })()`);
     assert.deepEqual(anuncios.slice(-2), ['explorer', 'agent'], 'Volver al chat tras abrir un archivo anuncia «agent» (las ventanas de la derecha reaparecen)');
+
+    // (o) U1 (22-nov): «Personalización» agrupa Búsqueda, Conectores MCP,
+    // Incidencias y Monitor en B; plegable por clic y teclado, estado
+    // guardado en devagents.sections.v1 y migración del valor viejo.
+    const grp = await evaluate(`(() => {
+      const g=document.querySelector('.sb-group[data-group="custom"]');
+      const body=document.getElementById('sb-grp-body-custom');
+      return {
+        existe: !!g && !!body,
+        etiqueta: g?.querySelector('.sb-group__toggle .sb-sec__label')?.textContent ?? '',
+        hijas: Array.from(body?.querySelectorAll('.sb-sec') ?? []).map(s=>s.dataset.view),
+        ids: ['sb-body-search','sb-body-mcp','sb-body-issues','sb-body-monitor'].every(id=>!!document.getElementById(id)),
+        expandido: document.getElementById('sb-grp-custom')?.getAttribute('aria-expanded'),
+      };
+    })()`);
+    assert.equal(grp.existe, true, 'Existe el grupo Personalización con su cuerpo');
+    assert.equal(grp.etiqueta, 'Personalización');
+    assert.deepEqual(grp.hijas, ['search','mcp','issues','monitor'], 'Las cuatro vistas dentro del grupo, en orden');
+    assert.equal(grp.ids, true, 'Los #sb-body-* de las hijas se conservan');
+    assert.equal(grp.expandido, 'true', 'El grupo nace desplegado (nada de lo abierto queda escondido)');
+    // Plegar por clic real: las hijas conservan su propio estado.
+    await click('sb-grp-custom'); await settle();
+    let g1 = await evaluate(`(() => ({ bodyHidden: document.getElementById('sb-grp-body-custom').hidden,
+      aria: document.getElementById('sb-grp-custom').getAttribute('aria-expanded'),
+      hijaMonitorHidden: document.getElementById('sb-body-monitor').hidden }))()`);
+    assert.equal(g1.bodyHidden, true, 'El clic pliega el grupo entero');
+    assert.equal(g1.aria, 'false');
+    assert.equal(g1.hijaMonitorHidden, false, 'La hija conserva su estado (sigue «abierta» dentro)');
+    const guardado = JSON.parse(await evaluate(`localStorage.getItem('devagents.sections.v1')`));
+    assert.equal(guardado.v, 2);
+    assert.equal(guardado.groups.custom, false, 'El estado del grupo se guarda en la misma clave');
+    assert.ok(Array.isArray(guardado.secs), 'Las secciones abiertas siguen en secs');
+    // Recarga simulada: se olvida el estado en memoria y se relee del storage.
+    await evaluate(`(() => { window.router.openSecs=null; window.router.groupOpen=new Map(); window.router.renderSections(true); })()`); await settle();
+    assert.equal(await evaluate(`document.getElementById('sb-grp-body-custom').hidden`), true, 'Tras recargar el grupo sigue plegado');
+    // Desplegar por teclado (Enter sobre el botón enfocado).
+    await evaluate(`document.getElementById('sb-grp-custom').focus()`);
+    await send('Input.dispatchKeyEvent', { type: 'keyDown', key: 'Enter', code: 'Enter', windowsVirtualKeyCode: 13, text: '\r' });
+    await send('Input.dispatchKeyEvent', { type: 'keyUp', key: 'Enter', code: 'Enter', windowsVirtualKeyCode: 13 });
+    await settle();
+    assert.equal(await evaluate(`document.getElementById('sb-grp-body-custom').hidden`), false, 'Enter despliega el grupo');
+    // Una hija dentro de un grupo plegado se abre igualmente (el grupo se abre).
+    await click('sb-grp-custom'); await settle();
+    await evaluate(`window.router.openSection('monitor')`); await settle();
+    assert.equal(await evaluate(`document.getElementById('sb-grp-body-custom').hidden`), false, 'Abrir una hija despliega su grupo');
+    assert.equal(await evaluate(`!document.getElementById('sb-body-monitor').hidden`), true, 'y la hija queda visible');
+    // Migración: el array viejo se lee y el grupo nace desplegado.
+    const mig = await evaluate(`(() => {
+      localStorage.setItem('devagents.sections.v1', JSON.stringify(['agent','monitor']));
+      const r=Object.create(Object.getPrototypeOf(window.router)); Object.assign(r, window.router);
+      r.openSecs=null; r.groupOpen=new Map();
+      const secs=r.openSet();
+      return { secs: Array.from(secs), custom: r.groupOpen.get('custom') };
+    })()`);
+    assert.deepEqual(mig.secs.sort(), ['agent','monitor'], 'El formato viejo migra conservando lo abierto');
+    assert.equal(mig.custom, true, 'y el grupo nace desplegado para no esconderlo');
+    await evaluate(`localStorage.removeItem('devagents.sections.v1')`);
+    // En inglés el grupo se llama «Customizations» (traductor en vivo, F3).
+    await evaluate(`window.i18n.setLang('en')`); await settle();
+    assert.equal(await evaluate(`document.querySelector('.sb-group__toggle .sb-sec__label').textContent`), 'Customizations', 'En inglés el grupo dice Customizations');
+    await evaluate(`window.i18n.setLang('es')`); await settle();
+    assert.equal(await evaluate(`document.querySelector('.sb-group__toggle .sb-sec__label').textContent`), 'Personalización', 'Y vuelve a Personalización en español');
 
     console.log('PASS CK-PUB-006c/e: B sin franja de iconos; botón arriba a la izquierda con vista flotante, fijar con clic y Ctrl+B; Sesiones arriba y el resto abajo; secciones independientes con sus botones; A elegible; C aplica la Unificada con el Centro de mando.');
   } finally {

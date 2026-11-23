@@ -13,10 +13,14 @@
  *   leve que nace del propio botón; al salir se vuelve a plegar (si se abrió
  *   con un clic, se queda abierta hasta pulsar fuera, Esc o la ×).
  * - Un FALLO no desaparece hasta que el usuario lo marca como leído
- *   («Entendido»). Un AVISO también se puede descartar, y además lo retira
- *   quien lo emitió en cuanto la condición deja de darse (`clearAlert`).
- * - Mismo `id` con el mismo texto no vuelve a molestar; si el texto cambia,
- *   la alerta vuelve a abrirse.
+ *   («Entendido») o pulsa el círculo del color, que equivale a «Entendido»
+ *   de todos los avisos de ese color. Un AVISO también se puede descartar, y
+ *   además lo retira quien lo emitió en cuanto la condición deja de darse
+ *   (`clearAlert`).
+ * - El dedup es por CONTENIDO (nivel + título + cuerpo), no solo por id: dos
+ *   emisores con el mismo texto comparten una sola alerta, que cuenta sus
+ *   repeticiones como ×N. Una alerta descartada no vuelve mientras su texto
+ *   sea el mismo; si el texto cambia, la alerta vuelve a abrirse.
  *
  * Estilos en línea con los tokens del tema (mismo criterio que notice.ts).
  */
@@ -41,6 +45,8 @@ export interface AlertSpec {
 interface AlertItem extends AlertSpec {
   signature: string;
   unread: boolean;
+  /** U6: veces que llegó esta misma alerta sin retirarse (se ve como ×N). */
+  repeats: number;
 }
 
 interface Group {
@@ -61,6 +67,17 @@ const items = new Map<string, AlertItem>();
 const groups = new Map<AlertLevel, Group>();
 /** Alertas descartadas por el usuario: no vuelven mientras el texto sea igual. */
 const dismissed = new Map<string, string>();
+/** U6: id emitido -> id canónico. Dos emisores con el mismo contenido
+ *  comparten una sola alerta; cada uno puede retirarla con su propio id. */
+const aliases = new Map<string, string>();
+
+function canonicalId(id: string): string {
+  return aliases.get(id) ?? id;
+}
+
+function dropAliasesTo(id: string): void {
+  for (const [alias, target] of aliases) if (target === id) aliases.delete(alias);
+}
 
 function colorFor(level: AlertLevel): string {
   return level === 'error' ? 'var(--danger)' : 'var(--warning)';
@@ -176,10 +193,17 @@ function buildGroup(level: AlertLevel): Group {
     setOpen(group, true);
   });
   el.addEventListener('mouseleave', () => { if (!group.pinned) scheduleCollapse(group, 500); });
+  // U6 (22-nov): el clic en el círculo equivale a «Entendido» de todos los
+  // avisos del color: se retiran y quedan descartados mientras su texto no
+  // cambie (dismissed frena que el sondeo los haga reaparecer).
   dot.addEventListener('click', (e) => {
     e.stopPropagation();
-    group.pinned = !group.pinned || group.el.dataset.open !== '1';
-    setOpen(group, group.pinned);
+    for (const it of levelItems(level)) {
+      dismissed.set(it.id, it.signature);
+      items.delete(it.id);
+      dropAliasesTo(it.id);
+    }
+    refreshGroup(level);
   });
   setOpen(group, false);
   return group;
@@ -194,7 +218,7 @@ function renderItem(it: AlertItem): HTMLElement {
   title.className = 'da-alert-title';
   title.style.cssText = 'font-weight:600';
   // textContent: los textos traen rutas y errores del motor sin sanear.
-  title.textContent = it.title;
+  title.textContent = it.repeats > 1 ? `${it.title} ×${it.repeats}` : it.title;
   row.appendChild(title);
   if (it.body) {
     const body = document.createElement('div');
@@ -287,20 +311,43 @@ function installGlobalHandlers(): void {
   });
 }
 
-/** Crea o actualiza una alerta. Mismo id y mismo texto: no hace nada. */
+/** Crea o actualiza una alerta. Mismo contenido visible: no se apila, se
+ *  cuenta como repetición (×N). U6: el dedup es por CONTENIDO (nivel+título+
+ *  cuerpo), no solo por id — dos ids con el mismo texto comparten alerta. */
 export function raiseAlert(spec: AlertSpec): void {
   if (typeof document === 'undefined' || typeof document.getElementById !== 'function') return;
   const signature = signatureOf(spec);
-  if (dismissed.get(spec.id) === signature) return;
+  const cid = canonicalId(spec.id);
+  // Descartada por el usuario con este mismo contenido (cualquier id): la
+  // condición sigue vigente y no debe reaparecer en cada sondeo.
+  for (const dsig of dismissed.values()) if (dsig === signature) return;
+  dismissed.delete(cid);
   dismissed.delete(spec.id);
   installGlobalHandlers();
-  const existing = items.get(spec.id);
+  const existing = items.get(cid);
   if (existing && existing.signature === signature) {
+    // El MISMO emisor refrescando su alerta (un sondeo, la comprobación de
+    // actualizaciones al arrancar) no es una repetición: sumar aquí pintaba
+    // «disponible ×2» y, con un sondeo, ×N creciente (23-nov, update_ui_test).
+    // Las repeticiones de verdad son el mismo contenido desde otro id (abajo)
+    // y los toasts de notice.ts, que cuentan cada envío fallido.
     existing.actions = spec.actions;
+    refreshGroup(existing.level);
+    return;
+  }
+  // Mismo contenido bajo otro id: se funde en la alerta ya visible.
+  const twin = [...items.values()].find((it) => it.signature === signature);
+  if (twin) {
+    aliases.set(cid, twin.id);
+    if (spec.id !== cid) aliases.set(spec.id, twin.id);
+    twin.repeats += 1;
+    twin.actions = spec.actions;
+    refreshGroup(twin.level);
     return;
   }
   const previousLevel = existing?.level;
-  items.set(spec.id, { ...spec, signature, unread: true });
+  items.set(cid, { ...spec, id: cid, signature, unread: true, repeats: 1 });
+  if (spec.id !== cid) aliases.set(spec.id, cid);
   if (previousLevel && previousLevel !== spec.level) refreshGroup(previousLevel);
   refreshGroup(spec.level);
   if (spec.startCollapsed) return;
@@ -310,10 +357,14 @@ export function raiseAlert(spec: AlertSpec): void {
   scheduleCollapse(group, ALERT_AUTO_COLLAPSE_MS);
 }
 
-/** Retira una alerta porque su condición ya no se da. */
+/** Retira una alerta porque su condición ya no se da. Acepta el id con el
+ *  que se emitió aunque la alerta viva bajo el id canónico de otro emisor. */
 export function clearAlert(id: string): void {
+  const cid = canonicalId(id);
+  dismissed.delete(cid);
   dismissed.delete(id);
-  removeItem(id);
+  dropAliasesTo(cid);
+  removeItem(cid);
 }
 
 /** Retira todas las alertas cuyo id empieza por `prefix` salvo las de `keep`. */

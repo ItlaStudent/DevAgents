@@ -14,6 +14,9 @@ export interface SessionEntry {
   messageCount: number;
   updatedAt: string;
   conversationId?: string | null;
+  /** F1.4 centro de mando: estado de la orden (orders.status) y su forma legible. */
+  status?: string;
+  statusText?: string;
 }
 
 /** Texto externo dentro de un template HTML: títulos de sesión y catálogo no son markup. */
@@ -24,6 +27,8 @@ export class CatalogSessionsPanel {
   private catalog: ModelCatalogEntry[] = [];
   private sessions: SessionEntry[] = [];
   private onReplaySession?: (id: string, conversationId?: string | null) => void;
+  /** F1.4: ids de orden con una aprobación pendiente — se marcan «espera tu aprobación». */
+  private awaitingApproval = new Set<string>();
 
   constructor(container: HTMLElement) {
     this.container = container;
@@ -42,6 +47,11 @@ export class CatalogSessionsPanel {
 
   public setOnReplaySession(cb: (id: string, conversationId?: string | null) => void): void {
     this.onReplaySession = cb;
+  }
+
+  public setAwaitingApproval(orderIds: Iterable<string>): void {
+    this.awaitingApproval = new Set(orderIds);
+    this.renderSessions();
   }
 
   /**
@@ -108,16 +118,27 @@ export class CatalogSessionsPanel {
       listEl.innerHTML = '<div class="subtle catalog-view__empty">Todavía no hay sesiones.</div>';
       return;
     }
-    setHtml(listEl, joinHtml(this.sessions
-      .map((s) => html`
-        <div class="catalog-row">
+    // F1.4 centro de mando: las órdenes en curso van ARRIBA (lo que espera al
+    // usuario primero), el historial debajo. Terminal = estados de cierre.
+    const TERMINAL = new Set(['done', 'failed', 'rejected', 'cancelled', 'audit_unavailable']);
+    const isActive = (s: SessionEntry) => !!s.status && !TERMINAL.has(s.status);
+    const ordered = [...this.sessions].sort((a, b) => Number(isActive(b)) - Number(isActive(a)));
+    setHtml(listEl, joinHtml(ordered
+      .map((s) => {
+        const active = isActive(s);
+        const waiting = this.awaitingApproval.has(s.id);
+        const statusLabel = s.statusText || s.status || '';
+        return html`
+        <div class="catalog-row${active ? ' catalog-row--active' : ''}">
           <div class="catalog-row__main">
             <span class="catalog-row__title">${s.title}</span>
-            <span class="catalog-row__meta">${s.messageCount} mensajes${s.updatedAt ? ' · ' : ''}${s.updatedAt}</span>
+            <span class="catalog-row__meta">${s.messageCount} mensajes${s.updatedAt ? ' · ' : ''}${s.updatedAt}${statusLabel ? ` · ${statusLabel}` : ''}${waiting ? ' · espera tu aprobación' : ''}</span>
           </div>
-          <button data-id="${s.id}" data-conversation="${s.conversationId}" class="btn btn--sm btn-replay" title="Repetir esta sesión como referencia">Repetir</button>
+          ${active ? html`<span class="badge badge--accent">En curso</span>` : html``}
+          <button data-id="${s.id}" data-conversation="${s.conversationId}" class="btn btn--sm btn-replay" title="Abrir esta sesión">Abrir</button>
         </div>
-      `)));
+      `;
+      })));
 
     listEl.querySelectorAll('.btn-replay').forEach((btn) => {
       btn.addEventListener('click', () => {

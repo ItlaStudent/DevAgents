@@ -15,11 +15,16 @@ pub const Snapshot = struct {
     cli: Cli,
     format: []const u8 = "sin verificar",
     status: []const u8 = "desconocido",
+    /// r2 (19-oct): la CLI anuncia el agotamiento como evento de
+    /// texto («You've hit your usage limit…») aunque las ventanas no lleguen
+    /// al 100 %. Se marca y bloquea igual que una ventana llena.
+    exhausted: bool = false,
     five_hour: Window = .{},
     daily: Window = .{},
     weekly: Window = .{},
 
     pub fn blocked(self: Snapshot) bool {
+        if (self.exhausted) return true;
         for ([_]Window{ self.five_hour, self.daily, self.weekly }) |w| {
             if ((w.used_percent orelse continue) >= 100) return true;
         }
@@ -78,8 +83,10 @@ pub fn parse(a: std.mem.Allocator, cli: Cli, bytes: []const u8, now: i64) !Snaps
     var result: Snapshot = .{ .cli = cli };
     if (bytes.len > 1024 * 1024) return result;
     var lines = std.mem.splitScalar(u8, bytes, '\n');
+    var saw_exhausted = false;
     while (lines.next()) |line| {
         if (std.mem.trim(u8, line, " \r\t").len == 0) continue;
+        if (std.ascii.indexOfIgnoreCase(line, "usage limit") != null) saw_exhausted = true;
         var p = std.json.parseFromSlice(std.json.Value, a, line, .{}) catch |e| switch (e) {
             error.OutOfMemory => return e,
             else => {
@@ -116,6 +123,7 @@ pub fn parse(a: std.mem.Allocator, cli: Cli, bytes: []const u8, now: i64) !Snaps
         }
         result = next;
     }
+    result.exhausted = saw_exhausted;
     return result;
 }
 
@@ -147,7 +155,111 @@ pub fn load(a: std.mem.Allocator, conn: db.Connection, cli: Cli, now: i64, reade
 }
 
 pub fn current(a: std.mem.Allocator, conn: db.Connection, cli: Cli) !Snapshot {
-    return load(a, conn, cli, health.nowSeconds(conn), readLocal);
+    return loadAuto(a, conn, cli, health.nowSeconds(conn));
+}
+
+/// r2 (19-oct): cuando no hay `cli_quota_<cli>_source` configurada,
+/// se descubre sola la sesión más reciente de la CLI (`~/.codex/sessions`,
+/// `~/.claude/projects` o sus equivalentes `CODEX_HOME`/`CLAUDE_CONFIG_DIR`)
+/// y se lee solo su cola: los archivos de sesión superan con creces el tope
+/// de 1 MB de `readLocal`. Devuelve "desconocido" si no hay nada que leer.
+pub fn loadAuto(a: std.mem.Allocator, conn: db.Connection, cli: Cli, now: i64) !Snapshot {
+    const key = try std.fmt.allocPrint(a, "cli_quota_{s}_source", .{@tagName(cli)});
+    defer a.free(key);
+    const q = try conn.prepare("SELECT value FROM settings WHERE key=?");
+    defer conn.finalize(q);
+    try db.bindText(q, 1, key);
+    const rc = db.c.sqlite3_step(q);
+    if (rc == db.c.SQLITE_DONE) return discover(a, cli, now);
+    if (rc != db.c.SQLITE_ROW) return error.StepFailed;
+    const path = std.mem.span(db.c.sqlite3_column_text(q, 0));
+    if (path.len == 0 or path.len > 4096 or std.mem.indexOfScalar(u8, path, 0) != null) return .{ .cli = cli };
+    const bytes = readLocal(a, path) catch |e| switch (e) {
+        error.OutOfMemory => return e,
+        else => return .{ .cli = cli },
+    };
+    defer a.free(bytes);
+    return parse(a, cli, bytes, now);
+}
+
+const DISCOVERY_TAIL = 512 * 1024;
+
+fn sessionRoot(a: std.mem.Allocator, cli: Cli) !?[]u8 {
+    const policy = @import("external_cli_policy.zig");
+    const profile = try policy.getEnv(a, "USERPROFILE");
+    defer if (profile) |p| a.free(p);
+    switch (cli) {
+        .codex => {
+            if (try policy.getEnv(a, "CODEX_HOME")) |home| {
+                defer a.free(home);
+                return try std.fmt.allocPrint(a, "{s}" ++ std.fs.path.sep_str ++ "sessions", .{home});
+            }
+            const base = profile orelse return null;
+            return try std.fmt.allocPrint(a, "{s}" ++ std.fs.path.sep_str ++ ".codex" ++ std.fs.path.sep_str ++ "sessions", .{base});
+        },
+        .@"claude-code" => {
+            if (try policy.getEnv(a, "CLAUDE_CONFIG_DIR")) |dir| {
+                defer a.free(dir);
+                return try std.fmt.allocPrint(a, "{s}" ++ std.fs.path.sep_str ++ "projects", .{dir});
+            }
+            const base = profile orelse return null;
+            return try std.fmt.allocPrint(a, "{s}" ++ std.fs.path.sep_str ++ ".claude" ++ std.fs.path.sep_str ++ "projects", .{base});
+        },
+    }
+}
+
+fn discover(a: std.mem.Allocator, cli: Cli, now: i64) !Snapshot {
+    const root = (try sessionRoot(a, cli)) orelse return .{ .cli = cli };
+    defer a.free(root);
+    const path = (try newestSession(a, root)) orelse return .{ .cli = cli };
+    defer a.free(path);
+    const bytes = (try readTail(a, path)) orelse return .{ .cli = cli };
+    defer a.free(bytes);
+    return parse(a, cli, bytes, now);
+}
+
+/// Recorre `root` y devuelve la ruta del `.jsonl` con mtime más reciente.
+fn newestSession(a: std.mem.Allocator, root: []const u8) !?[]u8 {
+    var threaded = std.Io.Threaded.init(a, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    var dir = std.Io.Dir.cwd().openDir(io, root, .{ .iterate = true }) catch return null;
+    defer dir.close(io);
+    var walker = try dir.walk(a);
+    defer walker.deinit();
+    var best_path: ?[]u8 = null;
+    var best_mtime: i96 = std.math.minInt(i96);
+    while (try walker.next(io)) |entry| {
+        if (entry.kind != .file) continue;
+        if (!std.mem.endsWith(u8, entry.basename, ".jsonl")) continue;
+        const st = entry.dir.statFile(io, entry.basename, .{}) catch continue;
+        if (st.mtime.nanoseconds <= best_mtime) continue;
+        if (best_path) |old| a.free(old);
+        best_path = try a.dupe(u8, entry.path);
+        best_mtime = st.mtime.nanoseconds;
+    }
+    const rel = best_path orelse return null;
+    defer a.free(rel);
+    return try std.fmt.allocPrint(a, "{s}" ++ std.fs.path.sep_str ++ "{s}", .{ root, rel });
+}
+
+/// Lee solo los últimos DISCOVERY_TAIL bytes: la sesión más reciente de una
+/// CLI crece sin tope y `readLocal` rechaza archivos de más de 1 MB.
+fn readTail(a: std.mem.Allocator, path: []const u8) !?[]u8 {
+    var threaded = std.Io.Threaded.init(a, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    var file = std.Io.Dir.cwd().openFile(io, path, .{}) catch return null;
+    defer file.close(io);
+    const size = file.length(io) catch return null;
+    if (size == 0) return @as(?[]u8, try a.alloc(u8, 0));
+    const start = if (size > DISCOVERY_TAIL) size - DISCOVERY_TAIL else 0;
+    const n: usize = @intCast(@min(size - start, DISCOVERY_TAIL));
+    const buf = try a.alloc(u8, n);
+    errdefer a.free(buf);
+    const got = try file.readPositionalAll(io, buf, start);
+    if (got == n) return buf;
+    return try a.realloc(buf, got);
 }
 
 pub fn allJson(a: std.mem.Allocator, conn: db.Connection) ![]u8 {
@@ -164,6 +276,10 @@ pub fn reason(a: std.mem.Allocator, s: Snapshot) !?[]u8 {
             return try std.fmt.allocPrint(a, "{s}: cuota de {s} agotada hasta las {d:0>2}:{d:0>2} UTC (reinicio Unix {d})", .{ display, name, @divTrunc(day, 3600), @divTrunc(@mod(day, 3600), 60), reset });
         }
         return try std.fmt.allocPrint(a, "{s}: cuota de {s} agotada; reinicio desconocido", .{ display, name });
+    }
+    if (s.exhausted) {
+        const display = if (s.cli == .codex) "Codex" else "Claude Code";
+        return try std.fmt.allocPrint(a, "{s}: cuota agotada (evento de uso de la CLI); reinicio desconocido", .{display});
     }
     return null;
 }
@@ -333,6 +449,46 @@ test "CK-COMP-007 router real excluye 100 y conserva 79 antes de seleccionar res
         try std.testing.expectEqual(count, candidates.items.len);
         if (count == 1) try std.testing.expectEqualStrings("fixture-backup", candidates.items[0].provider_name);
     }
+}
+
+test "CK-COMP-007 r2 evento usage limit marca agotado y discovery elige la sesion mas reciente" {
+    const a = std.testing.allocator;
+    const s = try parse(a, .codex, "{\"type\":\"event_msg\",\"message\":\"You've hit your usage limit. try again at 6:35 PM\"}", 1);
+    try std.testing.expect(s.exhausted);
+    try std.testing.expect(s.blocked());
+    const msg = (try reason(a, s)).?;
+    defer a.free(msg);
+    try std.testing.expect(std.mem.indexOf(u8, msg, "evento de uso") != null);
+    // Sin el evento, exhausted queda en falso.
+    const calm = try parse(a, .codex, "{\"rate_limits\":{\"primary\":{\"used_percent\":10,\"window_minutes\":300}}}", 1);
+    try std.testing.expect(!calm.exhausted);
+
+    // Descubrimiento: dos .jsonl en subcarpetas; gana el de mtime mayor.
+    const io = std.testing.io;
+    const root = "CK-COMP-007-disc";
+    defer std.Io.Dir.cwd().deleteTree(io, root) catch |e| std.log.err("quota fixture cleanup: {s}", .{@errorName(e)});
+    try std.Io.Dir.cwd().createDirPath(io, root ++ std.fs.path.sep_str ++ "viejo");
+    try std.Io.Dir.cwd().createDirPath(io, root ++ std.fs.path.sep_str ++ "nuevo");
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = root ++ std.fs.path.sep_str ++ "viejo" ++ std.fs.path.sep_str ++ "a.jsonl", .data = "{}\n" });
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = root ++ std.fs.path.sep_str ++ "nuevo" ++ std.fs.path.sep_str ++ "b.jsonl", .data = "{}\n" });
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = root ++ std.fs.path.sep_str ++ "nuevo" ++ std.fs.path.sep_str ++ "nota.txt", .data = "x" });
+    {
+        var f = try std.Io.Dir.cwd().openFile(io, root ++ std.fs.path.sep_str ++ "viejo" ++ std.fs.path.sep_str ++ "a.jsonl", .{ .mode = .read_write });
+        defer f.close(io);
+        try f.setTimestamps(io, .{ .modify_timestamp = .{ .new = .fromNanoseconds(1_600_000_000_000_000_000) } });
+    }
+    {
+        var f = try std.Io.Dir.cwd().openFile(io, root ++ std.fs.path.sep_str ++ "nuevo" ++ std.fs.path.sep_str ++ "b.jsonl", .{ .mode = .read_write });
+        defer f.close(io);
+        try f.setTimestamps(io, .{ .modify_timestamp = .{ .new = .fromNanoseconds(1_700_000_000_000_000_000) } });
+    }
+    const found = (try newestSession(a, root)).?;
+    defer a.free(found);
+    try std.testing.expect(std.mem.endsWith(u8, found, "nuevo" ++ std.fs.path.sep_str ++ "b.jsonl") or std.mem.endsWith(u8, found, "nuevo/b.jsonl"));
+    const tail = (try readTail(a, found)).?;
+    defer a.free(tail);
+    try std.testing.expectEqualStrings("{}\n", tail);
+    try std.testing.expect((try newestSession(a, root ++ std.fs.path.sep_str ++ "no-existe")) == null);
 }
 
 test "CK-COMP-007 cabina catalogo existente incorpora cuota y export rechaza argumentos nulos" {

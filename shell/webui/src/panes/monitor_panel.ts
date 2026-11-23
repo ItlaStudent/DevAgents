@@ -404,7 +404,11 @@ export class MonitorPanel {
   }
 
   private renderHeader(): string {
-    const ready = !!this.status?.engineReady;
+    const st = this.status;
+    const ready = !!st?.engineReady;
+    const starting = !ready && !!st?.running && !st?.initError;
+    const pillState = ready ? 'online' : starting ? 'warn' : 'offline';
+    const pillText = ready ? 'Motor en línea' : starting ? 'Motor arrancando…' : 'Motor no disponible';
     return `
       <div class="row" style="justify-content:space-between;flex-wrap:wrap;gap:10px">
         <div class="col" style="gap:4px">
@@ -412,8 +416,8 @@ export class MonitorPanel {
           <span class="card__subtitle">Estado vivo del sistema agéntico: motor, sesiones, aprobaciones y auditoría.</span>
         </div>
         <div class="row" style="gap:8px">
-          <span class="pill ${ready ? 'pill--online' : 'pill--offline'}">
-            <span class="pill__dot"></span>${ready ? 'Motor en línea' : 'Motor no disponible'}
+          <span class="pill pill--${pillState}">
+            <span class="pill__dot"></span>${pillText}
           </span>
           <button class="btn btn--sm ${this.autoRefreshOn ? 'btn--primary' : ''}" id="mon-auto" title="Activar o pausar el refresco automático">
             ${icons.clock(13)} Auto-refresco: ${this.autoRefreshOn ? 'activado' : 'desactivado'}

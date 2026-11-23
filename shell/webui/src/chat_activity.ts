@@ -1582,7 +1582,10 @@ const VERBO_ESTADO: Record<EstadoTurno, string> = {
   cancelado: 'Cancelado tras',
   interrumpido: 'Interrumpido tras',
   sin_auditar: 'Sin auditar tras',
-  esperando: 'Esperando tu respuesta tras',
+  // U3-c (22-nov): «esperando» solo existe con una aprobación pendiente —
+  // decir «tu respuesta» o «Trabajando» escondía que el motor está parado
+  // esperando al usuario (waitForHuman puede tardar ~2 min).
+  esperando: 'Esperando tu aprobación desde hace',
 };
 
 /**
@@ -1608,7 +1611,7 @@ export function resumenTrabajo(a: ActividadTurno): string {
   const grupos = a.grupos.map((g, i) => (i === 0 ? g.etiqueta : g.etiqueta.charAt(0).toLowerCase() + g.etiqueta.slice(1)));
   const duracion = formatearDuracion(a.transcurridoMs);
   if (!grupos.length) return `${VERBO_ESTADO[a.estado]} ${duracion}`;
-  const prefijo = a.estado === 'ejecutando' ? 'Trabajando · ' : a.estado === 'fallido' ? 'Falló · ' : a.estado === 'cancelado' ? 'Cancelado · ' : '';
+  const prefijo = a.estado === 'ejecutando' ? 'Trabajando · ' : a.estado === 'esperando' ? 'Esperando tu aprobación · ' : a.estado === 'fallido' ? 'Falló · ' : a.estado === 'cancelado' ? 'Cancelado · ' : '';
   // Menos de un segundo (o eventos sin hora fina) no aporta: «· 0 s» parecía
   // que no había trabajado.
   return a.transcurridoMs >= 1000 ? `${prefijo}${grupos.join(' · ')} · ${duracion}` : `${prefijo}${grupos.join(' · ')}`;

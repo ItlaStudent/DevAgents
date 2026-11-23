@@ -76,11 +76,24 @@ const discovery_persistence = @import("discovery_persistence.zig");
 // La política pura y el driver inyectable viven en retry_planner.zig; aqui
 // solo se decide DONDE se cose: en la llamada por candidato de la cadena.
 const retry_planner = @import("retry_planner.zig");
+const review_notes = @import("review_notes.zig");
+
+/// U3-b (22-nov): la descripción de run_command se genera según el SO real —
+/// en POSIX no menciona Windows ni background (no aplica) y la nota de shell
+/// tampoco. En Windows conserva el consejo de background y añade que no hay
+/// heredocs, tuberías, `&&`, ni `python3`.
+const RUN_COMMAND_DESCRIPTION =
+    "Ejecuta un comando en la carpeta gobernada de la orden. Conserva process_id y lease_generation para process_logs y process_stop." ++
+    (if (@import("builtin").os.tag == .windows)
+        " En la cabina de Windows usa background=true para ventanas, servidores o procesos de larga vida."
+    else
+        "") ++
+    governed_tool_executor.RUN_COMMAND_OS_NOTE;
 
 const RUN_COMMAND_TOOLS = [_]providers.connector_v2.ToolDefinition{
     .{
         .name = governed_tool_executor.RUN_COMMAND_TOOL_NAME,
-        .description = "Ejecuta un comando en la carpeta gobernada de la orden. En la cabina de Windows usa background=true para ventanas, servidores o procesos de larga vida. Conserva process_id y lease_generation para process_logs y process_stop.",
+        .description = RUN_COMMAND_DESCRIPTION,
         .parameters_json =
         \\{"type":"object","properties":{"exe":{"type":"string"},"args":{"type":"array","items":{"type":"string"}},"cwd":{"type":"string"},"background":{"type":"boolean"}},"required":["exe"],"additionalProperties":false}
         ,
@@ -320,6 +333,36 @@ fn looksTruncated(buf: []const u8) bool {
     if (!abrio) return false;
     return worker_backend.scanBalanced(t, '[', ']') == null and
         worker_backend.scanBalanced(t, '{', '}') == null;
+}
+
+/// Datos que el ejecutor gobernado necesita para anotar la
+/// autoría por línea de cada escritura real (write_file/edit_file). Vive
+/// dentro de TimedCallCtx; lo rellena createTimedCallCtx.
+const TaskAuthorshipCtx = struct {
+    conn: ?db.Connection = null,
+    order_id: i64 = 0,
+    plan_task_id: []const u8 = "",
+    provider: []const u8 = "",
+    model: []const u8 = "",
+};
+
+/// Registrador de `GovernedToolExecutor.authorship_fn`: resuelve tasks.id
+/// desde plan_task_id dentro del plan vigente de la orden y delega en
+/// review_notes.recordWrite. Sin conexión, orden o tarea de plan no hay ámbito
+/// que anotar (las escrituras de Directo y de pruebas no lo tienen).
+fn governedTaskAuthorship(ctx_ptr: ?*anyopaque, path: []const u8, old_content: ?[]const u8, new_content: []const u8) anyerror!void {
+    const auth: *TaskAuthorshipCtx = @ptrCast(@alignCast(ctx_ptr orelse return error.InvalidContext));
+    const conn = auth.conn orelse return;
+    if (auth.order_id <= 0 or auth.plan_task_id.len == 0) return;
+    const st = try conn.prepare(
+        "SELECT t.id FROM tasks t JOIN plans p ON p.id = t.plan_id " ++
+            "WHERE p.order_id = ? AND t.plan_task_id = ? ORDER BY t.id DESC LIMIT 1",
+    );
+    defer conn.finalize(st);
+    try db.bindInt(st, 1, auth.order_id);
+    try db.bindText(st, 2, auth.plan_task_id);
+    if (db.c.sqlite3_step(st) != db.c.SQLITE_ROW) return;
+    try review_notes.recordWrite(conn, auth.order_id, db.c.sqlite3_column_int64(st, 0), path, old_content, new_content, auth.provider, auth.model, "ai");
 }
 
 /// P01-T2: Máximo de auto-continuaciones cuando finish_reason=length.
@@ -3104,6 +3147,10 @@ pub const LiveLlm = struct {
         /// `callTimedDirect` ← `callTimedThread`. Con conexión propia no hay
         /// handle compartido que pueda morir bajo los pies del hilo.
         owned_event_conn: ?db.Connection = null,
+        /// Datos del registrador de autoría por línea; se rellena
+        /// en createTimedCallCtx cuando hay conexión de eventos y herramientas
+        /// gobernadas. Lo lee governedTaskAuthorship vía authorship_ctx.
+        authorship: TaskAuthorshipCtx = .{},
         order_id: i64 = 0,
         task_id: []const u8 = "",
         /// LOCAL-JSON (E5.03): esquema de salida estructurada pedido a
@@ -3389,6 +3436,20 @@ pub const LiveLlm = struct {
             }
             inner.browser_event_fn = emitBrowserEvent;
             inner.browser_event_ctx = ctx;
+            // Autoría por línea de cada escritura real. Solo con
+            // conexión de eventos propia (la misma que recibe los eventos) —
+            // sin ella no hay runtime.db al que anotar.
+            if (ctx.owned_event_conn) |ec| {
+                ctx.authorship = .{
+                    .conn = ec,
+                    .order_id = ctx.order_id,
+                    .plan_task_id = ctx.task_id,
+                    .provider = ctx.cfg.name,
+                    .model = ctx.model,
+                };
+                inner.authorship_fn = governedTaskAuthorship;
+                inner.authorship_ctx = &ctx.authorship;
+            }
             // 10-nov: la búsqueda web usa la clave del catálogo si existe.
             if (self.cm) |*cm| {
                 for ([_][]const u8{ "Tavily", "Brave Search" }) |provider| {
@@ -8885,4 +8946,14 @@ test "B1 tarea 3: desglose de un «Hola» en Directo y en DevAgents, antes (0bff
         try std.testing.expect(std.mem.indexOf(u8, before, "\"browser_navigate\"") != null);
     }
     try std.testing.expect(before_directo > 0);
+}
+
+test "U3-b: la descripcion de run_command lleva la nota del SO real" {
+    const desc = RUN_COMMAND_TOOLS[0].description;
+    if (@import("builtin").os.tag == .windows) {
+        try std.testing.expect(std.mem.indexOf(u8, desc, "NO es una shell") != null);
+        try std.testing.expect(std.mem.indexOf(u8, desc, "python3") != null);
+    } else {
+        try std.testing.expect(std.mem.indexOf(u8, desc, "Windows") == null);
+    }
 }

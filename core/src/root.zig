@@ -322,6 +322,7 @@ test {
     _ = @import("quality_pipeline.zig");
     _ = @import("cli_worker.zig");
     _ = @import("acp_client.zig");
+    _ = @import("acp_registry.zig");
     _ = @import("headless_adapter.zig");
     _ = @import("external_session.zig");
     _ = @import("external_context.zig");

@@ -115,7 +115,7 @@ if ($markerText -notmatch 'DA_DISTRIBUTION_RELEASE_SAFE\s+1' -or $markerText -no
     exit 1
 }
 if ($markerText -notmatch 'DA_DISTRIBUTION_ENGINE_OPTIMIZED\s+1') {
-    Write-Host "FAIL: el motor, la CLI, el MCP o la DLL estan en Debug (E-368). Compila con 'zig build runtime-binaries -Doptimize=ReleaseSafe'." -ForegroundColor Red
+    Write-Host "FAIL: el motor, la CLI, el MCP o la DLL estan en Debug. Compila con 'zig build runtime-binaries -Doptimize=ReleaseSafe'." -ForegroundColor Red
     exit 1
 }
 $hostBytesLatin1 = [System.Text.Encoding]::GetEncoding(28591).GetString([System.IO.File]::ReadAllBytes($hostPath))

@@ -37,7 +37,7 @@ pub const Notes = struct {
     }
 };
 
-fn validatePath(path: []const u8) !void {
+pub fn validatePath(path: []const u8) !void {
     if (path.len == 0 or path.len > 4096 or path[0] == '/' or path[0] == '\\' or
         std.mem.indexOfScalar(u8, path, ':') != null or std.mem.indexOfScalar(u8, path, 0) != null)
         return error.InvalidPath;
@@ -252,6 +252,224 @@ pub fn markHumanEdit(conn: db.Connection, order_id: i64, task_id: i64, file_path
     try conn.exec("COMMIT");
 }
 
+/// Divide en líneas por '\n' sin el separador; un '\r' final se conserva,
+/// igual que `String.split('\n')` del visor de diff. Contenido vacío produce
+/// una única línea vacía, igual que en TypeScript.
+pub fn splitLines(allocator: std.mem.Allocator, content: []const u8) ![][]const u8 {
+    var it = std.mem.splitScalar(u8, content, '\n');
+    var lines: std.ArrayList([]const u8) = .empty;
+    errdefer lines.deinit(allocator);
+    while (it.next()) |line| try lines.append(allocator, line);
+    return lines.toOwnedSlice(allocator);
+}
+
+/// Mismo techo de celdas LCS que el visor TS (MAX_LCS_CELLS): por encima el
+/// diff se trata como reemplazo total — toda línea vieja borrada, toda nueva
+/// añadida. Devuelve `old_to_new`: para cada línea vieja (base 0) el número
+/// de línea nueva (base 1) que la continúa, o 0 si se borró.
+fn diffOldToNew(allocator: std.mem.Allocator, old_lines: []const []const u8, new_lines: []const []const u8) ![]i64 {
+    const m = old_lines.len;
+    const n = new_lines.len;
+    const map = try allocator.alloc(i64, m);
+    @memset(map, 0);
+    errdefer allocator.free(map);
+    if (m == 0 or n == 0 or @as(u64, m) * @as(u64, n) > 4_000_000) return map;
+
+    const width = n + 1;
+    const dp = try allocator.alloc(i32, (m + 1) * width);
+    defer allocator.free(dp);
+    @memset(dp, 0);
+    for (0..m) |i| {
+        const rev_i = m - 1 - i;
+        for (0..n) |j| {
+            const rev_j = n - 1 - j;
+            if (std.mem.eql(u8, old_lines[rev_i], new_lines[rev_j])) {
+                dp[rev_i * width + rev_j] = dp[(rev_i + 1) * width + rev_j + 1] + 1;
+            } else {
+                dp[rev_i * width + rev_j] = @max(dp[(rev_i + 1) * width + rev_j], dp[rev_i * width + rev_j + 1]);
+            }
+        }
+    }
+    var i: usize = 0;
+    var j: usize = 0;
+    var new_no: i64 = 1;
+    while (i < m and j < n) {
+        if (std.mem.eql(u8, old_lines[i], new_lines[j])) {
+            map[i] = new_no;
+            i += 1;
+            j += 1;
+            new_no += 1;
+        } else if (dp[(i + 1) * width + j] >= dp[i * width + j + 1]) {
+            i += 1;
+        } else {
+            j += 1;
+            new_no += 1;
+        }
+    }
+    return map;
+}
+
+/// SHA-256 hex de las líneas de `lines[start..end]` unidas con '\n' sin
+/// separador final — la huella del contenido actual del rango.
+fn hashRangeLines(allocator: std.mem.Allocator, lines: []const []const u8, start: usize, end: usize) ![64]u8 {
+    var joined: std.ArrayList(u8) = .empty;
+    defer joined.deinit(allocator);
+    for (lines[start..end], start..) |line, idx| {
+        if (idx > start) try joined.append(allocator, '\n');
+        try joined.appendSlice(allocator, line);
+    }
+    var digest: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(joined.items, &digest, .{});
+    var hex: [64]u8 = undefined;
+    const chars = "0123456789abcdef";
+    for (digest, 0..) |b, i| {
+        hex[i * 2] = chars[b >> 4];
+        hex[i * 2 + 1] = chars[b & 15];
+    }
+    return hex;
+}
+
+const Owner = struct {
+    author: []const u8 = "",
+    provider: []const u8 = "",
+    model: []const u8 = "",
+};
+
+fn sameOwner(a: Owner, b: Owner) bool {
+    return std.mem.eql(u8, a.author, b.author) and
+        std.mem.eql(u8, a.provider, b.provider) and
+        std.mem.eql(u8, a.model, b.model);
+}
+
+/// Registra la autoría de UNA escritura gobernada (write_file/edit_file) de
+/// una tarea sobre un archivo. `old_content` null = el archivo no existía.
+///
+/// Reglas (reconciliación por escritura):
+/// - Las filas 'new' previas de (orden, tarea, archivo) se remapean por el
+///   diff viejo→nuevo: la línea que sobrevive conserva autor, proveedor y
+///   modelo; la borrada desaparece; la hueca queda sin autor.
+/// - Cada región añadida se atribuye a `author='ai'` con provider/model.
+/// - `content_hash` se recalcula solo en rangos ai contiguos del contenido
+///   actual; en rangos remapeados queda '' (la frontera ya no es la original).
+/// - side='old' es histórico inmutable: nunca se toca.
+/// - Todo en una transacción; un error revierte el lote completo.
+pub fn recordWrite(conn: db.Connection, order_id: i64, task_id: i64, file_path: []const u8, old_content: ?[]const u8, new_content: []const u8, provider: []const u8, model: []const u8, author: []const u8) !void {
+    try validatePath(file_path);
+    const mutex = db.c.sqlite3_db_mutex(conn.db);
+    db.c.sqlite3_mutex_enter(mutex);
+    defer db.c.sqlite3_mutex_leave(mutex);
+    try conn.exec("BEGIN IMMEDIATE");
+    errdefer conn.exec("ROLLBACK") catch |err| std.log.err("review_notes: rollback de recordWrite fallido: {s}", .{@errorName(err)});
+    try validateScope(conn, order_id, task_id);
+
+    var arena = std.heap.ArenaAllocator.init(conn.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const old_lines = if (old_content) |c| (if (c.len == 0) &.{} else try splitLines(a, c)) else &.{};
+    const new_lines = try splitLines(a, new_content);
+    const old_to_new = try diffOldToNew(a, old_lines, new_lines);
+    const n_new = new_lines.len;
+
+    // Propietario por línea nueva: lo que ya estaba atribuido (remapeado) o
+    // la autoría ai de las líneas añadidas. null = sin atribución.
+    const owners = try a.alloc(?Owner, n_new);
+    for (owners) |*o| o.* = null;
+
+    // Filas 'new' existentes → posiciones nuevas vía old_to_new.
+    {
+        const st = try conn.prepare(
+            "SELECT line_start,line_end,author,provider,model FROM artifact_line_authorship " ++
+                "WHERE order_id=? AND task_id=? AND file_path=? AND side='new' ORDER BY line_start",
+        );
+        defer conn.finalize(st);
+        try db.bindInt(st, 1, order_id);
+        try db.bindInt(st, 2, task_id);
+        try db.bindText(st, 3, file_path);
+        while (db.c.sqlite3_step(st) == db.c.SQLITE_ROW) {
+            const s = db.c.sqlite3_column_int64(st, 0);
+            const e = db.c.sqlite3_column_int64(st, 1);
+            const own = Owner{
+                .author = try a.dupe(u8, colText(st, 2)),
+                .provider = try a.dupe(u8, colText(st, 3)),
+                .model = try a.dupe(u8, colText(st, 4)),
+            };
+            var line: i64 = s;
+            while (line <= e) : (line += 1) {
+                const old_idx: usize = @intCast(line - 1);
+                if (old_idx >= old_lines.len) continue;
+                const mapped = old_to_new[old_idx];
+                if (mapped > 0) {
+                    const pos: usize = @intCast(mapped - 1);
+                    if (pos < n_new) owners[pos] = own;
+                }
+            }
+        }
+    }
+
+    // Posiciones sin propietario que provienen de un 'add' del diff → ai.
+    // Una posición es "add" si ninguna línea vieja la continúa: se marca
+    // cubierta al recorrer old_to_new.
+    const covered = try a.alloc(bool, n_new);
+    for (covered) |*b| b.* = false;
+    for (old_to_new) |mapped| {
+        if (mapped > 0) covered[@intCast(mapped - 1)] = true;
+    }
+    const ai_owner = Owner{ .author = author, .provider = provider, .model = model };
+    for (covered, 0..) |is_covered, idx| {
+        if (!is_covered) owners[idx] = ai_owner;
+    }
+
+    // Rangos contiguos del mismo propietario → filas. ai lleva content_hash
+    // del contenido actual; el resto '' (frontera ya no original).
+    {
+        const del = try conn.prepare("DELETE FROM artifact_line_authorship WHERE order_id=? AND task_id=? AND file_path=? AND side='new'");
+        defer conn.finalize(del);
+        try db.bindInt(del, 1, order_id);
+        try db.bindInt(del, 2, task_id);
+        try db.bindText(del, 3, file_path);
+        if (db.c.sqlite3_step(del) != db.c.SQLITE_DONE) return error.StepFailed;
+    }
+    const ins = try conn.prepare(
+        "INSERT INTO artifact_line_authorship(order_id,task_id,file_path,side,line_start,line_end,content_hash,provider,model,author) " ++
+            "VALUES(?,?,?,'new',?,?,?,?,?,?)",
+    );
+    defer conn.finalize(ins);
+    try db.bindInt(ins, 1, order_id);
+    try db.bindInt(ins, 2, task_id);
+    try db.bindText(ins, 3, file_path);
+
+    var idx: usize = 0;
+    while (idx < n_new) {
+        const first = owners[idx] orelse {
+            idx += 1;
+            continue;
+        };
+        var end = idx + 1;
+        while (end < n_new) {
+            const cur = owners[end] orelse break;
+            if (!sameOwner(first, cur)) break;
+            end += 1;
+        }
+        if (db.c.sqlite3_reset(ins) != db.c.SQLITE_OK) return error.StepFailed;
+        try db.bindInt(ins, 4, @intCast(idx + 1));
+        try db.bindInt(ins, 5, @intCast(end));
+        var hash_hex: [64]u8 = @splat('0');
+        var hash_str: []const u8 = "";
+        if (std.mem.eql(u8, first.author, "ai")) {
+            hash_hex = try hashRangeLines(a, new_lines, idx, end);
+            hash_str = hash_hex[0..];
+        }
+        try db.bindText(ins, 6, hash_str);
+        try db.bindText(ins, 7, first.provider);
+        try db.bindText(ins, 8, first.model);
+        try db.bindText(ins, 9, first.author);
+        if (db.c.sqlite3_step(ins) != db.c.SQLITE_DONE) return error.StepFailed;
+        idx = end;
+    }
+    try conn.exec("COMMIT");
+}
+
 fn setup() !db.Connection {
     var conn = try db.Connection.open(std.testing.allocator, ":memory:");
     errdefer conn.close();
@@ -444,4 +662,77 @@ test "CK-COMP-010 migration upgrades previous version without changing existing 
     try std.testing.expectError(error.ExecFailed, conn.exec("INSERT INTO review_notes(order_id,task_id,file_path,side,line,line_hash,context_hash,body,status,round,created_at,updated_at) VALUES(7,1,'a','new',1,'h','c','body','bad',1,1,1)"));
     try std.testing.expectError(error.ExecFailed, conn.exec("INSERT INTO artifact_line_authorship VALUES(7,1,'a','new',1,1,'h','p','m','bad')"));
     try std.testing.expectError(error.ExecFailed, conn.exec("INSERT INTO artifact_line_authorship VALUES(7,1,'a','bad',1,1,'h','p','m','ai')"));
+}
+
+test "CK-COMP-010 recordWrite attributes added lines to ai and reconciles on rewrite" {
+    var conn = try setup();
+    defer conn.close();
+    // Primera escritura: archivo nuevo, tres líneas del modelo.
+    try recordWrite(conn, 1, 11, "src/a.zig", null, "uno\ndos\ntres\n", "prov", "mod", "ai");
+    // El '\n' final deja una línea vacía (igual que String.split en TS):
+    // "uno\ndos\ntres\n" son 4 líneas → rango ai 1-4.
+    try std.testing.expectEqual(@as(i64, 1), try count(conn, "SELECT count(*) FROM artifact_line_authorship WHERE side='new' AND author='ai' AND provider='prov' AND model='mod' AND line_start=1 AND line_end=4"));
+    const hash_st = try conn.prepare("SELECT content_hash FROM artifact_line_authorship WHERE order_id=1 AND task_id=11 AND file_path='src/a.zig' AND side='new'");
+    defer conn.finalize(hash_st);
+    try std.testing.expectEqual(@as(c_int, db.c.SQLITE_ROW), db.c.sqlite3_step(hash_st));
+    try std.testing.expect(db.c.sqlite3_column_bytes(hash_st, 0) == 64);
+    // Segunda escritura: conserva "uno" y "tres", cambia "dos"→"DOS" y añade cola.
+    // Mismo propietario en todo el archivo → un solo rango ai 1-5 recalculado
+    // (5 líneas: el '\n' final deja la línea vacía, que también hace match).
+    try recordWrite(conn, 1, 11, "src/a.zig", "uno\ndos\ntres\n", "uno\nDOS\ntres\ncuatro\n", "prov", "mod", "ai");
+    try std.testing.expectEqual(@as(i64, 1), try count(conn, "SELECT count(*) FROM artifact_line_authorship WHERE order_id=1 AND task_id=11 AND file_path='src/a.zig' AND side='new' AND author='ai' AND line_start=1 AND line_end=5"));
+    // Tercera escritura desde OTRO modelo: las líneas que no toca conservan
+    // el primer modelo; las que añade llevan el segundo.
+    // El '\n' final igual empareja las líneas vacías: "cinco" es la línea 5
+    // (prov2) y la vacía final la 6 conserva prov/mod → tres rangos.
+    try recordWrite(conn, 1, 11, "src/a.zig", "uno\nDOS\ntres\ncuatro\n", "uno\nDOS\ntres\ncuatro\ncinco\n", "prov2", "mod2", "ai");
+    const st = try conn.prepare("SELECT line_start,line_end,provider,model FROM artifact_line_authorship WHERE order_id=1 AND task_id=11 AND file_path='src/a.zig' AND side='new' ORDER BY line_start");
+    defer conn.finalize(st);
+    try std.testing.expectEqual(@as(c_int, db.c.SQLITE_ROW), db.c.sqlite3_step(st));
+    try std.testing.expectEqual(@as(i64, 1), db.c.sqlite3_column_int64(st, 0));
+    try std.testing.expectEqual(@as(i64, 4), db.c.sqlite3_column_int64(st, 1));
+    try std.testing.expectEqualStrings("prov", colText(st, 2));
+    try std.testing.expectEqual(@as(c_int, db.c.SQLITE_ROW), db.c.sqlite3_step(st));
+    try std.testing.expectEqual(@as(i64, 5), db.c.sqlite3_column_int64(st, 0));
+    try std.testing.expectEqual(@as(i64, 5), db.c.sqlite3_column_int64(st, 1));
+    try std.testing.expectEqualStrings("prov2", colText(st, 2));
+    try std.testing.expectEqual(@as(c_int, db.c.SQLITE_ROW), db.c.sqlite3_step(st));
+    try std.testing.expectEqual(@as(i64, 6), db.c.sqlite3_column_int64(st, 0));
+    try std.testing.expectEqual(@as(i64, 6), db.c.sqlite3_column_int64(st, 1));
+    try std.testing.expectEqualStrings("prov", colText(st, 2));
+    try std.testing.expectEqual(@as(c_int, db.c.SQLITE_DONE), db.c.sqlite3_step(st));
+}
+
+test "CK-COMP-010 recordWrite keeps human lines and drops deleted ones" {
+    var conn = try setup();
+    defer conn.close();
+    try recordWrite(conn, 1, 11, "src/b.zig", null, "a\nb\nc\n", "p", "m", "ai");
+    try markHumanEdit(conn, 1, 11, "src/b.zig", 2);
+    // El modelo reescribe el archivo sin la línea humana del medio.
+    try recordWrite(conn, 1, 11, "src/b.zig", "a\nb\nc\n", "a\nc\nd\n", "p", "m", "ai");
+    const st = try conn.prepare("SELECT line_start,line_end,author FROM artifact_line_authorship WHERE order_id=1 AND task_id=11 AND file_path='src/b.zig' AND side='new' ORDER BY line_start");
+    defer conn.finalize(st);
+    // 'a'(1) sigue ai; 'c' era línea 3 ai → ahora línea 2 ai; 'd'(3) ai nueva.
+    // La línea humana (vieja 2 'b') se borró → no debe quedar ningún author='human'.
+    var human_rows: i64 = 0;
+    var ai_rows: i64 = 0;
+    while (db.c.sqlite3_step(st) == db.c.SQLITE_ROW) {
+        const author = colText(st, 2);
+        if (std.mem.eql(u8, author, "human")) human_rows += 1 else ai_rows += 1;
+    }
+    try std.testing.expectEqual(@as(i64, 0), human_rows);
+    try std.testing.expect(ai_rows >= 1);
+    // La línea 3 nueva ('d') está dentro de algún rango ai.
+    const chk = try conn.prepare("SELECT count(*) FROM artifact_line_authorship WHERE order_id=1 AND task_id=11 AND file_path='src/b.zig' AND side='new' AND author='ai' AND line_start<=3 AND line_end>=3");
+    defer conn.finalize(chk);
+    try std.testing.expectEqual(@as(c_int, db.c.SQLITE_ROW), db.c.sqlite3_step(chk));
+    try std.testing.expectEqual(@as(i64, 1), db.c.sqlite3_column_int64(chk, 0));
+}
+
+test "CK-COMP-010 recordWrite validates scope path and rolls back" {
+    var conn = try setup();
+    defer conn.close();
+    try std.testing.expectError(error.InvalidScope, recordWrite(conn, 99, 11, "x.zig", null, "a\n", "p", "m", "ai"));
+    try std.testing.expectError(error.InvalidPath, recordWrite(conn, 1, 11, "../x.zig", null, "a\n", "p", "m", "ai"));
+    try std.testing.expectEqual(@as(i64, 0), try count(conn, "SELECT count(*) FROM artifact_line_authorship"));
 }

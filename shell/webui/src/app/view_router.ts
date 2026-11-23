@@ -84,6 +84,10 @@ export interface ViewRouterHooks {
   onFilesReplaced?: (paths: string[]) => Promise<void>;
   onOpenFile?: (path: string, name: string) => void;
   onOpenSession?: (orderId: number, conversationId?: string | null) => void;
+  /** U4: orden de la sesión cargada ahora mismo (0 = ninguna). Marca la fila activa con aria-current. */
+  activeOrderId?: () => number;
+  /** U4: conversación abierta ahora mismo. La fila se marca aunque la orden activa no sea la cabeza del hilo. */
+  activeConversationId?: () => string;
   /** Abre una URL en el navegador del sistema (resultados de búsqueda web). */
   onOpenExternal?: (url: string) => void;
   /** Rompe el hilo actual y empieza una conversación nueva con el agente. */
@@ -208,9 +212,18 @@ export class ViewRouter {
     { view: 'issues', label: 'Incidencias', icon: icons.issues, open: 'Abrir Incidencias' },
     { view: 'monitor', label: 'Monitor', icon: icons.monitor, open: 'Abrir el Monitor' },
   ];
+  /** U1 (22-nov): Búsqueda, Conectores MCP, Incidencias y Monitor se agrupan
+   * bajo «Personalización» en la disposición B. Cada hija conserva su
+   * `#sb-body-*`, su estado abierto/cerrado y las reglas de siempre. */
+  private static readonly GROUPS: Array<{ id: string; label: string; icon: (s?: number) => string; views: ViewId[] }> = [
+    { id: 'custom', label: 'Personalización', icon: icons.layers, views: ['search', 'mcp', 'issues', 'monitor'] },
+  ];
+  private static readonly GROUPED_VIEWS: ReadonlySet<ViewId> = new Set(ViewRouter.GROUPS.flatMap((g) => g.views));
   private static readonly OPEN_KEY = 'devagents.sections.v1';
   /** Secciones abiertas (se guardan); por defecto solo Sesiones, como la maqueta. */
   private openSecs: Set<ViewId> | null = null;
+  /** U1: estado desplegado de cada grupo (se guarda en la misma clave). */
+  private groupOpen = new Map<string, boolean>();
   /** Firma de lo pintado en #sidebar-sections ('A' o 'B'). */
   private sectionsSig = '';
 
@@ -223,10 +236,19 @@ export class ViewRouter {
   private openSet(): Set<ViewId> {
     if (this.openSecs) return this.openSecs;
     let list: ViewId[] = ['agent'];
+    const groups: Record<string, unknown> = {};
     try {
       const raw = localStorage.getItem(ViewRouter.OPEN_KEY);
       const parsed = raw ? JSON.parse(raw) : null;
-      if (Array.isArray(parsed)) list = parsed.filter((v) => ViewRouter.SECTIONS.some((s) => s.view === v));
+      // U1: el formato nuevo es {v:2, secs, groups}; el array suelto es el
+      // valor viejo y se migra tal cual — sus secciones abiertas se conservan
+      // y el grupo nace desplegado para no esconder nada de lo que estaba
+      // abierto (groups vacío ⇒ todo `!== false` ⇒ desplegado).
+      const secs = Array.isArray(parsed) ? parsed : (parsed && typeof parsed === 'object' && Array.isArray(parsed.secs) ? parsed.secs : null);
+      if (secs) list = secs.filter((v) => ViewRouter.SECTIONS.some((s) => s.view === v));
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed) && parsed.groups && typeof parsed.groups === 'object') {
+        for (const [k, v] of Object.entries(parsed.groups)) groups[k] = v;
+      }
     } catch {
       // Sin localStorage: solo Sesiones abierta.
     }
@@ -235,12 +257,18 @@ export class ViewRouter {
     const others = list.filter((v) => v !== 'agent');
     list = [...(list.includes('agent') ? (['agent'] as ViewId[]) : []), ...others.slice(-1)];
     this.openSecs = new Set(list);
+    // `groupOpen` es campo de instancia; un ViewRouter creado sin constructor
+    // (arneses de prueba) llega aquí sin él.
+    if (!this.groupOpen) this.groupOpen = new Map<string, boolean>();
+    for (const g of ViewRouter.GROUPS) this.groupOpen.set(g.id, groups[g.id] !== false);
     return this.openSecs;
   }
 
   private saveOpen(): void {
     try {
-      localStorage.setItem(ViewRouter.OPEN_KEY, JSON.stringify([...this.openSet()]));
+      const groups: Record<string, boolean> = {};
+      for (const g of ViewRouter.GROUPS) groups[g.id] = this.groupOpen.get(g.id) !== false;
+      localStorage.setItem(ViewRouter.OPEN_KEY, JSON.stringify({ v: 2, secs: [...this.openSet()], groups }));
     } catch {
       // Recordar las secciones es una comodidad; sin almacenamiento no se pierde nada.
     }
@@ -272,6 +300,12 @@ export class ViewRouter {
     const host = document.getElementById('sidebar-sections');
     host?.addEventListener('click', (ev) => {
       const t = ev.target as HTMLElement;
+      const gToggle = t.closest<HTMLElement>('.sb-group__toggle');
+      if (gToggle) {
+        const g = gToggle.closest<HTMLElement>('.sb-group')?.dataset.group;
+        if (g) this.toggleGroup(g);
+        return;
+      }
       const toggle = t.closest<HTMLElement>('.sb-sec__toggle');
       if (toggle) {
         const view = toggle.closest<HTMLElement>('.sb-sec')?.dataset.view as ViewId | undefined;
@@ -320,8 +354,7 @@ export class ViewRouter {
       return;
     }
     const open = this.openSet();
-    host.innerHTML = ViewRouter.SECTIONS.map((s) => {
-      const isOpen = open.has(s.view);
+    const secHtml = (s: (typeof ViewRouter.SECTIONS)[number], isOpen: boolean): string => {
       const v = escapeAttribute(s.view);
       return `<div class="sb-sec${isOpen ? ' is-open' : ''}" data-view="${v}">
           <div class="sb-sec__head">
@@ -332,7 +365,26 @@ export class ViewRouter {
             <div class="sb-sec__content"></div>${s.open ? `<a href="#" class="sb-sec__link" data-sec-open="${v}">${esc(s.open)}</a>` : ''}
           </div>
         </div>`;
-    }).join('');
+    };
+    const parts: string[] = [];
+    for (const s of ViewRouter.SECTIONS) {
+      if (!ViewRouter.GROUPED_VIEWS.has(s.view)) parts.push(secHtml(s, open.has(s.view)));
+    }
+    // U1: los grupos van después de las secciones sueltas, en el orden de
+    // SECTIONS; cada hija conserva su propio estado abierto/cerrado.
+    for (const g of ViewRouter.GROUPS) {
+      const gOpen = this.groupOpen?.get(g.id) !== false;
+      const members = ViewRouter.SECTIONS.filter((s) => g.views.includes(s.view));
+      parts.push(`<div class="sb-group${gOpen ? ' is-open' : ''}" data-group="${escapeAttribute(g.id)}">
+        <div class="sb-sec__head sb-group__head">
+          <button class="sb-sec__toggle sb-group__toggle" id="sb-grp-${escapeAttribute(g.id)}" aria-expanded="${gOpen}" aria-controls="sb-grp-body-${escapeAttribute(g.id)}"><span class="sb-sec__ico">${g.icon(14)}</span><span class="sb-sec__label">${esc(g.label)}</span></button>
+        </div>
+        <div class="sb-grp__body" id="sb-grp-body-${escapeAttribute(g.id)}"${gOpen ? '' : ' hidden'}>
+          ${members.map((s) => secHtml(s, open.has(s.view))).join('')}
+        </div>
+      </div>`);
+    }
+    host.innerHTML = parts.join('');
     this.renderSectionTools();
     // (e): un solo control de la barra lateral, arriba a la izquierda.
     if (collapse) document.getElementById('titlebar-sidebar-slot')?.appendChild(collapse);
@@ -380,6 +432,20 @@ export class ViewRouter {
     }
   }
 
+  /** U1: despliega o pliega un grupo entero (p. ej. «Personalización»). */
+  private setGroupOpen(id: string, isOpen: boolean): void {
+    (this.groupOpen ??= new Map<string, boolean>()).set(id, isOpen);
+    const body = document.getElementById('sb-grp-body-' + id);
+    if (body) body.hidden = !isOpen;
+    document.getElementById('sb-grp-' + id)?.setAttribute('aria-expanded', String(isOpen));
+    document.querySelector(`.sb-group[data-group="${id}"]`)?.classList.toggle('is-open', isOpen);
+  }
+
+  private toggleGroup(id: string): void {
+    this.setGroupOpen(id, !(this.groupOpen?.get(id) !== false));
+    this.saveOpen();
+  }
+
   private toggleSection(view: ViewId): void {
     const open = this.openSet();
     if (open.has(view)) {
@@ -405,6 +471,12 @@ export class ViewRouter {
         }
       }
       open.add(view);
+      this.saveOpen();
+    }
+    // U1: una hija dentro de un grupo plegado no se ve: el grupo se abre.
+    const grp = ViewRouter.GROUPS.find((g) => g.views.includes(view));
+    if (grp && this.groupOpen?.get(grp.id) === false) {
+      this.setGroupOpen(grp.id, true);
       this.saveOpen();
     }
     this.setSectionOpen(view, true);
@@ -841,6 +913,23 @@ export class ViewRouter {
     if (fwd) fwd.disabled = !this.canGoForward();
   }
 
+  /**
+   * Navegación pedida por la persona («Ir a: …» de la paleta): muestra la
+   * vista Y la deja a la vista. En B, una vista que vive en la barra lateral
+   * (Explorador, Búsqueda…) quedaba invisible si la barra o su grupo estaban
+   * plegados: la pantalla no cambiaba (23-nov, visto en pantalla). `show()` no
+   * lo hace porque también la llaman los refrescos, y volver a desplegar una
+   * barra que la persona acaba de plegar sería peor.
+   */
+  public reveal(view: ViewId): void {
+    this.show(view);
+    if (!this.isUnified() || !ViewRouter.SECTIONS.some((s) => s.view === view)) return;
+    if (document.getElementById('sidebar-primary')?.dataset.collapsed === 'true') {
+      document.getElementById('btn-sidebar-collapse')?.click();
+    }
+    this.openSection(view, true);
+  }
+
   /** Selecciona una vista: marca el icono, cambia el panel central y repinta la barra lateral. */
   public show(view: ViewId): void {
     // `view-changed` solo se emite cuando la vista CAMBIA de verdad. Antes se
@@ -1100,10 +1189,14 @@ export class ViewRouter {
         this.paintSessions(body, sessions);
       }
     } catch (e) {
+      // También si la caché ya tiene filas pero el panel no llegó a pintarlas
+      // (sigue en «Cargando sesiones…»): un fallo al PINTAR se tragaba aquí y
+      // la barra quedaba cargando para siempre sin decir nada (23-nov,
+      // cab031 sección 9). Con la lista ya pintada, el error no la borra.
       const host = this.hostFor('agent');
-      if (host && !this.sessionsCache.length) {
+      if (host && (!this.sessionsCache.length || !host.body.querySelector('.sess-search'))) {
         const body = host.body;
-        body.innerHTML = `<div class="empty-state" style="color:var(--danger)">${esc(String(e))}</div>`;
+        body.innerHTML = `<div class="empty-state" style="color:var(--danger)">No se pudo mostrar la lista de sesiones: ${esc(String(e))}</div>`;
       }
     }
   }
@@ -1299,12 +1392,16 @@ export class ViewRouter {
     // una archivada ofrece volver; una activa terminal, salir del
     // historial sin borrarse. Las que aún trabajan no se pueden archivar.
     const archivada = Number(cabeza.archived_at ?? 0) > 0;
+    const convActiva = this.hooks.activeConversationId?.() ?? '';
+    const activa =
+      this.hooks.activeOrderId?.() === id ||
+      (convActiva !== '' && String(cabeza.conversation_id ?? '') === convActiva);
     const accionArchivo = archivada
       ? safeHtml`<button class="icon-btn sess-archive" data-restore="${id}" title="Restaurar: vuelve al historial de sesiones activas">${raw(icons.unarchive(12))}</button>`
       : esArchivable(estadoTexto)
         ? safeHtml`<button class="icon-btn sess-archive" data-archive="${id}" title="Archivar: sale del historial sin borrarse (se puede restaurar)">${raw(icons.archive(12))}</button>`
         : '';
-    return safeHtml`<div class="list-item sess-row${porAprobar ? ' sess-row--pending' : ''}" data-order="${id}" data-conversation="${String(cabeza.conversation_id ?? '')}" title="${nombre}">
+    return safeHtml`<div class="list-item sess-row${porAprobar ? ' sess-row--pending' : ''}${activa ? ' sess-row--active is-active' : ''}" data-order="${id}" data-conversation="${String(cabeza.conversation_id ?? '')}" title="${nombre}"${activa ? raw(' aria-current="true"') : ''}>
       <span class="sess-dot sess-dot--${sinIntegrar && !/fail/i.test(String(estadoTexto ?? '')) ? 'warn' : sessDotClass(String(estadoTexto ?? ''), porAprobar)}" aria-hidden="true"></span>
       <span class="list-item__label">${nombre}</span>
       ${insignia}

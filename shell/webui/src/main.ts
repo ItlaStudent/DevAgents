@@ -256,6 +256,8 @@ document.addEventListener('DOMContentLoaded', async () => {
     chatPanel?.clear();
     chatPanel?.setStatus(`Sesión #${orderId}`, 'idle');
     await missionControl?.loadSession(orderId, conversationId || undefined);
+    // U4: la fila activa (aria-current) se repinta al cambiar de sesión.
+    router.refreshSessions();
   };
 
   // 4. Enrutador de vistas: barra de actividad, barra lateral y panel inferior.
@@ -269,6 +271,9 @@ document.addEventListener('DOMContentLoaded', async () => {
     onOpenExternal: (url) => void bridgeClient.send('shell.open', { target: url }),
     onNewConversation: () => newConversation(),
     onOpenSession: openSession,
+    // U4: la fila de la sesión abierta se marca con aria-current.
+    activeOrderId: () => missionControl?.getActiveOrderId() ?? 0,
+    activeConversationId: () => missionControl?.getActiveConversationId() ?? '',
   });
 
   // UI-ACTION: dispatcher de acciones cosméticas pedidas por agentes/órdenes.
@@ -432,12 +437,20 @@ document.addEventListener('DOMContentLoaded', async () => {
         console.error('[catalogPanel] core.models.list falló:', err);
       }
       try {
-        const sessions = (await core.listSessions()) as Array<{
-          id?: number;
-          title?: string;
-          message_count?: number;
-          conversation_id?: string | null;
-        }>;
+        const [sessions, approvals] = await Promise.all([
+          core.listSessions() as Promise<Array<{
+            id?: number;
+            title?: string;
+            message_count?: number;
+            conversation_id?: string | null;
+            status?: string;
+            status_text?: string;
+          }>>,
+          core.pendingApprovals().catch(() => [] as Array<{ order_id?: number }>),
+        ]);
+        catalogPanel.setAwaitingApproval(
+          (approvals || []).map((a) => String(a.order_id ?? '')).filter((id) => id !== '')
+        );
         catalogPanel.setSessions(
           (sessions || []).slice(0, 100).map((s) => ({
             id: String(s.id ?? ''),
@@ -445,6 +458,8 @@ document.addEventListener('DOMContentLoaded', async () => {
             messageCount: s.message_count ?? 0,
             updatedAt: '',
             conversationId: s.conversation_id ?? null,
+            status: s.status,
+            statusText: s.status_text,
           }))
         );
       } catch (err) {
@@ -1047,7 +1062,7 @@ document.addEventListener('DOMContentLoaded', async () => {
       id: 'view.explorer',
       label: 'Ir a: Explorador de archivos',
       category: 'Navegación',
-      action: () => router.show('explorer'),
+      action: () => router.reveal('explorer'),
     },
     {
       id: 'view.settings',
@@ -1059,19 +1074,19 @@ document.addEventListener('DOMContentLoaded', async () => {
       id: 'view.mcp',
       label: 'Ir a: Conectores MCP',
       category: 'Navegación',
-      action: () => router.show('mcp'),
+      action: () => router.reveal('mcp'),
     },
     {
       id: 'view.monitor',
       label: 'Ir a: Monitor',
       category: 'Navegación',
-      action: () => router.show('monitor'),
+      action: () => router.reveal('monitor'),
     },
     {
       id: 'view.search',
       label: 'Ir a: Búsqueda global',
       category: 'Navegación',
-      action: () => router.show('search'),
+      action: () => router.reveal('search'),
     },
     {
       id: 'view.spaces',
@@ -1083,7 +1098,7 @@ document.addEventListener('DOMContentLoaded', async () => {
       id: 'view.issues',
       label: 'Ir a: Incidencias',
       category: 'Navegación',
-      action: () => router.show('issues'),
+      action: () => router.reveal('issues'),
     },
     {
       id: 'panel.toggle',
@@ -1299,12 +1314,21 @@ document.addEventListener('DOMContentLoaded', async () => {
   document.body.append(workspaceWarning);
   document.addEventListener('devagents:workspace-changed', () => { workspaceWarning.hidden = true; });
 
+  // U6: la alerta «El motor no se inicializó» solo se reevalúa en
+  // refreshStatus; el sondeo de 5 s detecta la transición a listo (o la
+  // pérdida) y la reevalúa sin esperar a enviar una orden.
+  let engineReadySeen = false;
   const syncStatus = async () => {
     try {
       const st = await core.status();
       workspaceWarning.hidden = st.workspaceRoot !== '';
+      if (st.engineReady !== engineReadySeen) {
+        engineReadySeen = st.engineReady;
+        void missionControl?.refreshStatus();
+      }
       updateEngineStatus({
         online: st.engineReady,
+        starting: st.running && !st.engineReady && !st.initError,
         pid: st.pid,
         version: st.version,
         governanceMode: governanceLabel(st.governanceMode),
@@ -1314,6 +1338,7 @@ document.addEventListener('DOMContentLoaded', async () => {
     } catch {
       updateEngineStatus({
         online: false,
+        starting: false,
         pid: 0,
         // sin motor no se inventa la versión desde un literal; se
         // deja vacía para que `formatEngineVersion` muestre «—».

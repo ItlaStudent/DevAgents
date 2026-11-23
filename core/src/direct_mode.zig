@@ -53,7 +53,11 @@ pub const SYSTEM_PROMPT =
     "- Tu respuesta final es lo que el usuario lee en el chat: basa el cierre en los resultados de las herramientas. Cita las rutas ya escritas como trabajo hecho, detalla el resultado de cada ejecución y evita pasos manuales redundantes y emojis.\n";
 
 const PROCESSES_NOTE =
-    "- En la cabina de Windows, para ventanas, servidores y observadores que deben seguir activos tras el turno, usa run_command con background=true. Guarda process_id y lease_generation para consultar process_logs o parar con process_stop. Usa el primer plano para comandos que deban terminar. Si vence el plazo, indica que DevAgents lo detuvo y ofrece relanzarlo en segundo plano.\n";
+    if (@import("builtin").os.tag == .windows)
+        "- En la cabina de Windows, para ventanas, servidores y observadores que deben seguir activos tras el turno, usa run_command con background=true. Guarda process_id y lease_generation para consultar process_logs o parar con process_stop. Usa el primer plano para comandos que deban terminar. Si vence el plazo, indica que DevAgents lo detuvo y ofrece relanzarlo en segundo plano." ++
+            @import("governed_tool_executor.zig").RUN_COMMAND_OS_NOTE ++ "\n"
+    else
+        "-" ++ @import("governed_tool_executor.zig").RUN_COMMAND_OS_NOTE ++ "\n";
 
 /// B1 (10-nov): las firmas de las herramientas ya viajan en sus definiciones
 /// (nombre, descripción y esquema); repetirlas aquí costaba ~1,1 KB por vuelta.

@@ -1,0 +1,10 @@
+Extracto revisado / Reviewed excerpt
+
+R1 — MEDICION DE ESPACIO EN CLON LIMPIO (repo publico)
+Fecha: 23-nov-2026. Procedimiento seguido:
+MEDICIONES (du -sm, GiB):
+  devagents-r1-clone  = 0.83 GiB
+  devagents-r1-prefix = 0.22 GiB  (binarios instalados)
+  devagents-r1-cache  = 0.71 GiB  (caché de compilación)
+  TOTAL               ≈ 1.76 GiB  (sin node_modules del host C++; shell/webui
+                                   usa npm ci aparte, ~decenas de MB)

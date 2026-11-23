@@ -42,6 +42,8 @@ pub const TraceEvent = struct {
     cause: []const u8,
     model_used: []const u8,
     file_path: []const u8,
+    tool: []const u8,
+    command: []const u8,
     sample: []const u8,
     total_len: ?i64,
     closed: ?bool,
@@ -63,15 +65,15 @@ pub const TraceEvent = struct {
 /// TODOS los campos de texto: sirven de lista de `deinit`, porque `source` y
 /// `kind` también son copias propias (vienen de la fila, no del payload).
 const ALL_SLOTS = .{
-    "source",     "kind",  "task_id",    "provider",  "model",  "key_label", "status",
-    "error_name", "cause", "model_used", "file_path", "sample",
+    "source",     "kind",  "task_id",    "provider",  "model", "key_label", "status",
+    "error_name", "cause", "model_used", "file_path", "tool",  "command",   "sample",
 };
 
 /// Los campos de texto que se copian del payload (nombre de campo STRUCT ==
 /// nombre de campo JSON). `source`/`kind` no están aquí: vienen de la fila.
 const STRING_SLOTS = .{
-    "task_id", "provider",   "model",     "key_label", "status", "error_name",
-    "cause",   "model_used", "file_path", "sample",
+    "task_id", "provider",   "model",     "key_label", "status",  "error_name",
+    "cause",   "model_used", "file_path", "tool",      "command", "sample",
 };
 
 /// Carga la traza de la orden `order_id` (o de la última existente si `null`).
@@ -130,6 +132,8 @@ pub fn loadTrace(allocator: std.mem.Allocator, conn: db.Connection, order_id: ?i
             .cause = "",
             .model_used = "",
             .file_path = "",
+            .tool = "",
+            .command = "",
             .sample = "",
             .total_len = null,
             .closed = null,
@@ -234,6 +238,34 @@ fn countKind(trace: *const OrderTrace, kind: []const u8) usize {
     return n;
 }
 
+/// F1.4 — repetición acotada: deja en `trace.events` solo los eventos HASTA el
+/// primero que menciona `needle` (sin distinguir mayúsculas) en su `kind`, su
+/// `source` o cualquier campo de texto del payload, INCLUSIVE. Devuelve el
+/// índice del evento de corte, o `null` si ninguno coincide (y entonces no se
+/// toca nada). Es la pieza de «repetir una orden terminada hasta una llamada
+/// concreta a una herramienta»: la misma traza, cortada donde interesa.
+pub fn cutAtFirstMatch(trace: *OrderTrace, needle: []const u8) ?usize {
+    if (needle.len == 0) return null;
+    const items = trace.events.items;
+    for (items, 0..) |*ev, i| {
+        if (eventMentions(ev, needle)) {
+            // Los eventos que quedan fuera liberan sus cadenas ANTES de
+            // soltar el slice: si no, `deinit` no los alcanza nunca.
+            for (items[i + 1 ..]) |*cut| cut.deinit(trace.allocator);
+            trace.events.shrinkRetainingCapacity(i + 1);
+            return i;
+        }
+    }
+    return null;
+}
+
+fn eventMentions(ev: *const TraceEvent, needle: []const u8) bool {
+    inline for (ALL_SLOTS) |f| {
+        if (std.ascii.indexOfIgnoreCase(@field(ev, f), needle) != null) return true;
+    }
+    return false;
+}
+
 fn formatTraceOuter(allocator: std.mem.Allocator, trace: *const OrderTrace, full: bool) ![]u8 {
     var out = std.ArrayList(u8).empty;
     errdefer out.deinit(allocator);
@@ -277,6 +309,8 @@ fn formatTraceOuter(allocator: std.mem.Allocator, trace: *const OrderTrace, full
         try field(&out, allocator, "cause", ev.cause);
         try field(&out, allocator, "model_used", ev.model_used);
         try field(&out, allocator, "file_path", ev.file_path);
+        try field(&out, allocator, "tool", ev.tool);
+        try field(&out, allocator, "command", ev.command);
         if (ev.total_len) |tl| {
             try out.appendSlice(allocator, "  total_len: ");
             try appendInt(&out, allocator, tl);
@@ -576,6 +610,46 @@ test "B4: la traza por defecto omite content_delta y anuncia cuantos suprimio" {
     try std.testing.expect(std.mem.indexOf(u8, with_full, "[content_delta]") != null);
     // Con --full no hay linea de suprimidos.
     try std.testing.expect(std.mem.indexOf(u8, with_full, "content_delta suprimidos") == null);
+}
+
+test "F1.4: cutAtFirstMatch repite la traza hasta la llamada concreta (y sin match no toca nada)" {
+    const allocator = std.testing.allocator;
+    var conn = try db.Connection.open(allocator, ":memory:");
+    defer conn.close();
+    var migrator = db.Migrator.init(allocator);
+    try migrator.migrate(conn, &db.runtime_schema);
+    try conn.exec("INSERT INTO orders (id, project_id, user_prompt, status, created_at) VALUES (302, 'p', 'p', 'done', 1000)");
+    try insertEvent(conn, 1500, "plan_approved", "{\"tasks\":2}", 302);
+    try insertEvent(conn, 1501, "task_started", "{\"task_id\":\"t1\",\"model\":\"m1\"}", 302);
+    try insertEvent(conn, 1502, "tool_call", "{\"tool\":\"write_file\",\"file_path\":\"src/a.zig\"}", 302);
+    try insertEvent(conn, 1503, "tool_call", "{\"tool\":\"run_command\",\"sample\":\"zig build\"}", 302);
+    try insertEvent(conn, 1504, "order_done", "{\"completed\":1}", 302);
+
+    var trace = try loadTrace(allocator, conn, 302);
+    defer trace.deinit();
+    try std.testing.expectEqual(@as(usize, 5), trace.events.items.len);
+
+    // Corte en la PRIMERA tool_call: quedan 3 eventos (plan, task, 1ª tool_call).
+    const idx = cutAtFirstMatch(&trace, "write_file");
+    try std.testing.expectEqual(@as(?usize, 2), idx);
+    try std.testing.expectEqual(@as(usize, 3), trace.events.items.len);
+    const txt = try formatTraceOpt(allocator, &trace, true);
+    defer allocator.free(txt);
+    try std.testing.expect(std.mem.indexOf(u8, txt, "[tool_call]") != null);
+    try std.testing.expect(std.mem.indexOf(u8, txt, "run_command") == null);
+    try std.testing.expect(std.mem.indexOf(u8, txt, "order_done") == null);
+
+    // Sin coincidencia: no se toca nada.
+    var trace2 = try loadTrace(allocator, conn, 302);
+    defer trace2.deinit();
+    try std.testing.expect(cutAtFirstMatch(&trace2, "no_existe_esto") == null);
+    try std.testing.expectEqual(@as(usize, 5), trace2.events.items.len);
+
+    // Mayúsculas no importan; campo de payload también cuenta.
+    var trace3 = try loadTrace(allocator, conn, 302);
+    defer trace3.deinit();
+    try std.testing.expectEqual(@as(?usize, 3), cutAtFirstMatch(&trace3, "RUN_COMMAND"));
+    try std.testing.expectEqual(@as(usize, 4), trace3.events.items.len);
 }
 
 test "B4: sin deltas no hay linea de suprimidos" {

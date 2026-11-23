@@ -28,6 +28,7 @@ const project_rules = @import("project_rules.zig");
 const cli_accounts = @import("cli_accounts.zig");
 const doctor = @import("doctor.zig");
 const updater = @import("updater.zig");
+const acp_registry = @import("acp_registry.zig");
 const confined_fs = @import("confined_fs.zig");
 const hooks = @import("hooks.zig");
 const providers = @import("providers");
@@ -42,6 +43,7 @@ const tool_discovery = @import("tool_discovery.zig");
 const pixel_registry = @import("pixel_registry.zig");
 const session_store = @import("session_store.zig");
 const audit_pipeline = @import("audit_pipeline.zig");
+const order_receipt = @import("order_receipt.zig");
 const engram_memory = @import("engram_memory.zig");
 const local_memory = @import("local_memory.zig");
 const pricing_revalidator = @import("pricing_revalidator.zig");
@@ -62,6 +64,7 @@ const delegation = @import("delegation.zig");
 const governed_tool_executor = @import("governed_tool_executor.zig");
 const issues = @import("issues.zig");
 const order_progress = @import("order_progress.zig");
+const review_notes = @import("review_notes.zig");
 
 // E5.27: secretos limitados al proveedor y a la raiz registrados por key-admin.
 fn issueStoreAuth(st: *CoreState, allocator: std.mem.Allocator, source: issues.Source, base_url: []const u8) !?[]u8 {
@@ -3358,6 +3361,15 @@ fn submitSync(handle: ?*anyopaque, order_text: [*:0]const u8, project_id: [*:0]c
     sup.setSwarmJson(forced_selection.swarm_json);
     sup.deterministic = st.plan_deterministic;
     sup.wait_for_plan_approval = wait_for_plan_approval;
+    // U4: la fila nace aquí con su hilo y el mensaje del usuario, como en el
+    // submit async; processOrder planifica SOBRE ella (reuse_order_id). Si la
+    // planificación falla, su errdefer la cierra como failed y la orden sigue
+    // en su sesión. Antes se adivinaba la fila por MAX(id) tras el fallo, lo
+    // que con host y MCP escribiendo a la vez podía vincular la orden ajena.
+    const reserved_id = superagent.Superagent.insertOrderRowWithConversation(st.db_conn, proj, text, "pending", conv_id, health.nowSeconds(st.db_conn)) catch
+        return @intFromEnum(err(.internal, "da_order_submit: no se pudo reservar la fila de la orden"));
+    saveMessageToDb(st.sessions, reserved_id, "user", text, st.db_conn);
+    sup.reuse_order_id = reserved_id;
     var outcome = sup.processOrder(proj, text, &.{}, backend, disc.dbk, disc.inv) catch |e| {
         setLastError(@errorName(e));
         const rec = aa.create(OrderRecord) catch return @intFromEnum(err(.oom, "da_order_submit: OOM"));
@@ -3421,8 +3433,8 @@ fn submitSync(handle: ?*anyopaque, order_text: [*:0]const u8, project_id: [*:0]c
     st.orders_mutex.unlock();
     if (outcome.status == .clarifying) bumpClarifyRounds(st, rec);
 
-    // SESSIONS-PERSIST-06: persistir turnos de conversación.
-    saveMessageToDb(st.sessions, order_id, "user", text, st.db_conn);
+    // SESSIONS-PERSIST-06: el turno del usuario ya se guardó al reservar la
+    // fila (U4); aquí solo el del agente.
     saveMessageToDb(st.sessions, order_id, "agent", outcome.plan.understanding, st.db_conn);
 
     out_order.* = orderIdToHandle(order_id);
@@ -3935,8 +3947,8 @@ fn planThreadFn(ctx: *PlanContext) void {
         r.outcome = outcome;
         r.questions = aa.dupe(u8, questions) catch "[]";
         if (outcome.status == .clarifying) bumpClarifyRounds(st, r);
-        // SESSIONS-PERSIST-06: persistir turnos.
-        saveMessageToDb(st.sessions, outcome.order_id, "user", r.text, st.db_conn);
+        // SESSIONS-PERSIST-06: persistir el turno del agente. El mensaje del
+        // usuario ya quedó guardado al enviar la orden (U4, 22-nov).
         saveMessageToDb(st.sessions, outcome.order_id, "agent", outcome.plan.understanding, st.db_conn);
     } else {
         outcome.plan.deinit();
@@ -4203,7 +4215,7 @@ fn submitAsyncWithIssue(handle: ?*anyopaque, order_text: [*:0]const u8, project_
             _ = err(.internal, @errorName(rollback_error));
         };
     };
-    const order_id = superagent.Superagent.insertOrderRow(st.db_conn, proj, text, "pending", health.nowSeconds(st.db_conn)) catch
+    const order_id = superagent.Superagent.insertOrderRowWithConversation(st.db_conn, proj, text, "pending", conv_id, health.nowSeconds(st.db_conn)) catch
         return @intFromEnum(err(.internal, "da_order_submit_async: no se pudo reservar la fila de la orden"));
     if (issue) |linked| {
         issues.linkOrder(st.db_conn, order_id, linked.*) catch
@@ -4262,6 +4274,12 @@ fn submitAsyncWithIssue(handle: ?*anyopaque, order_text: [*:0]const u8, project_
     };
     st.orders_mutex.unlock();
     out_order.* = orderIdToHandle(order_id);
+
+    // U4 (22-nov): el mensaje del usuario se persiste AL ENVIAR, no al terminar
+    // la planificación — una orden fallida o cancelada en planificación debe
+    // mostrar al menos lo que la persona escribió (la orden 68 del 22-nov no
+    // tenía ni mensajes). planThreadFn ya no lo repite al cerrar el plan.
+    saveMessageToDb(st.sessions, order_id, "user", text, st.db_conn);
 
     st.plan_done = false;
     st.plan_ok = false;
@@ -4866,6 +4884,210 @@ pub export fn da_update_pending_apply_json(handle: ?*anyopaque, out_json: ?*?[*:
     defer aa.free(body);
     out.* = ownedCStr(body) orelse return @intFromEnum(err(.oom, "OOM"));
     return @intFromEnum(ok());
+}
+
+// ── F2.2: registro ACP ────────────────────────────────────────
+
+/// Dependencias de red del registro ACP: las mismas inyectables que el
+/// actualizador (en tests no se sale a la red).
+fn acpDeps() updater.Deps {
+    return updateDeps();
+}
+
+/// Registro ACP cacheado o refrescado. `refresh != 0` fuerza la red; si no,
+/// se usa la caché y solo se sale a la red cuando no hay caché usable.
+fn acpRegistryFor(aa: std.mem.Allocator, data_dir: []const u8, refresh: bool) !acp_registry.Registry {
+    if (!refresh) {
+        if (try acp_registry.loadCached(aa, data_dir)) |cached| return cached;
+    }
+    const deps = acpDeps();
+    return acp_registry.refresh(aa, data_dir, deps.fetch, deps.ctx);
+}
+
+/// Lista los agentes del registro ACP oficial. `refresh` fuerza bajar el
+/// JSON del registro; sin él se responde desde la caché (o se baja una vez
+/// si no hay caché). Devuelve {ok, from_cache, agents:[...]}.
+pub export fn da_acp_registry_list_json(handle: ?*anyopaque, refresh: c_int, out_json: *[*:0]u8) callconv(.c) c_int {
+    if (handle == null) return @intFromEnum(err(.invalid_arg, "da_acp_registry_list_json: null handle"));
+    const st: *CoreState = @ptrCast(@alignCast(handle));
+    const aa = st.arena.child_allocator;
+    const data_dir = updateDataDir(st) orelse
+        return @intFromEnum(err(.invalid_state, "da_acp_registry_list_json: sin carpeta de datos (sesión en memoria)"));
+    var reg = acpRegistryFor(aa, data_dir, refresh != 0) catch |e| {
+        var ebuf: [160]u8 = undefined;
+        const msg = std.fmt.bufPrint(&ebuf, "da_acp_registry_list_json: {s}", .{@errorName(e)}) catch "da_acp_registry_list_json: registro no disponible";
+        return @intFromEnum(err(.internal, msg));
+    };
+    defer reg.deinit(aa);
+
+    var out: std.Io.Writer.Allocating = .init(aa);
+    defer out.deinit();
+    var js: std.json.Stringify = .{ .writer = &out.writer, .options = .{} };
+    js.beginObject() catch return @intFromEnum(err(.internal, "da_acp_registry_list_json: OOM"));
+    js.objectField("ok") catch return @intFromEnum(err(.internal, "da_acp_registry_list_json: OOM"));
+    js.write(true) catch return @intFromEnum(err(.internal, "da_acp_registry_list_json: OOM"));
+    js.objectField("agents") catch return @intFromEnum(err(.internal, "da_acp_registry_list_json: OOM"));
+    js.beginArray() catch return @intFromEnum(err(.internal, "da_acp_registry_list_json: OOM"));
+    for (reg.agents) |*g| {
+        js.beginObject() catch return @intFromEnum(err(.internal, "da_acp_registry_list_json: OOM"));
+        js.objectField("id") catch return @intFromEnum(err(.internal, "da_acp_registry_list_json: OOM"));
+        js.write(g.id) catch return @intFromEnum(err(.internal, "da_acp_registry_list_json: OOM"));
+        js.objectField("name") catch return @intFromEnum(err(.internal, "da_acp_registry_list_json: OOM"));
+        js.write(g.name) catch return @intFromEnum(err(.internal, "da_acp_registry_list_json: OOM"));
+        js.objectField("version") catch return @intFromEnum(err(.internal, "da_acp_registry_list_json: OOM"));
+        js.write(g.version) catch return @intFromEnum(err(.internal, "da_acp_registry_list_json: OOM"));
+        js.objectField("description") catch return @intFromEnum(err(.internal, "da_acp_registry_list_json: OOM"));
+        js.write(g.description) catch return @intFromEnum(err(.internal, "da_acp_registry_list_json: OOM"));
+        js.objectField("repository") catch return @intFromEnum(err(.internal, "da_acp_registry_list_json: OOM"));
+        js.write(g.repository) catch return @intFromEnum(err(.internal, "da_acp_registry_list_json: OOM"));
+        js.objectField("license") catch return @intFromEnum(err(.internal, "da_acp_registry_list_json: OOM"));
+        js.write(g.license) catch return @intFromEnum(err(.internal, "da_acp_registry_list_json: OOM"));
+        js.objectField("binary_platforms") catch return @intFromEnum(err(.internal, "da_acp_registry_list_json: OOM"));
+        js.beginArray() catch return @intFromEnum(err(.internal, "da_acp_registry_list_json: OOM"));
+        for (g.binaries) |*b| js.write(b.platform) catch return @intFromEnum(err(.internal, "da_acp_registry_list_json: OOM"));
+        js.endArray() catch return @intFromEnum(err(.internal, "da_acp_registry_list_json: OOM"));
+        js.objectField("has_npx") catch return @intFromEnum(err(.internal, "da_acp_registry_list_json: OOM"));
+        js.write(g.npx != null) catch return @intFromEnum(err(.internal, "da_acp_registry_list_json: OOM"));
+        js.endObject() catch return @intFromEnum(err(.internal, "da_acp_registry_list_json: OOM"));
+    }
+    js.endArray() catch return @intFromEnum(err(.internal, "da_acp_registry_list_json: OOM"));
+    js.endObject() catch return @intFromEnum(err(.internal, "da_acp_registry_list_json: OOM"));
+    out_json.* = ownedCStr(out.written()) orelse return @intFromEnum(err(.oom, "da_acp_registry_list_json: OOM"));
+    return @intFromEnum(ok());
+}
+
+/// Extracción inyectable solo para tests (producción: `tar` del sistema).
+var acp_test_extract: ?acp_registry.ExtractFn = null;
+
+/// Instala el binario de un agente del registro ACP: descarga el archive,
+/// verifica SHA-256 contra la entrada del registro, extrae con `tar`,
+/// resuelve `cmd` y escribe `manifest.json`. `platform` (opcional) fuerza
+/// una plataforma concreta del registro. Devuelve {ok, dir, argv, ...}.
+pub export fn da_acp_agent_install_json(handle: ?*anyopaque, agent_id: ?[*:0]const u8, platform: ?[*:0]const u8, out_json: *[*:0]u8) callconv(.c) c_int {
+    if (handle == null) return @intFromEnum(err(.invalid_arg, "da_acp_agent_install_json: null handle"));
+    const st: *CoreState = @ptrCast(@alignCast(handle));
+    const aa = st.arena.child_allocator;
+    const id = if (agent_id) |p| std.mem.span(p) else "";
+    if (id.len == 0) return @intFromEnum(err(.invalid_arg, "da_acp_agent_install_json: falta agent_id"));
+    const plat = if (platform) |p| std.mem.span(p) else null;
+    const data_dir = updateDataDir(st) orelse
+        return @intFromEnum(err(.invalid_state, "da_acp_agent_install_json: sin carpeta de datos (sesión en memoria)"));
+    var reg = acpRegistryFor(aa, data_dir, false) catch |e| {
+        var ebuf: [160]u8 = undefined;
+        const msg = std.fmt.bufPrint(&ebuf, "da_acp_agent_install_json: {s}", .{@errorName(e)}) catch "da_acp_agent_install_json: registro no disponible";
+        return @intFromEnum(err(.internal, msg));
+    };
+    defer reg.deinit(aa);
+    const deps = acpDeps();
+    var inst = acp_registry.install(aa, data_dir, &reg, id, plat, deps.fetch, deps.ctx, acp_test_extract orelse acp_registry.extractWithTar) catch |e| {
+        var ebuf: [192]u8 = undefined;
+        const msg = std.fmt.bufPrint(&ebuf, "da_acp_agent_install_json: {s}", .{@errorName(e)}) catch "da_acp_agent_install_json: no se pudo instalar";
+        return @intFromEnum(err(.internal, msg));
+    };
+    defer inst.deinit(aa);
+
+    var out: std.Io.Writer.Allocating = .init(aa);
+    defer out.deinit();
+    var js: std.json.Stringify = .{ .writer = &out.writer, .options = .{} };
+    js.beginObject() catch return @intFromEnum(err(.internal, "da_acp_agent_install_json: OOM"));
+    js.objectField("ok") catch return @intFromEnum(err(.internal, "da_acp_agent_install_json: OOM"));
+    js.write(true) catch return @intFromEnum(err(.internal, "da_acp_agent_install_json: OOM"));
+    js.objectField("agent_id") catch return @intFromEnum(err(.internal, "da_acp_agent_install_json: OOM"));
+    js.write(inst.agent_id) catch return @intFromEnum(err(.internal, "da_acp_agent_install_json: OOM"));
+    js.objectField("version") catch return @intFromEnum(err(.internal, "da_acp_agent_install_json: OOM"));
+    js.write(inst.version) catch return @intFromEnum(err(.internal, "da_acp_agent_install_json: OOM"));
+    js.objectField("platform") catch return @intFromEnum(err(.internal, "da_acp_agent_install_json: OOM"));
+    js.write(inst.platform) catch return @intFromEnum(err(.internal, "da_acp_agent_install_json: OOM"));
+    js.objectField("dir") catch return @intFromEnum(err(.internal, "da_acp_agent_install_json: OOM"));
+    js.write(inst.dir) catch return @intFromEnum(err(.internal, "da_acp_agent_install_json: OOM"));
+    js.objectField("argv") catch return @intFromEnum(err(.internal, "da_acp_agent_install_json: OOM"));
+    js.beginArray() catch return @intFromEnum(err(.internal, "da_acp_agent_install_json: OOM"));
+    for (inst.argv) |s| js.write(s) catch return @intFromEnum(err(.internal, "da_acp_agent_install_json: OOM"));
+    js.endArray() catch return @intFromEnum(err(.internal, "da_acp_agent_install_json: OOM"));
+    js.endObject() catch return @intFromEnum(err(.internal, "da_acp_agent_install_json: OOM"));
+    out_json.* = ownedCStr(out.written()) orelse return @intFromEnum(err(.oom, "da_acp_agent_install_json: OOM"));
+    return @intFromEnum(ok());
+}
+
+const AcpTestNet = struct {
+    fn fetch(_: ?*anyopaque, a: std.mem.Allocator, url: []const u8, _: updater.FetchKind, _: usize) anyerror!updater.Response {
+        if (std.mem.indexOf(u8, url, "example.com") != null)
+            return .{ .status = 200, .body = try a.dupe(u8, "fake-archive") };
+        return .{ .status = 404, .body = try a.dupe(u8, "") };
+    }
+};
+
+fn acpTestExtract(_: std.mem.Allocator, _: []const u8, dest: []const u8) !void {
+    var threaded = std.Io.Threaded.init(std.testing.allocator, .{});
+    defer threaded.deinit();
+    const name = if (builtin.os.tag == .windows) "demo.exe" else "demo";
+    const exe = try std.fs.path.join(std.testing.allocator, &.{ dest, name });
+    defer std.testing.allocator.free(exe);
+    try std.Io.Dir.cwd().writeFile(threaded.io(), .{ .sub_path = exe, .data = "MZ" });
+}
+
+test "F2.2: C-ABI lista el registro cacheado e instala un agente con huella verificada" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const db_path = try isolatedTestPath(&tmp, "acp-registry.db");
+    defer a.free(db_path);
+    const data_dir = std.fs.path.dirname(db_path).?;
+
+    // Registro cacheado con la huella real del archive de prueba.
+    const hex = updater.sha256Hex("fake-archive");
+    const plat = if (builtin.os.tag == .windows) "windows-x86_64" else "linux-x86_64";
+    const cmd = if (builtin.os.tag == .windows) "demo.exe" else "./demo";
+    const reg_json = try std.fmt.allocPrint(a,
+        \\{{"version":"1.0.0","agents":[{{"id":"demo","name":"Demo","version":"1.2.3","description":"agente de prueba","repository":"https://example.com/demo","license":"MIT","distribution":{{"binary":{{"{s}":{{"archive":"https://example.com/d.bin","cmd":"{s}","sha256":"{s}"}}}},"npx":{{"package":"demo@1.2.3"}}}}}}]}}
+    , .{ plat, cmd, hex[0..] });
+    defer a.free(reg_json);
+    const cache_path = try std.fs.path.join(a, &.{ data_dir, "acp-registry.json" });
+    defer a.free(cache_path);
+    {
+        var threaded = std.Io.Threaded.init(a, .{});
+        defer threaded.deinit();
+        try std.Io.Dir.cwd().writeFile(threaded.io(), .{ .sub_path = cache_path, .data = reg_json });
+    }
+
+    var handle: ?*anyopaque = null;
+    try std.testing.expectEqual(@as(c_int, 0), da_core_init(&handle, db_path.ptr));
+    defer _ = da_core_shutdown(handle);
+
+    var out: [*:0]u8 = undefined;
+    try std.testing.expectEqual(@as(c_int, 0), da_acp_registry_list_json(handle, 0, &out));
+    defer da_string_free(out);
+    var listed = try std.json.parseFromSlice(std.json.Value, a, std.mem.span(out), .{});
+    defer listed.deinit();
+    try std.testing.expect(listed.value.object.get("ok").?.bool);
+    const agents = listed.value.object.get("agents").?.array.items;
+    try std.testing.expectEqual(@as(usize, 1), agents.len);
+    try std.testing.expectEqualStrings("demo", agents[0].object.get("id").?.string);
+    try std.testing.expect(agents[0].object.get("has_npx").?.bool);
+
+    // Install: red y extracción inyectadas; la huella se verifica de verdad.
+    var net = AcpTestNet{};
+    _ = &net;
+    update_test_deps = .{ .ctx = null, .fetch = AcpTestNet.fetch, .verify = updateNoVerify };
+    defer update_test_deps = null;
+    acp_test_extract = acpTestExtract;
+    defer acp_test_extract = null;
+    var iout: [*:0]u8 = undefined;
+    try std.testing.expectEqual(@as(c_int, 0), da_acp_agent_install_json(handle, "demo", null, &iout));
+    defer da_string_free(iout);
+    var inst = try std.json.parseFromSlice(std.json.Value, a, std.mem.span(iout), .{});
+    defer inst.deinit();
+    try std.testing.expect(inst.value.object.get("ok").?.bool);
+    try std.testing.expectEqualStrings("1.2.3", inst.value.object.get("version").?.string);
+    const argv = inst.value.object.get("argv").?.array.items;
+    try std.testing.expect(argv.len >= 1);
+    try std.testing.expect(std.mem.endsWith(u8, argv[0].string, if (builtin.os.tag == .windows) "demo.exe" else "demo"));
+    // El manifiesto existe junto al ejecutable.
+    const man = try std.fs.path.join(a, &.{ inst.value.object.get("dir").?.string, "manifest.json" });
+    defer a.free(man);
+    var threaded = std.Io.Threaded.init(a, .{});
+    defer threaded.deinit();
+    try std.Io.Dir.cwd().access(threaded.io(), man, .{});
 }
 
 const UpdateTestNet = struct {
@@ -5628,6 +5850,170 @@ pub export fn da_repo_search(
     repo_search.writeJson(&buf.writer, res) catch
         return @intFromEnum(err(.internal, "da_repo_search: serializacion fallo"));
     out.* = ownedCStr(buf.written()) orelse return @intFromEnum(err(.oom, "OOM"));
+    return @intFromEnum(ok());
+}
+
+/// F2.3 (incremento): explica el repo con citas `archivo:line`
+/// verificadas por la misma maquinaria del auditor (audit_citas). La
+/// explicación se genera por el router (da_complete_text); si no cita nada o
+/// alguna cita no se sostiene → ok:false con el detalle, nunca un PASS falso.
+fn repoExplainResultJson(a: std.mem.Allocator, raiz: []const u8, explanation: []const u8, provider: []const u8, model: []const u8) ![]u8 {
+    var res = try audit_citas.verifica(a, raiz, explanation);
+    defer res.deinit(a);
+    var out: std.Io.Writer.Allocating = .init(a);
+    defer out.deinit();
+    var js: std.json.Stringify = .{ .writer = &out.writer, .options = .{} };
+    js.beginObject() catch return error.WriteFailed;
+    js.objectField("citations") catch return error.WriteFailed;
+    js.beginObject() catch return error.WriteFailed;
+    js.objectField("total") catch return error.WriteFailed;
+    js.write(res.total) catch return error.WriteFailed;
+    js.objectField("verificadas") catch return error.WriteFailed;
+    js.write(res.verificadas) catch return error.WriteFailed;
+    js.objectField("solo_existencia") catch return error.WriteFailed;
+    js.write(res.solo_existencia) catch return error.WriteFailed;
+    js.objectField("fallidas") catch return error.WriteFailed;
+    js.write(res.fallidas) catch return error.WriteFailed;
+    if (res.fallidas > 0 and res.resumen.len > 0) {
+        js.objectField("fallos") catch return error.WriteFailed;
+        js.write(res.resumen) catch return error.WriteFailed;
+    }
+    js.endObject() catch return error.WriteFailed;
+    js.objectField("provider") catch return error.WriteFailed;
+    js.write(provider) catch return error.WriteFailed;
+    js.objectField("model") catch return error.WriteFailed;
+    js.write(model) catch return error.WriteFailed;
+    if (res.total == 0) {
+        js.objectField("ok") catch return error.WriteFailed;
+        js.write(false) catch return error.WriteFailed;
+        js.objectField("error") catch return error.WriteFailed;
+        js.write("la explicacion no cita ningun archivo:line") catch return error.WriteFailed;
+    } else if (res.fallidas > 0) {
+        js.objectField("ok") catch return error.WriteFailed;
+        js.write(false) catch return error.WriteFailed;
+        js.objectField("error") catch return error.WriteFailed;
+        js.write("citas no verificadas: la explicacion no se sostiene") catch return error.WriteFailed;
+        js.objectField("explanation") catch return error.WriteFailed;
+        js.write(explanation) catch return error.WriteFailed;
+    } else {
+        js.objectField("ok") catch return error.WriteFailed;
+        js.write(true) catch return error.WriteFailed;
+        js.objectField("explanation") catch return error.WriteFailed;
+        js.write(explanation) catch return error.WriteFailed;
+    }
+    js.endObject() catch return error.WriteFailed;
+    return a.dupe(u8, out.written());
+}
+
+pub export fn da_repo_explain_json(
+    handle: ?*anyopaque,
+    args_json: [*:0]const u8,
+    out_json: *[*:0]u8,
+) callconv(.c) c_int {
+    if (handle == null) return @intFromEnum(err(.invalid_arg, "da_repo_explain_json: null handle"));
+    const st: *CoreState = @ptrCast(@alignCast(handle));
+    var arena = std.heap.ArenaAllocator.init(st.arena.child_allocator);
+    defer arena.deinit();
+    const aa = arena.allocator();
+
+    var parsed = std.json.parseFromSlice(std.json.Value, aa, std.mem.span(args_json), .{}) catch
+        return @intFromEnum(err(.invalid_arg, "da_repo_explain_json: JSON invalido"));
+    defer parsed.deinit();
+    if (parsed.value != .object)
+        return @intFromEnum(err(.invalid_arg, "da_repo_explain_json: args debe ser objeto"));
+    const obj = parsed.value.object;
+    const q_v = obj.get("question") orelse return @intFromEnum(err(.invalid_arg, "da_repo_explain_json: falta question"));
+    if (q_v != .string or q_v.string.len == 0 or q_v.string.len > 512)
+        return @intFromEnum(err(.invalid_arg, "da_repo_explain_json: question debe ser string 1..512"));
+
+    var root_buf: [4096]u8 = undefined;
+    var root: []const u8 = workspace.effectiveRoot(&root_buf);
+    if (obj.get("root")) |v| {
+        if (v == .string and v.string.len > 0) root = v.string;
+    }
+    var max_results: usize = 10;
+    if (obj.get("max_results")) |v| {
+        if (v == .integer and v.integer > 0) max_results = @min(@as(usize, @intCast(v.integer)), 25);
+    }
+
+    var threaded = std.Io.Threaded.init(aa, .{});
+    defer threaded.deinit();
+    const res = repo_search.search(aa, threaded.io(), root, q_v.string, .{ .max_results = max_results }) catch |e| switch (e) {
+        error.NotARepo => return @intFromEnum(err(.invalid_arg, "da_repo_explain_json: root no es un repo git")),
+        error.IoFailed => return @intFromEnum(err(.internal, "da_repo_explain_json: fallo de E/S indexando")),
+        error.OutOfMemory => return @intFromEnum(err(.oom, "OOM")),
+    };
+    defer res.deinit();
+    if (res.matches.len == 0) {
+        out_json.* = ownedCStr("{\"ok\":false,\"error\":\"sin coincidencias en el repo para la pregunta\"}") orelse
+            return @intFromEnum(err(.oom, "OOM"));
+        return @intFromEnum(ok());
+    }
+
+    // Contexto acotado: cada bloque abre con su cita exacta archivo:line.
+    var ctx: std.Io.Writer.Allocating = .init(aa);
+    defer ctx.deinit();
+    for (res.matches) |m| {
+        if (ctx.written().len > 12000) break;
+        ctx.writer.print("{s}:{d}\n{s}\n\n", .{ m.path, m.line, m.snippet }) catch break;
+    }
+
+    const sys = "Eres un documentador de codigo. Explicas el proyecto respondiendo la pregunta con precision. REGLA DURA: cada afirmacion sobre el codigo lleva su cita `archivo:line` (ruta relativa al repo, linea 1-based) copiada EXACTAMENTE de las coincidencias del contexto; nunca inventes rutas ni lineas. Si el contexto no alcanza para responder, dilo y cita lo mas cercano.";
+    var prompt: std.Io.Writer.Allocating = .init(aa);
+    defer prompt.deinit();
+    prompt.writer.print(
+        \\Pregunta: {s}
+        \\
+        \\Contexto del repositorio (cada bloque abre con su cita archivo:line):
+        \\{s}
+        \\Escribe la explicacion en markdown. Cada parrafo que afirme algo del codigo debe citar archivo:line.
+    , .{ q_v.string, ctx.written() }) catch return @intFromEnum(err(.internal, "da_repo_explain_json: prompt fallo"));
+
+    const sys_z = aa.dupeZ(u8, sys) catch return @intFromEnum(err(.oom, "OOM"));
+    const usr_z = aa.dupeZ(u8, prompt.written()) catch return @intFromEnum(err(.oom, "OOM"));
+    var comp_out: [*:0]u8 = undefined;
+    const crc = da_complete_text(handle, sys_z, usr_z, &comp_out);
+    if (crc != 0) return crc;
+    defer da_string_free(comp_out);
+
+    var cparsed = std.json.parseFromSlice(std.json.Value, aa, std.mem.span(comp_out), .{}) catch
+        return @intFromEnum(err(.internal, "da_repo_explain_json: respuesta del modelo ilegible"));
+    defer cparsed.deinit();
+    var cok = false;
+    if (cparsed.value == .object) {
+        if (cparsed.value.object.get("ok")) |okv| cok = okv == .bool and okv.bool;
+    }
+    if (!cok) {
+        var msg: []const u8 = "el modelo no pudo generar la explicacion";
+        if (cparsed.value == .object) {
+            if (cparsed.value.object.get("error")) |e| {
+                if (e == .string) msg = e.string;
+            }
+        }
+        var out: std.Io.Writer.Allocating = .init(aa);
+        defer out.deinit();
+        var js: std.json.Stringify = .{ .writer = &out.writer, .options = .{} };
+        js.beginObject() catch return @intFromEnum(err(.internal, "da_repo_explain_json: serializacion fallo"));
+        js.objectField("ok") catch return @intFromEnum(err(.internal, "da_repo_explain_json: serializacion fallo"));
+        js.write(false) catch return @intFromEnum(err(.internal, "da_repo_explain_json: serializacion fallo"));
+        js.objectField("error") catch return @intFromEnum(err(.internal, "da_repo_explain_json: serializacion fallo"));
+        js.write(msg) catch return @intFromEnum(err(.internal, "da_repo_explain_json: serializacion fallo"));
+        js.endObject() catch return @intFromEnum(err(.internal, "da_repo_explain_json: serializacion fallo"));
+        out_json.* = ownedCStr(out.written()) orelse return @intFromEnum(err(.oom, "OOM"));
+        return @intFromEnum(ok());
+    }
+    const text_v = cparsed.value.object.get("text") orelse
+        return @intFromEnum(err(.internal, "da_repo_explain_json: respuesta sin text"));
+    if (text_v != .string or text_v.string.len == 0)
+        return @intFromEnum(err(.internal, "da_repo_explain_json: respuesta sin text"));
+    const prov_v = cparsed.value.object.get("provider");
+    const mod_v = cparsed.value.object.get("model");
+    const prov: []const u8 = if (prov_v != null and prov_v.? == .string) prov_v.?.string else "";
+    const mod: []const u8 = if (mod_v != null and mod_v.? == .string) mod_v.?.string else "";
+
+    const result = repoExplainResultJson(aa, root, text_v.string, prov, mod) catch
+        return @intFromEnum(err(.internal, "da_repo_explain_json: verificacion fallo"));
+    out_json.* = ownedCStr(result) orelse return @intFromEnum(err(.oom, "OOM"));
     return @intFromEnum(ok());
 }
 
@@ -9501,7 +9887,7 @@ fn persistEditedPlan(conn: db.Connection, aa: std.mem.Allocator, order_id: i64, 
         if (db.c.sqlite3_step(contract) != db.c.SQLITE_DONE) return error.ExecFailed;
         const contract_id = db.c.sqlite3_last_insert_rowid(conn.db);
 
-        const task_stmt = try conn.prepare("INSERT INTO tasks (plan_id, department, task_type, description, contract_id, assigned_model_id, status, created_at) VALUES (?, ?, ?, ?, ?, NULL, 'planned', ?)");
+        const task_stmt = try conn.prepare("INSERT INTO tasks (plan_id, department, task_type, description, contract_id, assigned_model_id, status, created_at, plan_task_id) VALUES (?, ?, ?, ?, ?, NULL, 'planned', ?, ?)");
         defer conn.finalize(task_stmt);
         try db.bindInt(task_stmt, 1, plan_id);
         try db.bindText(task_stmt, 2, task.department);
@@ -9509,6 +9895,7 @@ fn persistEditedPlan(conn: db.Connection, aa: std.mem.Allocator, order_id: i64, 
         try db.bindText(task_stmt, 4, task.description);
         try db.bindInt(task_stmt, 5, contract_id);
         try db.bindInt(task_stmt, 6, health.nowMillis(conn));
+        try db.bindText(task_stmt, 7, task.id);
         if (db.c.sqlite3_step(task_stmt) != db.c.SQLITE_DONE) return error.ExecFailed;
     }
 
@@ -12238,6 +12625,24 @@ pub export fn da_audit_checklist_json(handle: ?*anyopaque, out_json: *[*:0]u8) c
     return @intFromEnum(ok());
 }
 
+/// F2.5: recibo verificable `devagents-receipt-v1` de una orden, por C-ABI.
+/// Solo lectura. La cadena del ledger se lee bajo `ledger_mutex` tras drenar
+/// la cola de auditoría pendiente (mismo criterio que da_audit_ledger_json).
+pub export fn da_order_receipt_json(handle: ?*anyopaque, order_id: i64, out_json: *[*:0]u8) callconv(.c) c_int {
+    if (handle == null) return @intFromEnum(err(.invalid_arg, "da_order_receipt_json: null handle"));
+    const st: *CoreState = @ptrCast(@alignCast(handle));
+    const aa = st.arena.child_allocator;
+    flushAuditQueue(st);
+    st.ledger_mutex.lock();
+    defer st.ledger_mutex.unlock();
+    const receipt = order_receipt.buildReceipt(aa, st.db_conn, st.ledger, order_id) catch |e| switch (e) {
+        error.OrderNotFound => return @intFromEnum(err(.not_found, "da_order_receipt_json: orden inexistente")),
+        else => return @intFromEnum(err(.internal, "da_order_receipt_json: no se pudo construir el recibo")),
+    };
+    out_json.* = ownedCStr(receipt) orelse return @intFromEnum(err(.oom, "da_order_receipt_json: OOM"));
+    return @intFromEnum(ok());
+}
+
 /// CHECKLIST.md parseado a JSON: array de objetos {status, text, marks[]}.
 /// Lee el archivo del filesystem (repo root). Solo-lectura.
 pub export fn da_checklist_json(handle: ?*anyopaque, out_json: *[*:0]u8) callconv(.c) c_int {
@@ -12742,6 +13147,213 @@ pub export fn da_spaces_prune_ids(
         return @intFromEnum(err(.internal, message));
     };
     return @intFromEnum(ok());
+}
+
+/// 23-nov: trae el trabajo de un space a la carpeta del
+/// proyecto SIN PR ni forja — la misma fusión `applyWinnerSkipping` que usa
+/// la delegación de subtareas. Un space con orden vinculada solo aplica si la
+/// orden está `done` con veredicto que no es fail/unavailable (P0.1: no se
+/// integra lo no auditado); un space manual (sin ordenes) lo aplica el propio
+/// usuario al llamarla. El space NO se archiva: eso lo decide el usuario.
+pub export fn da_space_apply_json(handle: ?*anyopaque, space_id: i64, out_json: *[*:0]u8) callconv(.c) c_int {
+    if (handle == null) return @intFromEnum(err(.invalid_arg, "da_space_apply_json: null handle"));
+    if (space_id <= 0) return @intFromEnum(err(.invalid_arg, "da_space_apply_json: space_id debe ser > 0"));
+    const st: *CoreState = @ptrCast(@alignCast(handle));
+    const aa = st.arena.child_allocator;
+    const conn = st.db_conn;
+
+    const sstmt = conn.prepare("SELECT worktree_path FROM spaces WHERE id = ? AND archived_at IS NULL") catch
+        return @intFromEnum(err(.internal, "da_space_apply_json: no se pudo leer el space"));
+    defer conn.finalize(sstmt);
+    db.bindInt(sstmt, 1, space_id) catch return @intFromEnum(err(.internal, "da_space_apply_json: bind"));
+    if (db.c.sqlite3_step(sstmt) != db.c.SQLITE_ROW)
+        return @intFromEnum(err(.not_found, "da_space_apply_json: space no encontrado o ya archivado"));
+    const wt_col = db.c.sqlite3_column_text(sstmt, 0) orelse
+        return @intFromEnum(err(.internal, "da_space_apply_json: worktree_path nulo"));
+    const wt = aa.dupe(u8, std.mem.span(@as([*:0]const u8, @ptrCast(wt_col)))) catch
+        return @intFromEnum(err(.oom, "da_space_apply_json: OOM"));
+    defer aa.free(wt);
+
+    const dst0 = spaces.baseOfWorktree(wt) orelse
+        return @intFromEnum(err(.invalid_state, "da_space_apply_json: el space no tiene la forma .devagents/spaces/<nombre>"));
+    const dst = aa.dupe(u8, dst0) catch return @intFromEnum(err(.oom, "da_space_apply_json: OOM"));
+    defer aa.free(dst);
+
+    // Órdenes vinculadas al space (una por construcción; si hubiera más de una
+    // la fusión con un solo remap no sabría separar sus carpetas orden-<id>).
+    var order_ids = std.ArrayList(i64).empty;
+    defer order_ids.deinit(aa);
+    {
+        const q = conn.prepare("SELECT id FROM orders WHERE space_id = ?") catch
+            return @intFromEnum(err(.internal, "da_space_apply_json: no se pudieron leer las ordenes del space"));
+        defer conn.finalize(q);
+        db.bindInt(q, 1, space_id) catch return @intFromEnum(err(.internal, "da_space_apply_json: bind"));
+        while (db.c.sqlite3_step(q) == db.c.SQLITE_ROW) {
+            order_ids.append(aa, db.c.sqlite3_column_int64(q, 0)) catch
+                return @intFromEnum(err(.oom, "da_space_apply_json: OOM"));
+        }
+    }
+    if (order_ids.items.len > 1)
+        return @intFromEnum(err(.invalid_state, "da_space_apply_json: el space tiene varias ordenes; la integracion manual aun no las separa"));
+
+    var applied_orders = std.ArrayList(i64).empty;
+    defer applied_orders.deinit(aa);
+    var copied: u32 = 0;
+    var deleted: u32 = 0;
+    var skipped_reports: usize = 0;
+
+    if (order_ids.items.len == 1) {
+        const oid = order_ids.items[0];
+        var sbuf: [64]u8 = undefined;
+        const status = best_of_n.childStatus(conn, oid, &sbuf);
+        const verdict = best_of_n.collectMetrics(conn, oid, 0).verdict;
+        const integrable = std.mem.eql(u8, status, "done") and verdict != .fail and verdict != .unavailable;
+        if (!integrable) {
+            var ebuf: [256]u8 = undefined;
+            const msg = std.fmt.bufPrint(&ebuf, "da_space_apply_json: la orden {d} del space no esta lista para integrarse (estado {s}, veredicto {s})", .{
+                oid, status, @tagName(verdict),
+            }) catch "da_space_apply_json: la orden del space no esta lista para integrarse";
+            return @intFromEnum(err(.invalid_state, msg));
+        }
+        // Id de la tarea auditora del plan de la orden (su informe es evidencia
+        // y se queda en el worktree, como en la delegación).
+        var audit_id_buf: [32]u8 = undefined;
+        var audit_id: []const u8 = "t2";
+        {
+            const q = conn.prepare("SELECT t.plan_task_id FROM tasks t JOIN plans p ON p.id = t.plan_id WHERE p.order_id = ? AND t.task_type = 'auditar' ORDER BY t.id DESC LIMIT 1") catch null;
+            if (q) |stmt| {
+                defer conn.finalize(stmt);
+                db.bindInt(stmt, 1, oid) catch {};
+                if (db.c.sqlite3_step(stmt) == db.c.SQLITE_ROW) {
+                    const col = db.c.sqlite3_column_text(stmt, 0);
+                    if (col) |p| {
+                        const s = std.mem.span(@as([*:0]const u8, @ptrCast(p)));
+                        if (s.len > 0 and s.len < audit_id_buf.len) {
+                            @memcpy(audit_id_buf[0..s.len], s);
+                            audit_id = audit_id_buf[0..s.len];
+                        }
+                    }
+                }
+            }
+        }
+        var prefix_buf: [64]u8 = undefined;
+        const prefix = std.fmt.bufPrint(&prefix_buf, "orden-{d}", .{oid}) catch null;
+        const sets = best_of_n.changedFiles(aa, wt, prefix) orelse
+            return @intFromEnum(err(.internal, "da_space_apply_json: no se pudieron leer los cambios del worktree"));
+        defer best_of_n.freeChangedSets(aa, sets);
+        const report_dsts = delegation.destinationFiles(aa, sets.copy, oid, audit_id, .audit_report) catch
+            return @intFromEnum(err(.oom, "da_space_apply_json: OOM"));
+        defer {
+            for (report_dsts) |p| aa.free(p);
+            aa.free(report_dsts);
+        }
+        skipped_reports = report_dsts.len;
+        var from_buf: [64]u8 = undefined;
+        const remap: ?best_of_n.PathRemap = if (std.fmt.bufPrint(&from_buf, "orden-{d}", .{oid})) |from| .{ .from = from, .to = "" } else |_| null;
+        const applied = best_of_n.applyWinnerSkipping(aa, wt, dst, &.{}, remap, report_dsts) catch |e| {
+            var ebuf: [256]u8 = undefined;
+            const msg = std.fmt.bufPrint(&ebuf, "da_space_apply_json: no se pudo aplicar el trabajo del space (detalle: {s})", .{@errorName(e)}) catch "da_space_apply_json: no se pudo aplicar el trabajo del space";
+            return @intFromEnum(err(.internal, msg));
+        };
+        copied += applied.copied;
+        deleted += applied.deleted;
+        applied_orders.append(aa, oid) catch return @intFromEnum(err(.oom, "da_space_apply_json: OOM"));
+    } else {
+        // Space manual (sin ordenes): la llamada ES la aprobación del usuario.
+        const applied = best_of_n.applyWinnerSkipping(aa, wt, dst, &.{}, null, &.{}) catch |e| {
+            var ebuf: [256]u8 = undefined;
+            const msg = std.fmt.bufPrint(&ebuf, "da_space_apply_json: no se pudo aplicar el space (detalle: {s})", .{@errorName(e)}) catch "da_space_apply_json: no se pudo aplicar el space";
+            return @intFromEnum(err(.internal, msg));
+        };
+        copied += applied.copied;
+        deleted += applied.deleted;
+    }
+
+    var out: std.Io.Writer.Allocating = .init(aa);
+    defer out.deinit();
+    var js: std.json.Stringify = .{ .writer = &out.writer, .options = .{} };
+    js.beginObject() catch return @intFromEnum(err(.internal, "da_space_apply_json: OOM"));
+    js.objectField("ok") catch return @intFromEnum(err(.internal, "da_space_apply_json: OOM"));
+    js.write(true) catch return @intFromEnum(err(.internal, "da_space_apply_json: OOM"));
+    js.objectField("space_id") catch return @intFromEnum(err(.internal, "da_space_apply_json: OOM"));
+    js.write(space_id) catch return @intFromEnum(err(.internal, "da_space_apply_json: OOM"));
+    js.objectField("worktree") catch return @intFromEnum(err(.internal, "da_space_apply_json: OOM"));
+    js.write(wt) catch return @intFromEnum(err(.internal, "da_space_apply_json: OOM"));
+    js.objectField("destination") catch return @intFromEnum(err(.internal, "da_space_apply_json: OOM"));
+    js.write(dst) catch return @intFromEnum(err(.internal, "da_space_apply_json: OOM"));
+    js.objectField("copied") catch return @intFromEnum(err(.internal, "da_space_apply_json: OOM"));
+    js.write(copied) catch return @intFromEnum(err(.internal, "da_space_apply_json: OOM"));
+    js.objectField("deleted") catch return @intFromEnum(err(.internal, "da_space_apply_json: OOM"));
+    js.write(deleted) catch return @intFromEnum(err(.internal, "da_space_apply_json: OOM"));
+    js.objectField("audit_reports_kept") catch return @intFromEnum(err(.internal, "da_space_apply_json: OOM"));
+    js.write(skipped_reports) catch return @intFromEnum(err(.internal, "da_space_apply_json: OOM"));
+    js.objectField("orders") catch return @intFromEnum(err(.internal, "da_space_apply_json: OOM"));
+    js.beginArray() catch return @intFromEnum(err(.internal, "da_space_apply_json: OOM"));
+    for (applied_orders.items) |oid| {
+        js.write(oid) catch return @intFromEnum(err(.internal, "da_space_apply_json: OOM"));
+    }
+    js.endArray() catch return @intFromEnum(err(.internal, "da_space_apply_json: OOM"));
+    js.endObject() catch return @intFromEnum(err(.internal, "da_space_apply_json: OOM"));
+    out_json.* = ownedCStr(out.written()) orelse return @intFromEnum(err(.oom, "da_space_apply_json: OOM"));
+    return @intFromEnum(ok());
+}
+
+test "CK-PUB-015b: da_space_apply_json copia el trabajo del space a la raíz y exige orden integrada" {
+    const a = std.testing.allocator;
+    var threaded = std.Io.Threaded.init(a, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const project = try isolatedTestPath(&tmp, "apply-project");
+    defer a.free(project);
+    try std.Io.Dir.cwd().createDirPath(io, project);
+    defer std.Io.Dir.cwd().deleteTree(io, project) catch |e| std.debug.print("apply cleanup: {s}\n", .{@errorName(e)});
+    var init = try headless_adapter.defaultCapture(a, &.{ "git", "init", project }, null);
+    defer init.deinit(a);
+    try std.testing.expectEqual(@as(u32, 0), init.exit_code);
+    var commit = try headless_adapter.defaultCapture(a, &.{ "git", "-c", "user.name=T", "-c", "user.email=t@t", "-c", "commit.gpgsign=false", "commit", "--allow-empty", "-m", "fixture" }, project);
+    defer commit.deinit(a);
+    try std.testing.expectEqual(@as(u32, 0), commit.exit_code);
+
+    var handle: ?*anyopaque = null;
+    try std.testing.expectEqual(@as(c_int, 0), da_core_init(&handle, ":memory:"));
+    defer _ = da_core_shutdown(handle);
+    defer workspace.setWorkspaceRoot(workspace.WORKSPACE_ROOT);
+    try std.testing.expectEqual(@as(c_int, 0), da_set_workspace_root(handle, project));
+
+    // Space manual (sin orden vinculada): la llamada ES la aprobación.
+    var json: [*:0]u8 = undefined;
+    try std.testing.expectEqual(@as(c_int, 0), da_space_create(handle, "applytest", "manual1", "order", &json));
+    defer da_string_free(json);
+    var parsed = try std.json.parseFromSlice(std.json.Value, a, std.mem.span(json), .{});
+    defer parsed.deinit();
+    const space_id = parsed.value.object.get("id").?.integer;
+    const wt = parsed.value.object.get("worktreePath").?.string;
+
+    // Trabajo dentro del worktree: un archivo nuevo en docs/.
+    const docs_dir = try std.fmt.allocPrint(a, "{s}" ++ std.fs.path.sep_str ++ "docs", .{wt});
+    defer a.free(docs_dir);
+    try std.Io.Dir.cwd().createDirPath(io, docs_dir);
+    const new_file = try std.fmt.allocPrint(a, "{s}" ++ std.fs.path.sep_str ++ "docs" ++ std.fs.path.sep_str ++ "hola.txt", .{wt});
+    defer a.free(new_file);
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = new_file, .data = "HOLA\n" });
+
+    var out: [*:0]u8 = undefined;
+    try std.testing.expectEqual(@as(c_int, 0), da_space_apply_json(handle, space_id, &out));
+    defer da_string_free(out);
+    var applied = try std.json.parseFromSlice(std.json.Value, a, std.mem.span(out), .{});
+    defer applied.deinit();
+    try std.testing.expect(applied.value.object.get("ok").?.bool);
+    try std.testing.expect(applied.value.object.get("copied").?.integer > 0);
+    // El archivo llegó a la raíz del workspace (baseOfWorktree del space).
+    const expected = try std.fmt.allocPrint(a, "{s}" ++ std.fs.path.sep_str ++ "devagents-workspace" ++ std.fs.path.sep_str ++ "docs" ++ std.fs.path.sep_str ++ "hola.txt", .{project});
+    defer a.free(expected);
+    try std.Io.Dir.cwd().access(io, expected, .{});
+
+    // Un space_id inexistente es not_found, no un exito vacio.
+    var bad: [*:0]u8 = undefined;
+    try std.testing.expect(da_space_apply_json(handle, 999999, &bad) != 0);
 }
 
 test "E5.20 E-129 ronda2: C-ABI crea lista archiva y poda bajo S2" {
@@ -23700,6 +24312,105 @@ fn contarOrdenes(handle: ?*anyopaque) !i64 {
     return db.c.sqlite3_column_int64(stmt, 0);
 }
 
+fn expectConversationId(st: *CoreState, order_id: i64, want: []const u8) !void {
+    const stmt = try st.db_conn.prepare("SELECT conversation_id FROM orders WHERE id = ?");
+    defer st.db_conn.finalize(stmt);
+    try db.bindInt(stmt, 1, order_id);
+    try std.testing.expectEqual(@as(c_int, db.c.SQLITE_ROW), db.c.sqlite3_step(stmt));
+    const got = db.c.sqlite3_column_text(stmt, 0);
+    try std.testing.expect(got != null);
+    try std.testing.expectEqualStrings(want, std.mem.span(@as([*:0]const u8, @ptrCast(got.?))));
+}
+
+fn expectUserMessage(st: *CoreState, order_id: i64, want: []const u8) !void {
+    const stmt = try st.db_conn.prepare("SELECT COUNT(*) FROM messages WHERE order_id = ? AND role = 'user' AND content = ?");
+    defer st.db_conn.finalize(stmt);
+    try db.bindInt(stmt, 1, order_id);
+    try db.bindText(stmt, 2, want);
+    try std.testing.expectEqual(@as(c_int, db.c.SQLITE_ROW), db.c.sqlite3_step(stmt));
+    try std.testing.expect(db.c.sqlite3_column_int64(stmt, 0) >= 1);
+}
+
+fn waitPlanPoll(handle: ?*anyopaque) !void {
+    for (0..600) |_| {
+        var done: c_int = 0;
+        var succeeded: c_int = 0;
+        try std.testing.expectEqual(@as(c_int, 0), da_order_plan_poll(handle, &done, &succeeded));
+        if (done != 0) return;
+        Sleep(10);
+    }
+    return error.TestPlannerTimedOut;
+}
+
+test "U4 c_api: conversation_id y mensaje del usuario sobreviven a fallo y cancelacion en planificacion" {
+    var handle: ?*anyopaque = null;
+    try std.testing.expectEqual(@as(c_int, 0), da_core_init(&handle, ":memory:"));
+    defer _ = da_core_shutdown(handle);
+    const st: *CoreState = @ptrCast(@alignCast(handle.?));
+
+    // (a) Orden que FALLA en planificacion: aclaraciones vagas agotan las
+    // rondas y el planner devuelve ClarifyRoundsExhausted.
+    const conv_fail = "conv-fail-u4";
+    const fail_text = "crea un proyecto sin lenguaje u4";
+    var order_f: ?*anyopaque = null;
+    try std.testing.expectEqual(@as(c_int, 0), da_order_submit_async(handle, fail_text, "u4-fail", conv_fail, &order_f));
+    const id_f = orderHandleToId(order_f).?;
+    // La fila nace con hilo y con el mensaje del usuario, antes de planificar.
+    try expectConversationId(st, id_f, conv_fail);
+    try expectUserMessage(st, id_f, fail_text);
+    var status: c_int = -1;
+    var rounds: usize = 0;
+    while (rounds < 8) : (rounds += 1) {
+        try waitPlanPoll(handle);
+        _ = da_order_status(handle, order_f, &status);
+        if (status != @intFromEnum(DaOrderStatus.clarifying)) break;
+        try std.testing.expectEqual(@as(c_int, 0), da_order_answer_async(handle, order_f, "[{\"question_id\":\"target-language\",\"answer\":\"no lo se\"}]"));
+    }
+    _ = da_order_status(handle, order_f, &status);
+    try std.testing.expectEqual(@as(c_int, @intFromEnum(DaOrderStatus.failed)), status);
+    try expectConversationId(st, id_f, conv_fail);
+    try expectUserMessage(st, id_f, fail_text);
+
+    // (b) Orden CANCELADA durante la planificacion.
+    const conv_cancel = "conv-cancel-u4";
+    const cancel_text = "orden que se cancela en planificacion u4";
+    var order_c: ?*anyopaque = null;
+    try std.testing.expectEqual(@as(c_int, 0), da_order_submit_async(handle, cancel_text, "u4-cancel", conv_cancel, &order_c));
+    const id_c = orderHandleToId(order_c).?;
+    try expectConversationId(st, id_c, conv_cancel);
+    try expectUserMessage(st, id_c, cancel_text);
+    try std.testing.expectEqual(@as(c_int, 0), da_plan_cancel(handle, order_c));
+    try waitPlanPoll(handle);
+    _ = da_order_status(handle, order_c, &status);
+    try std.testing.expectEqual(@as(c_int, @intFromEnum(DaOrderStatus.cancelled)), status);
+    try expectConversationId(st, id_c, conv_cancel);
+    try expectUserMessage(st, id_c, cancel_text);
+}
+
+test "U4 c_api: el submit sincrono planifica sobre la fila reservada con su hilo y un solo mensaje de usuario" {
+    var handle: ?*anyopaque = null;
+    try std.testing.expectEqual(@as(c_int, 0), da_core_init(&handle, ":memory:"));
+    defer _ = da_core_shutdown(handle);
+    const st: *CoreState = @ptrCast(@alignCast(handle.?));
+    const conv = "conv-sync-u4";
+    const text = "lista los archivos del proyecto u4 sync";
+    const antes = try contarOrdenes(handle);
+    var order: ?*anyopaque = null;
+    _ = da_order_submit(handle, text, "u4-sync", conv, &order);
+    // Una sola fila nueva: la reservada es la planificada (sin huérfana).
+    try std.testing.expectEqual(antes + 1, try contarOrdenes(handle));
+    const stmt = try st.db_conn.prepare("SELECT MAX(id) FROM orders");
+    defer st.db_conn.finalize(stmt);
+    try std.testing.expectEqual(@as(c_int, db.c.SQLITE_ROW), db.c.sqlite3_step(stmt));
+    const id = db.c.sqlite3_column_int64(stmt, 0);
+    try expectConversationId(st, id, conv);
+    const cnt = try st.db_conn.prepare("SELECT COUNT(*) FROM messages WHERE order_id = ? AND role = 'user'");
+    defer st.db_conn.finalize(cnt);
+    try db.bindInt(cnt, 1, id);
+    try std.testing.expectEqual(@as(c_int, db.c.SQLITE_ROW), db.c.sqlite3_step(cnt));
+    try std.testing.expectEqual(@as(i64, 1), db.c.sqlite3_column_int64(cnt, 0));
+}
+
 test "c_api: E-88 una aclaracion replanifica sobre la MISMA fila, sin huerfanas" {
     var handle: ?*anyopaque = null;
     _ = da_core_init(&handle, ":memory:");
@@ -26089,6 +26800,293 @@ pub export fn da_composer_review_json(handle: ?*anyopaque, out_json: ?*?[*:0]con
     return @intFromEnum(ok());
 }
 
+// Frontera C de las notas de diff y la autoría por línea.
+// El módulo review_notes.zig ya valida rutas, hashes, scope y hace el lote en
+// una transacción; aquí solo se traduce JSON <-> structs y se serializa.
+
+fn optJsonI64(v: std.json.Value) ?i64 {
+    return switch (v) {
+        .integer => |i| i,
+        .float => |f| @as(i64, @intFromFloat(f)),
+        else => null,
+    };
+}
+
+fn optJsonStr(v: std.json.Value) ?[]const u8 {
+    return switch (v) {
+        .string => |s| s,
+        else => null,
+    };
+}
+
+/// Resuelve el id de `tasks` (rowid) para un id de tarea del
+/// plan ("t1", "t2"…) dentro de la orden — el mismo mapeo que usa la
+/// autoría por línea. Devuelve 0 si no hay fila (tarea ajena o plan viejo).
+pub export fn da_task_id_for_plan_task(handle: ?*anyopaque, order_id: i64, plan_task_id: ?[*:0]const u8) callconv(.c) i64 {
+    const st: *CoreState = @ptrCast(@alignCast(handle orelse return 0));
+    const key = plan_task_id orelse return 0;
+    const stmt = st.db_conn.prepare(
+        "SELECT t.id FROM tasks t JOIN plans p ON p.id = t.plan_id " ++
+            "WHERE p.order_id = ? AND t.plan_task_id = ? ORDER BY t.id DESC LIMIT 1",
+    ) catch return 0;
+    defer st.db_conn.finalize(stmt);
+    db.bindInt(stmt, 1, order_id) catch return 0;
+    db.bindText(stmt, 2, std.mem.span(key)) catch return 0;
+    if (db.c.sqlite3_step(stmt) != db.c.SQLITE_ROW) return 0;
+    return db.c.sqlite3_column_int64(stmt, 0);
+}
+
+/// Lista las notas abiertas/enviadas de una tarea para el visor de diff.
+/// JSON: [{"id","file_path","side","line","line_hash","context_hash","body","status","round","created_at","updated_at"}]
+pub export fn da_review_notes_json(handle: ?*anyopaque, order_id: i64, task_id: i64, out_json: ?*?[*:0]const u8) callconv(.c) c_int {
+    const st: *CoreState = @ptrCast(@alignCast(handle orelse return @intFromEnum(err(.invalid_arg, "null core"))));
+    const out = out_json orelse return @intFromEnum(err(.invalid_arg, "null out"));
+    const a = st.arena.child_allocator;
+    var notes = review_notes.openNotesForRound(st.db_conn, order_id, task_id) catch |e| {
+        return @intFromEnum(switch (e) {
+            error.OutOfMemory => err(.oom, "OOM"),
+            else => err(.invalid_state, @errorName(e)),
+        });
+    };
+    defer notes.deinit();
+    var buf: std.Io.Writer.Allocating = .init(a);
+    defer buf.deinit();
+    var js: std.json.Stringify = .{ .writer = &buf.writer, .options = .{} };
+    js.beginArray() catch return @intFromEnum(err(.oom, "OOM"));
+    for (notes.items) |sn| {
+        js.beginObject() catch continue;
+        js.objectField("id") catch continue;
+        js.write(sn.id) catch continue;
+        js.objectField("file_path") catch continue;
+        js.write(sn.note.file_path) catch continue;
+        js.objectField("side") catch continue;
+        js.write(sn.note.side) catch continue;
+        js.objectField("line") catch continue;
+        js.write(sn.note.line) catch continue;
+        js.objectField("line_hash") catch continue;
+        js.write(sn.note.line_hash) catch continue;
+        js.objectField("context_hash") catch continue;
+        js.write(sn.note.context_hash) catch continue;
+        js.objectField("body") catch continue;
+        js.write(sn.note.body) catch continue;
+        js.objectField("status") catch continue;
+        js.write(sn.status) catch continue;
+        js.objectField("round") catch continue;
+        js.write(sn.note.round) catch continue;
+        js.objectField("created_at") catch continue;
+        js.write(sn.created_at) catch continue;
+        js.objectField("updated_at") catch continue;
+        js.write(sn.updated_at) catch continue;
+        js.endObject() catch continue;
+    }
+    js.endArray() catch return @intFromEnum(err(.oom, "OOM"));
+    out.* = ownedCStr(buf.written()) orelse return @intFromEnum(err(.oom, "OOM"));
+    return @intFromEnum(ok());
+}
+
+/// Envío en lote: notes_json es un array de
+/// {"file_path","side","line","line_hash","context_hash","body","round"?}.
+/// Una nota inválida revierte el lote entero (transacción de submitNotes).
+pub export fn da_review_notes_submit(handle: ?*anyopaque, order_id: i64, task_id: i64, notes_json: ?[*:0]const u8) callconv(.c) c_int {
+    const st: *CoreState = @ptrCast(@alignCast(handle orelse return @intFromEnum(err(.invalid_arg, "null core"))));
+    const text = notes_json orelse return @intFromEnum(err(.invalid_arg, "null notes"));
+    const a = st.arena.child_allocator;
+    const parsed = std.json.parseFromSlice(std.json.Value, a, std.mem.span(text), .{}) catch
+        return @intFromEnum(err(.invalid_arg, "notes JSON inválido"));
+    defer parsed.deinit();
+    if (parsed.value != .array) return @intFromEnum(err(.invalid_arg, "notes debe ser un array"));
+    var list: std.ArrayList(review_notes.Note) = .empty;
+    defer list.deinit(a);
+    for (parsed.value.array.items) |item| {
+        if (item != .object) return @intFromEnum(err(.invalid_arg, "nota debe ser objeto"));
+        const o = item.object;
+        const fp = optJsonStr(o.get("file_path") orelse return @intFromEnum(err(.invalid_arg, "nota sin file_path"))) orelse return @intFromEnum(err(.invalid_arg, "file_path no es texto"));
+        const side = optJsonStr(o.get("side") orelse return @intFromEnum(err(.invalid_arg, "nota sin side"))) orelse return @intFromEnum(err(.invalid_arg, "side no es texto"));
+        const line = optJsonI64(o.get("line") orelse return @intFromEnum(err(.invalid_arg, "nota sin line"))) orelse return @intFromEnum(err(.invalid_arg, "line no es entero"));
+        const lh = optJsonStr(o.get("line_hash") orelse return @intFromEnum(err(.invalid_arg, "nota sin line_hash"))) orelse return @intFromEnum(err(.invalid_arg, "line_hash no es texto"));
+        const ch = optJsonStr(o.get("context_hash") orelse return @intFromEnum(err(.invalid_arg, "nota sin context_hash"))) orelse return @intFromEnum(err(.invalid_arg, "context_hash no es texto"));
+        const body = optJsonStr(o.get("body") orelse return @intFromEnum(err(.invalid_arg, "nota sin body"))) orelse return @intFromEnum(err(.invalid_arg, "body no es texto"));
+        var round: i64 = 1;
+        if (o.get("round")) |rv| round = optJsonI64(rv) orelse return @intFromEnum(err(.invalid_arg, "round no es entero"));
+        list.append(a, .{ .file_path = fp, .side = side, .line = line, .line_hash = lh, .context_hash = ch, .body = body, .round = round }) catch return @intFromEnum(err(.oom, "OOM"));
+    }
+    review_notes.submitNotes(st.db_conn, order_id, task_id, list.items) catch |e| {
+        return @intFromEnum(switch (e) {
+            error.OutOfMemory => err(.oom, "OOM"),
+            error.InvalidPath, error.InvalidSide, error.InvalidLine, error.EmptyBody, error.BodyTooLarge, error.InvalidRound, error.InvalidAnchor, error.InvalidScope => err(.invalid_arg, @errorName(e)),
+            else => err(.invalid_state, @errorName(e)),
+        });
+    };
+    return @intFromEnum(ok());
+}
+
+/// Marca una línea del lado 'new' como editada por el humano: parte el rango
+/// IA en hasta tres y no atribuye la línea al modelo.
+pub export fn da_artifact_mark_human_edit(handle: ?*anyopaque, order_id: i64, task_id: i64, file_path: ?[*:0]const u8, line: i64) callconv(.c) c_int {
+    const st: *CoreState = @ptrCast(@alignCast(handle orelse return @intFromEnum(err(.invalid_arg, "null core"))));
+    const fp = file_path orelse return @intFromEnum(err(.invalid_arg, "null file_path"));
+    review_notes.markHumanEdit(st.db_conn, order_id, task_id, std.mem.span(fp), line) catch |e| {
+        return @intFromEnum(switch (e) {
+            error.OutOfMemory => err(.oom, "OOM"),
+            error.InvalidPath, error.InvalidLine => err(.invalid_arg, @errorName(e)),
+            else => err(.invalid_state, @errorName(e)),
+        });
+    };
+    return @intFromEnum(ok());
+}
+
+/// Rangos de autoría de un archivo o un lado para el visor de diff.
+/// JSON: [{"line_start","line_end","content_hash","provider","model","author"}]
+pub export fn da_artifact_authorship_json(handle: ?*anyopaque, order_id: i64, task_id: i64, file_path: ?[*:0]const u8, side: ?[*:0]const u8, out_json: ?*?[*:0]const u8) callconv(.c) c_int {
+    const st: *CoreState = @ptrCast(@alignCast(handle orelse return @intFromEnum(err(.invalid_arg, "null core"))));
+    const fp = file_path orelse return @intFromEnum(err(.invalid_arg, "null file_path"));
+    const sd = side orelse return @intFromEnum(err(.invalid_arg, "null side"));
+    const out = out_json orelse return @intFromEnum(err(.invalid_arg, "null out"));
+    const a = st.arena.child_allocator;
+    const stmt = st.db_conn.prepare(
+        "SELECT line_start,line_end,content_hash,provider,model,author FROM artifact_line_authorship " ++
+            "WHERE order_id=? AND task_id=? AND file_path=? AND side=? ORDER BY line_start",
+    ) catch return @intFromEnum(err(.internal, "authorship prepare"));
+    defer st.db_conn.finalize(stmt);
+    db.bindInt(stmt, 1, order_id) catch return @intFromEnum(err(.internal, "bind"));
+    db.bindInt(stmt, 2, task_id) catch return @intFromEnum(err(.internal, "bind"));
+    db.bindText(stmt, 3, std.mem.span(fp)) catch return @intFromEnum(err(.internal, "bind"));
+    db.bindText(stmt, 4, std.mem.span(sd)) catch return @intFromEnum(err(.internal, "bind"));
+    var buf: std.Io.Writer.Allocating = .init(a);
+    defer buf.deinit();
+    var js: std.json.Stringify = .{ .writer = &buf.writer, .options = .{} };
+    js.beginArray() catch return @intFromEnum(err(.oom, "OOM"));
+    while (true) {
+        switch (db.c.sqlite3_step(stmt)) {
+            db.c.SQLITE_DONE => break,
+            db.c.SQLITE_ROW => {},
+            else => return @intFromEnum(err(.internal, "authorship step")),
+        }
+        js.beginObject() catch continue;
+        js.objectField("line_start") catch continue;
+        js.write(db.c.sqlite3_column_int64(stmt, 0)) catch continue;
+        js.objectField("line_end") catch continue;
+        js.write(db.c.sqlite3_column_int64(stmt, 1)) catch continue;
+        js.objectField("content_hash") catch continue;
+        js.write(colTextForApi(stmt, 2)) catch continue;
+        js.objectField("provider") catch continue;
+        js.write(colTextForApi(stmt, 3)) catch continue;
+        js.objectField("model") catch continue;
+        js.write(colTextForApi(stmt, 4)) catch continue;
+        js.objectField("author") catch continue;
+        js.write(colTextForApi(stmt, 5)) catch continue;
+        js.endObject() catch continue;
+    }
+    js.endArray() catch return @intFromEnum(err(.oom, "OOM"));
+    out.* = ownedCStr(buf.written()) orelse return @intFromEnum(err(.oom, "OOM"));
+    return @intFromEnum(ok());
+}
+
+/// Lee un artefacto del worktree de la orden para la revisión humana.
+/// La ruta es relativa portable (misma validación que las notas); la lectura
+/// queda confinada al worktree con `confined_fs` (sin seguir reparse points).
+/// JSON: {"path","content","bytes","too_large"} — content va en UTF-8.
+pub export fn da_artifact_read_json(handle: ?*anyopaque, order_id: i64, file_path: ?[*:0]const u8, out_json: ?*?[*:0]const u8) callconv(.c) c_int {
+    const st: *CoreState = @ptrCast(@alignCast(handle orelse return @intFromEnum(err(.invalid_arg, "null core"))));
+    const fp = file_path orelse return @intFromEnum(err(.invalid_arg, "null file_path"));
+    var rel: []const u8 = std.mem.span(fp);
+    const out = out_json orelse return @intFromEnum(err(.invalid_arg, "null out"));
+    var wt_buf: [4096]u8 = undefined;
+    const wt = orderWorktree(st, order_id, &wt_buf);
+    if (wt.len == 0) return @intFromEnum(err(.invalid_state, "orden sin worktree"));
+    // Los eventos `file_written` llevan la ruta ABSOLUTA del worktree; las
+    // notas y la autoría usan la relativa del modelo. Se acepta la absoluta
+    // solo si cuelga del worktree de esta orden (y se normaliza a relativa).
+    review_notes.validatePath(rel) catch {
+        var prefix_buf: [4097]u8 = undefined;
+        if (wt.len + 1 > prefix_buf.len) return @intFromEnum(err(.invalid_arg, "file_path inválido"));
+        @memcpy(prefix_buf[0..wt.len], wt);
+        prefix_buf[wt.len] = std.fs.path.sep;
+        const prefix = prefix_buf[0 .. wt.len + 1];
+        const is_abs = std.fs.path.isAbsolute(rel) or std.fs.path.isAbsoluteWindows(rel);
+        if (is_abs and rel.len > prefix.len and
+            std.ascii.eqlIgnoreCase(rel[0..prefix.len], prefix))
+        {
+            rel = rel[prefix.len..];
+        }
+        review_notes.validatePath(rel) catch return @intFromEnum(err(.invalid_arg, "file_path inválido"));
+    };
+    const a = st.arena.child_allocator;
+    // Normaliza separadores a '/' para casar con notas y autoría (que guardan
+    // la ruta relativa del modelo).
+    const rel_norm = a.dupe(u8, rel) catch return @intFromEnum(err(.oom, "OOM"));
+    std.mem.replaceScalar(u8, rel_norm, '\\', '/');
+    rel = rel_norm;
+    var root = confined_fs.Root.init(a, wt) catch return @intFromEnum(err(.internal, "worktree no abrible"));
+    defer root.deinit();
+    const max: usize = 512 * 1024;
+    const data = root.readFileAlloc(a, rel, max) catch |e| {
+        if (e == error.FileTooLarge) {
+            var buf: std.Io.Writer.Allocating = .init(a);
+            defer buf.deinit();
+            var js: std.json.Stringify = .{ .writer = &buf.writer, .options = .{} };
+            js.beginObject() catch return @intFromEnum(err(.oom, "OOM"));
+            js.objectField("path") catch return @intFromEnum(err(.oom, "OOM"));
+            js.write(rel) catch return @intFromEnum(err(.oom, "OOM"));
+            js.objectField("content") catch return @intFromEnum(err(.oom, "OOM"));
+            js.write("") catch return @intFromEnum(err(.oom, "OOM"));
+            js.objectField("bytes") catch return @intFromEnum(err(.oom, "OOM"));
+            js.write(@as(i64, 0)) catch return @intFromEnum(err(.oom, "OOM"));
+            js.objectField("too_large") catch return @intFromEnum(err(.oom, "OOM"));
+            js.write(true) catch return @intFromEnum(err(.oom, "OOM"));
+            js.objectField("line_hashes") catch return @intFromEnum(err(.oom, "OOM"));
+            js.beginArray() catch return @intFromEnum(err(.oom, "OOM"));
+            js.endArray() catch return @intFromEnum(err(.oom, "OOM"));
+            js.objectField("context_hashes") catch return @intFromEnum(err(.oom, "OOM"));
+            js.beginArray() catch return @intFromEnum(err(.oom, "OOM"));
+            js.endArray() catch return @intFromEnum(err(.oom, "OOM"));
+            js.endObject() catch return @intFromEnum(err(.oom, "OOM"));
+            out.* = ownedCStr(buf.written()) orelse return @intFromEnum(err(.oom, "OOM"));
+            return @intFromEnum(ok());
+        }
+        return @intFromEnum(err(.internal, @errorName(e)));
+    };
+    defer a.free(data);
+    // Hashes por línea con las MISMAS funciones que valida el motor
+    // (split('\n') sin quitar '\r', SHA-256 del contenido y del contexto de
+    // vecinos): la UI no reimplementa el anclaje, solo lo muestra.
+    const lines = review_notes.splitLines(a, data) catch return @intFromEnum(err(.oom, "OOM"));
+    var buf: std.Io.Writer.Allocating = .init(a);
+    defer buf.deinit();
+    var js: std.json.Stringify = .{ .writer = &buf.writer, .options = .{} };
+    js.beginObject() catch return @intFromEnum(err(.oom, "OOM"));
+    js.objectField("path") catch return @intFromEnum(err(.oom, "OOM"));
+    js.write(rel) catch return @intFromEnum(err(.oom, "OOM"));
+    js.objectField("content") catch return @intFromEnum(err(.oom, "OOM"));
+    js.write(data) catch return @intFromEnum(err(.oom, "OOM"));
+    js.objectField("bytes") catch return @intFromEnum(err(.oom, "OOM"));
+    js.write(@as(i64, @intCast(data.len))) catch return @intFromEnum(err(.oom, "OOM"));
+    js.objectField("too_large") catch return @intFromEnum(err(.oom, "OOM"));
+    js.write(false) catch return @intFromEnum(err(.oom, "OOM"));
+    js.objectField("line_hashes") catch return @intFromEnum(err(.oom, "OOM"));
+    js.beginArray() catch return @intFromEnum(err(.oom, "OOM"));
+    for (lines) |line| {
+        const h = review_notes.hashLine(line);
+        js.write(h[0..]) catch return @intFromEnum(err(.oom, "OOM"));
+    }
+    js.endArray() catch return @intFromEnum(err(.oom, "OOM"));
+    js.objectField("context_hashes") catch return @intFromEnum(err(.oom, "OOM"));
+    js.beginArray() catch return @intFromEnum(err(.oom, "OOM"));
+    for (lines, 0..) |_, i| {
+        const h = review_notes.hashContext(lines, i);
+        js.write(h[0..]) catch return @intFromEnum(err(.oom, "OOM"));
+    }
+    js.endArray() catch return @intFromEnum(err(.oom, "OOM"));
+    js.endObject() catch return @intFromEnum(err(.oom, "OOM"));
+    out.* = ownedCStr(buf.written()) orelse return @intFromEnum(err(.oom, "OOM"));
+    return @intFromEnum(ok());
+}
+
+fn colTextForApi(stmt: *db.c.sqlite3_stmt, col: c_int) []const u8 {
+    const ptr = db.c.sqlite3_column_text(stmt, col) orelse return "";
+    return ptr[0..@intCast(db.c.sqlite3_column_bytes(stmt, col))];
+}
+
 // H7 r5 (auditoría el segundo auditor lote AH, P2): mcpLimitHardens(0, 0) debe
 // ser true — un eje ya ilimitado que no cambia no impide endurecer otro eje,
 // como prometía el comentario de da_external_limits_set.
@@ -26296,4 +27294,155 @@ test "T7 cuentas C-ABI: la cabina lista y elige; un núcleo MCP no toca cuentas"
     try std.testing.expect(da_cli_accounts_json(handle, &out) != 0);
     try std.testing.expect(da_cli_account_select(handle, "{\"cli\":\"codex\",\"id\":null}") != 0);
     try std.testing.expect(da_project_rules_set(handle, "{\"reset\":true}") != 0);
+}
+
+test "CK-COMP-010 C-ABI: notas de diff en lote, listado y marca humana" {
+    var handle: ?*anyopaque = null;
+    try std.testing.expectEqual(@as(c_int, 0), da_core_init(&handle, ":memory:"));
+    defer _ = da_core_shutdown(handle);
+    const st: *CoreState = @ptrCast(@alignCast(handle orelse return error.TestUnexpectedResult));
+    try st.db_conn.exec("INSERT INTO orders(id,project_id,user_prompt,status,created_at) VALUES(1,'p','review','running',1)");
+    try st.db_conn.exec("INSERT INTO plans(id,order_id,understanding,approved,created_at) VALUES(10,1,'review',1,1)");
+    try st.db_conn.exec("INSERT INTO tasks(id,plan_id,department,task_type,description,status,created_at) VALUES(11,10,'code','code','review','done',1)");
+
+    const a = std.testing.allocator;
+    const lh = review_notes.hashLine("linea uno");
+    const ch = review_notes.hashContext(&.{ "antes", "linea uno", "despues" }, 1);
+    const notes_json = try std.fmt.allocPrint(a, "[{{\"file_path\":\"src/a.zig\",\"side\":\"new\",\"line\":2,\"line_hash\":\"{s}\",\"context_hash\":\"{s}\",\"body\":\"revisa el limite\"}},{{\"file_path\":\"src/a.zig\",\"side\":\"new\",\"line\":4,\"line_hash\":\"{s}\",\"context_hash\":\"{s}\",\"body\":\"nombre poco claro\",\"round\":2}}]", .{ lh[0..], ch[0..], lh[0..], ch[0..] });
+    defer a.free(notes_json);
+    const znotes = try a.dupeZ(u8, notes_json);
+    defer a.free(znotes);
+    try std.testing.expectEqual(@as(c_int, 0), da_review_notes_submit(handle, 1, 11, znotes.ptr));
+
+    var out: ?[*:0]const u8 = null;
+    try std.testing.expectEqual(@as(c_int, 0), da_review_notes_json(handle, 1, 11, &out));
+    defer if (out) |t| da_string_free(@constCast(t));
+    const listed = std.mem.span(out.?);
+    try std.testing.expect(std.mem.indexOf(u8, listed, "revisa el limite") != null);
+    try std.testing.expect(std.mem.indexOf(u8, listed, "nombre poco claro") != null);
+    try std.testing.expect(std.mem.indexOf(u8, listed, "\"round\":2") != null);
+
+    // Lote inválido (segunda nota sin body) no inserta nada.
+    const bad = try a.dupeZ(u8, "[{\"file_path\":\"x\",\"side\":\"new\",\"line\":1,\"line_hash\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"context_hash\":\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\",\"body\":\"ok\"},{\"file_path\":\"x\",\"side\":\"new\",\"line\":2,\"line_hash\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"context_hash\":\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\",\"body\":\"\"}]");
+    defer a.free(bad);
+    try std.testing.expect(da_review_notes_submit(handle, 1, 11, bad.ptr) != 0);
+    var out2: ?[*:0]const u8 = null;
+    try std.testing.expectEqual(@as(c_int, 0), da_review_notes_json(handle, 1, 11, &out2));
+    defer if (out2) |t| da_string_free(@constCast(t));
+    try std.testing.expect(std.mem.indexOf(u8, std.mem.span(out2.?), "\"id\":3") == null);
+
+    // Marca humana sobre un rango IA y lectura de autoría.
+    try st.db_conn.exec("INSERT INTO artifact_line_authorship VALUES(1,11,'src/a.zig','new',1,5,'digest','prov','mod','ai')");
+    const zpath = try a.dupeZ(u8, "src/a.zig");
+    defer a.free(zpath);
+    const zside = try a.dupeZ(u8, "new");
+    defer a.free(zside);
+    try std.testing.expectEqual(@as(c_int, 0), da_artifact_mark_human_edit(handle, 1, 11, zpath.ptr, 3));
+    var out3: ?[*:0]const u8 = null;
+    try std.testing.expectEqual(@as(c_int, 0), da_artifact_authorship_json(handle, 1, 11, zpath.ptr, zside.ptr, &out3));
+    defer if (out3) |t| da_string_free(@constCast(t));
+    const auth = std.mem.span(out3.?);
+    try std.testing.expect(std.mem.indexOf(u8, auth, "\"author\":\"human\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, auth, "\"line_start\":3") != null);
+    // Scope inválido: task de otra orden no acepta notas.
+    const zbad = try a.dupeZ(u8, "[{\"file_path\":\"x\",\"side\":\"new\",\"line\":1,\"line_hash\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"context_hash\":\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\",\"body\":\"x\"}]");
+    defer a.free(zbad);
+    try std.testing.expect(da_review_notes_submit(handle, 99, 11, zbad.ptr) != 0);
+
+    // Lectura confinada del artefacto: worktree temporal vía order-root
+    // override (mismo mecanismo que una orden con space). Nada toca el
+    // workspace real del usuario.
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var threaded = std.Io.Threaded.init(a, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    const wt = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(wt);
+    try tmp.dir.createDirPath(io, "src");
+    try tmp.dir.writeFile(io, .{ .sub_path = "src/a.zig", .data = "linea uno\nlinea dos\n" });
+    workspace.setOrderRootOverride(wt);
+    defer workspace.setOrderRootOverride(null);
+
+    const zfile = try a.dupeZ(u8, "src/a.zig");
+    defer a.free(zfile);
+    var out4: ?[*:0]const u8 = null;
+    try std.testing.expectEqual(@as(c_int, 0), da_artifact_read_json(handle, 1, zfile.ptr, &out4));
+    defer if (out4) |t| da_string_free(@constCast(t));
+    const read = std.mem.span(out4.?);
+    try std.testing.expect(std.mem.indexOf(u8, read, "linea uno") != null);
+    try std.testing.expect(std.mem.indexOf(u8, read, "\"line_hashes\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, read, "\"context_hashes\"") != null);
+    // La ruta absoluta DENTRO del worktree se normaliza a relativa.
+    const abs = try std.fs.path.join(a, &.{ wt, "src", "a.zig" });
+    defer a.free(abs);
+    const zabs = try a.dupeZ(u8, abs);
+    defer a.free(zabs);
+    var out5: ?[*:0]const u8 = null;
+    try std.testing.expectEqual(@as(c_int, 0), da_artifact_read_json(handle, 1, zabs.ptr, &out5));
+    defer if (out5) |t| da_string_free(@constCast(t));
+    try std.testing.expect(std.mem.indexOf(u8, std.mem.span(out5.?), "\"path\":\"src/a.zig\"") != null);
+    // Escape y inexistente se rechazan; la lectura nunca sale del worktree.
+    const zesc = try a.dupeZ(u8, "../escape.txt");
+    defer a.free(zesc);
+    var out6: ?[*:0]const u8 = null;
+    try std.testing.expect(da_artifact_read_json(handle, 1, zesc.ptr, &out6) != 0);
+    const zmiss = try a.dupeZ(u8, "src/no-existe.zig");
+    defer a.free(zmiss);
+    var out7: ?[*:0]const u8 = null;
+    try std.testing.expect(da_artifact_read_json(handle, 1, zmiss.ptr, &out7) != 0);
+}
+
+test "F2.5 C-ABI: da_order_receipt_json devuelve el recibo verificable de la orden" {
+    var handle: ?*anyopaque = null;
+    try std.testing.expectEqual(@as(c_int, 0), da_core_init(&handle, ":memory:"));
+    defer _ = da_core_shutdown(handle);
+    const st: *CoreState = @ptrCast(@alignCast(handle orelse return error.TestUnexpectedResult));
+    try st.db_conn.exec("INSERT INTO orders(id,project_id,user_prompt,status,created_at) VALUES(7,'p','audita x','done',1)");
+    try st.db_conn.exec("INSERT INTO plans(id,order_id,understanding,approved,created_at) VALUES(70,7,'plan',1,1)");
+    try st.db_conn.exec("INSERT INTO tasks(id,plan_id,department,task_type,description,status,created_at) VALUES(71,70,'auditoria','auditar','verifica','done',1)");
+
+    var out: [*:0]u8 = undefined;
+    try std.testing.expectEqual(@as(c_int, 0), da_order_receipt_json(handle, 7, &out));
+    defer da_string_free(out);
+    const receipt = std.mem.span(out);
+    try std.testing.expect(std.mem.indexOf(u8, receipt, "\"format\":\"devagents-receipt-v1\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, receipt, "\"prompt_sha256\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, receipt, "\"integrity\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, receipt, "auditar") != null);
+
+    var out2: [*:0]u8 = undefined;
+    try std.testing.expect(da_order_receipt_json(handle, 999, &out2) != 0);
+}
+
+test "F2.3 repoExplainResultJson: citas validas ok, sin citas y citas rotas no" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "core/src");
+    try tmp.dir.writeFile(io, .{ .sub_path = "core/src/db.zig", .data = "// uno\n" ** 47 ++ "        conn.exec(\"PRAGMA busy_timeout = 5000\") catch {};\n" ++ "// fin\n" });
+    var buf: [4096]u8 = undefined;
+    const n_raiz = try tmp.dir.realPath(io, &buf);
+    const raiz = buf[0..n_raiz];
+
+    {
+        const j = try repoExplainResultJson(a, raiz, "La base fija el timeout en core/src/db.zig:48 `conn.exec(\"PRAGMA busy_timeout = 5000\")`.", "p", "m");
+        defer a.free(j);
+        try std.testing.expect(std.mem.indexOf(u8, j, "\"ok\":true") != null);
+        try std.testing.expect(std.mem.indexOf(u8, j, "\"verificadas\":1") != null);
+    }
+    {
+        const j = try repoExplainResultJson(a, raiz, "La base es muy eficiente y no tiene fallos.", "p", "m");
+        defer a.free(j);
+        try std.testing.expect(std.mem.indexOf(u8, j, "\"ok\":false") != null);
+        try std.testing.expect(std.mem.indexOf(u8, j, "no cita ningun archivo:line") != null);
+    }
+    {
+        const j = try repoExplainResultJson(a, raiz, "El timeout esta en core/src/db.zig:9000 y ademas falta core/src/no_existe.zig:3.", "p", "m");
+        defer a.free(j);
+        try std.testing.expect(std.mem.indexOf(u8, j, "\"ok\":false") != null);
+        try std.testing.expect(std.mem.indexOf(u8, j, "citas no verificadas") != null);
+        try std.testing.expect(std.mem.indexOf(u8, j, "\"fallidas\":2") != null);
+    }
 }

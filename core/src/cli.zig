@@ -296,6 +296,10 @@ pub const Cli = struct {
             try cmdGovernance(allocator, if (args.len >= 3) args[2] else null);
         } else if (std.mem.eql(u8, command, "usage")) {
             try cmdUsage(allocator);
+        } else if (std.mem.eql(u8, command, "receipt")) {
+            try cmdReceipt(allocator, args);
+        } else if (std.mem.eql(u8, command, "receipt-verify")) {
+            try cmdReceiptVerify(allocator, args);
         } else if (std.mem.eql(u8, command, "doctor")) {
             // Tanda 4 (F0.5): comprobación antes de la primera orden. Salida 1
             // si falta algo, para que un guion de instalación pueda pararse.
@@ -487,18 +491,26 @@ pub const Cli = struct {
                 // argumentos después del número/last se ignoran igual que
                 // siempre (todo va por posición hoy).
                 var full: bool = false;
+                var until: ?[]const u8 = null;
                 var i: usize = 2;
                 while (i < args.len) : (i += 1) {
                     if (std.mem.eql(u8, args[i], "--full")) {
                         full = true;
+                    } else if (std.mem.eql(u8, args[i], "--until")) {
+                        if (i + 1 >= args.len) {
+                            usoInvalido("Uso: devagents debug last [--full] [--until <texto>] | <id_orden> [--full] [--until <texto>] | --on | --off | --status", .{});
+                            return;
+                        }
+                        i += 1;
+                        until = args[i];
                     } else if (order_id == null and !std.mem.eql(u8, args[i], "last")) {
                         order_id = std.fmt.parseInt(i64, args[i], 10) catch {
-                            usoInvalido("Uso: devagents debug last [--full] | <id_orden> [--full] | --on | --off | --status", .{});
+                            usoInvalido("Uso: devagents debug last [--full] [--until <texto>] | <id_orden> [--full] [--until <texto>] | --on | --off | --status", .{});
                             return;
                         };
                     }
                 }
-                try cmdDebug(allocator, order_id, full);
+                try cmdDebug(allocator, order_id, full, until);
             }
         } else if (std.mem.eql(u8, command, "health")) {
             // health [summary|list] [--json] | health probe --provider P --model M
@@ -576,7 +588,7 @@ pub const Cli = struct {
         console_cp.exit(1);
     }
 
-    const Base = enum { runtime, catalog };
+    const Base = enum { runtime, catalog, ledger };
 
     /// QA-A H1/H6: abre y migra una base de la carpeta de datos.
     /// Si no puede, dice cuál, dónde y por qué (la migración y el mensaje de
@@ -586,10 +598,12 @@ pub const Cli = struct {
         const nombre = switch (base) {
             .runtime => "runtime.db",
             .catalog => "catalog.db",
+            .ledger => "ledger.db",
         };
         const path = (switch (base) {
             .runtime => paths.runtimeDb(allocator),
             .catalog => paths.catalogDb(allocator),
+            .ledger => paths.ledgerDb(allocator),
         }) catch |e| falla("No se pudo resolver la ruta de {s}: {s}. DEVAGENTS_DATA_DIR debe ser una ruta absoluta y existente.", .{ nombre, @errorName(e) });
         defer allocator.free(path);
         var conn = db.Connection.open(allocator, path) catch |e|
@@ -597,6 +611,7 @@ pub const Cli = struct {
         const schema: []const []const u8 = switch (base) {
             .runtime => &db.runtime_schema,
             .catalog => &db.catalog_schema,
+            .ledger => &db.ledger_schema,
         };
         db.Migrator.init(allocator).migrate(conn, schema) catch {
             const causa = db.migrateFailureText();
@@ -612,7 +627,7 @@ pub const Cli = struct {
     /// comando, igual dentro de la pestaña TERMINAL que desde la línea de órdenes.
     /// B4: por defecto se oculta el ruido de streaming (`content_delta`) y se
     /// anuncia cuántos se suprimieron; `full=true` (--full) los vuelve.
-    fn cmdDebug(allocator: std.mem.Allocator, order_id: ?i64, full: bool) !void {
+    fn cmdDebug(allocator: std.mem.Allocator, order_id: ?i64, full: bool, until: ?[]const u8) !void {
         var runtime = abrirBase(allocator, .runtime);
         defer runtime.close();
         var trace = order_trace.loadTrace(allocator, runtime, order_id) catch |e| {
@@ -626,6 +641,14 @@ pub const Cli = struct {
             }
         };
         defer trace.deinit();
+        if (until) |u| {
+            const total = trace.events.items.len;
+            if (order_trace.cutAtFirstMatch(&trace, u)) |idx| {
+                std.debug.print("Repetición hasta «{s}»: {d} eventos cortados tras el evento #{d} (se muestran {d} de {d}).\n", .{ u, total -| (idx + 1), idx, idx + 1, total });
+            } else {
+                std.debug.print("Repetición hasta «{s}»: ningún evento lo menciona; se muestra la traza entera ({d} eventos).\n", .{ u, total });
+            }
+        }
         const txt = order_trace.formatTraceOpt(allocator, &trace, full) catch |e|
             falla("No se pudo formatear la traza: {s}", .{@errorName(e)});
         defer allocator.free(txt);
@@ -729,7 +752,7 @@ pub const Cli = struct {
     /// (T7): subcomandos que `dispatch` atiende. La prueba
     /// «la ayuda lista todos los subcomandos» exige que cada uno salga en
     /// HELP_TEXT como `devagents <nombre>`.
-    pub const HELP_COMMANDS = [_][]const u8{ "--version", "models", "chat", "route", "agents", "specialists", "mount", "webhook", "health", "debug", "order", "governance", "doctor", "selftest", "design", "usage", "server", "remote", "driver", "help" };
+    pub const HELP_COMMANDS = [_][]const u8{ "--version", "models", "chat", "route", "agents", "specialists", "mount", "webhook", "health", "debug", "order", "governance", "doctor", "selftest", "design", "usage", "server", "remote", "driver", "receipt", "receipt-verify", "help" };
 
     pub const HELP_TEXT =
         \\DevAgents CLI
@@ -753,10 +776,12 @@ pub const Cli = struct {
         \\  devagents health [list] [--json]  Salud de modelos: % de acierto por proveedor
         \\                                  (o por modelo con `list`). --json escribe en la salida estándar
         \\  devagents health probe --provider <p> --model <m>  Prueba y registra salud
-        \\  devagents debug last [--full]   Vuelco crudo de la última orden (sin fragmentos de la respuesta en tiempo real)
-        \\  devagents debug <id_orden> [--full]  Vuelco crudo de la orden indicada (sin fragmentos de respuesta)
+        \\  devagents debug last [--full] [--until <texto>]  Vuelco crudo de la última orden; --until repite la traza hasta la primera mención del texto
+        \\  devagents debug <id_orden> [--full] [--until <texto>]  Vuelco crudo de la orden indicada (--until igual)
         \\  devagents debug --on|--off      Interruptor global de depuración (desactivada por defecto)
         \\  devagents debug --status        Estado del interruptor global
+        \\  devagents receipt <id_orden> [--out <archivo>]  Recibo verificable de la orden (JSON)
+        \\  devagents receipt-verify <archivo>  Comprueba integridad y cadena del libro mayor del recibo
         \\  devagents order "<texto>"       Superagente: orden → plan (+ --yes despacha)
         \\                                  --sudo eleva permisos SOLO en esa orden
         \\  devagents governance [free|paid|hybrid]  Modo de gobernanza (sin argumento: lo muestra)
@@ -800,10 +825,12 @@ pub const Cli = struct {
         \\  devagents health [list] [--json]  Model health: success rate per provider
         \\                                  (or per model with `list`). --json writes to stdout
         \\  devagents health probe --provider <p> --model <m>  Probe and record health
-        \\  devagents debug last [--full]   Raw dump of the last order (no real-time response fragments)
-        \\  devagents debug <order_id> [--full]  Raw dump of the given order (no response fragments)
+        \\  devagents debug last [--full] [--until <text>]  Raw dump of the last order; --until replays the trace up to the first mention of the text
+        \\  devagents debug <order_id> [--full] [--until <text>]  Raw dump of the given order (--until same)
         \\  devagents debug --on|--off      Global debug switch (off by default)
         \\  devagents debug --status        Global switch status
+        \\  devagents receipt <order_id> [--out <file>]  Verifiable order receipt (JSON)
+        \\  devagents receipt-verify <file>  Checks receipt integrity and ledger hash chain
         \\  devagents order "<text>"        Superagent: order → plan (+ --yes dispatches)
         \\                                  --sudo raises permissions ONLY for that order
         \\  devagents governance [free|paid|hybrid]  Governance mode (no argument: shows it)
@@ -1776,6 +1803,77 @@ pub const Cli = struct {
         if (total_cached == 0) {
             std.debug.print("Ningun proveedor ha declarado acierto de cache todavia.\n", .{});
             std.debug.print("Es lo esperado hasta repetir el MISMO prompt de sistema en dos ordenes seguidas.\n", .{});
+        }
+    }
+
+    /// F1.10: `devagents receipt <id_orden> [--out <archivo>]` exporta el
+    /// recibo verificable de la orden; `devagents receipt-verify <archivo>`
+    /// recalcula la cadena del libro mayor y el hash de integridad.
+    fn cmdReceipt(allocator: std.mem.Allocator, args: []const []const u8) !void {
+        if (args.len < 3) usoInvalido("Uso: devagents receipt <id_orden> [--out <archivo>]", .{});
+        const order_id = std.fmt.parseInt(i64, args[2], 10) catch
+            usoInvalido("«{s}» no es un id de orden válido.", .{args[2]});
+        var out_path: ?[]const u8 = null;
+        var i: usize = 3;
+        while (i < args.len) : (i += 1) {
+            if (std.mem.eql(u8, args[i], "--out") and i + 1 < args.len) {
+                out_path = args[i + 1];
+                i += 1;
+            } else {
+                usoInvalido("Opción desconocida: {s}", .{args[i]});
+            }
+        }
+        var arena_inst = std.heap.ArenaAllocator.init(allocator);
+        defer arena_inst.deinit();
+        const aa = arena_inst.allocator();
+        var runtime = abrirBase(aa, .runtime);
+        defer runtime.close();
+        var ledger = abrirBase(aa, .ledger);
+        defer ledger.close();
+        const receipt = @import("order_receipt.zig").buildReceipt(aa, runtime, ledger, order_id) catch |e| {
+            if (e == error.OrderNotFound) {
+                std.debug.print("No existe la orden {d}.\n", .{order_id});
+                console_cp.exit(1);
+            }
+            return e;
+        };
+        var threaded = std.Io.Threaded.init(allocator, .{});
+        defer threaded.deinit();
+        const io = threaded.io();
+        if (out_path) |p| {
+            const f = std.Io.Dir.cwd().createFile(io, p, .{}) catch |e|
+                falla("No se pudo escribir {s}: {s}", .{ p, @errorName(e) });
+            defer f.close(io);
+            try f.writeStreamingAll(io, receipt);
+            std.debug.print("Recibo de la orden {d} escrito en {s} ({d} bytes).\n", .{ order_id, p, receipt.len });
+        } else {
+            std.debug.print("{s}\n", .{receipt});
+        }
+    }
+
+    fn cmdReceiptVerify(allocator: std.mem.Allocator, args: []const []const u8) !void {
+        if (args.len < 3) usoInvalido("Uso: devagents receipt-verify <archivo>", .{});
+        const path = args[2];
+        var threaded = std.Io.Threaded.init(allocator, .{});
+        defer threaded.deinit();
+        const io = threaded.io();
+        const text = std.Io.Dir.cwd().readFileAlloc(io, path, allocator, .limited(64 * 1024 * 1024)) catch |e|
+            falla("No se pudo leer {s}: {s}", .{ path, @errorName(e) });
+        defer allocator.free(text);
+        switch (@import("order_receipt.zig").verifyReceipt(allocator, text)) {
+            .ok => std.debug.print("Recibo ÍNTEGRO: cadena del libro mayor y hash de integridad correctos.\n", .{}),
+            .malformed => {
+                std.debug.print("Recibo MAL FORMADO: no es un JSON de recibo válido.\n", .{});
+                console_cp.exit(1);
+            },
+            .integrity_fail => {
+                std.debug.print("Recibo ALTERADO: el hash de integridad no coincide (algún campo cambió).\n", .{});
+                console_cp.exit(1);
+            },
+            .chain_fail => {
+                std.debug.print("Recibo ALTERADO: la cadena prev_hash→row_hash del libro mayor está rota o una fila fue modificada.\n", .{});
+                console_cp.exit(1);
+            },
         }
     }
 

@@ -685,6 +685,26 @@ html[data-layout='B'] .sidebar > .sidebar__body { display: none; }
 .sb-sec__hint { padding: 2px 12px; font-size: 11.5px; color: var(--fg-subtle); }
 .sb-sec__link { padding: 2px 12px; font-size: 11.5px; color: var(--highlight); text-decoration: none; cursor: pointer; }
 .sb-sec__link:hover { text-decoration: underline; }
+/* U1 (22-nov): grupo «Personalización» — cabecera plegable que envuelve
+   Búsqueda, Conectores MCP, Incidencias y Monitor; cada hija conserva su
+   .sb-sec y su estado. */
+.sb-group { display: flex; flex-direction: column; flex: 0 0 auto; margin-top: 4px; }
+.sb-group.is-open { min-height: 0; }
+.sb-group__head { padding-left: 4px; }
+.sb-group__toggle { font-weight: 600; }
+.sb-grp__body {
+  display: flex; flex-direction: column;
+  padding: 0 0 4px 14px;
+  border-left: 1px solid var(--border);
+  margin-left: 14px;
+}
+.sb-grp__body[hidden] { display: none; }
+.sb-grp__body .sb-sec { margin-top: 0; }
+.sb-grp__body .sb-sec + .sb-sec { margin-top: 2px; }
+/* Dentro del grupo el 55 % de .sidebar__sections no resuelve (alto indefinido)
+   y la sección abierta calcula su propio tope: ciclo que deja hueco muerto.
+   Tope equivalente en vh, como el resto de la hoja. */
+html[data-layout='B'] .sb-grp__body .sb-sec.is-open { max-height: 48vh; }
 
 /* 9-nov: vista central «Spaces y sesiones» (Spaces sale del panel izquierdo). */
 .catalog-view { display: flex; flex-direction: column; gap: 18px; max-width: 980px; margin: 0 auto; padding: 22px 24px 28px; color: var(--fg); }
@@ -695,6 +715,7 @@ html[data-layout='B'] .sidebar > .sidebar__body { display: none; }
 .catalog-view__list { display: flex; flex-direction: column; gap: 2px; max-height: 420px; overflow-y: auto; }
 .catalog-view__empty { padding: 6px 2px; font-size: 12px; }
 .catalog-row { display: flex; align-items: center; justify-content: space-between; gap: 10px; min-height: 34px; padding: 4px 8px; border-radius: 6px; }
+.catalog-row--active { background: color-mix(in srgb, var(--accent, #4f8cff) 10%, transparent); }
 .catalog-row:hover { background: var(--surface-2); }
 .catalog-row__main { display: flex; flex-direction: column; min-width: 0; }
 .catalog-row__title { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 12.5px; }
@@ -864,6 +885,12 @@ html[data-layout='B'] #sb-new-chat { display: none; }
 .badge--success { background: color-mix(in srgb, var(--success) 16%, transparent); color: var(--success); }
 .badge--danger { background: color-mix(in srgb, var(--danger) 16%, transparent); color: var(--danger); }
 .badge--warning { background: color-mix(in srgb, var(--warning) 16%, transparent); color: var(--warning); }
+
+/* Líneas del visor de revisión por autoría. */
+.review-line { display: flex; align-items: baseline; gap: 8px; padding: 1px 4px; border-radius: 4px; }
+.review-line--ai { background: color-mix(in srgb, var(--accent) 5%, transparent); }
+.review-line--human { background: color-mix(in srgb, var(--success) 9%, transparent); }
+.review-line:hover { background: color-mix(in srgb, var(--accent) 10%, transparent); }
 
 .card {
   background: var(--surface-1);
@@ -2036,6 +2063,48 @@ html[data-bp~='620'] #mission-composer { width: 100%; }
   padding: 12px 16px; border-top: 1px solid var(--border);
 }
 
+/* U5 (22-nov): capa de aprobaciones sobre el área del chat. Se ancla al
+   contenedor relativo que envuelve #mission-body, así flota sobre la
+   conversación sin tapar el compositor (que está fuera de ese contenedor). */
+.approval-overlay-host {
+  position: absolute; right: 12px; bottom: 10px; z-index: 30;
+  display: flex; flex-direction: column; align-items: flex-end; gap: 8px;
+  max-width: min(400px, calc(100% - 24px)); pointer-events: none;
+}
+.approval-overlay-host > * { pointer-events: auto; }
+.approval-overlay {
+  display: flex; flex-direction: column; gap: 8px;
+  padding: 10px 12px; min-width: 260px;
+  background: var(--surface-1, #1c1f1d);
+  border: 1px solid var(--accent, #6ea8fe);
+  border-radius: var(--radius-lg, 10px);
+  box-shadow: 0 12px 40px rgba(0, 0, 0, 0.45);
+}
+.approval-overlay__head {
+  display: flex; align-items: center; justify-content: space-between; gap: 8px;
+}
+.approval-overlay__count { font-size: 12px; font-weight: 600; color: var(--accent, #6ea8fe); }
+.approval-overlay__item {
+  display: flex; flex-direction: column; gap: 6px;
+  padding-top: 8px; border-top: 1px solid var(--border, #33363a);
+}
+.approval-overlay__item:first-of-type { border-top: 0; padding-top: 0; }
+.approval-overlay__title { font-size: 13px; font-weight: 550; }
+.approval-overlay__detail {
+  font-size: 11px; color: var(--fg-muted, #9aa0a6);
+  word-break: break-word; white-space: pre-wrap;
+}
+.approval-overlay__actions { display: flex; gap: 8px; }
+.approval-overlay--mini {
+  padding: 7px 12px; font-size: 12px; font-weight: 600;
+  color: var(--accent, #6ea8fe); cursor: pointer;
+  background: var(--surface-1, #1c1f1d);
+  border: 1px solid var(--accent, #6ea8fe);
+  border-radius: 999px;
+  box-shadow: 0 8px 28px rgba(0, 0, 0, 0.45);
+}
+.approval-overlay--mini:hover { background: var(--surface-2, #242824); }
+
 /* E2.6 — «Ejecutar esto» en bloques de comando del chat */
 /* — «Copiar» (y «Ejecutar esto») en la esquina superior derecha de
    cada bloque. Los botones viven juntos en .md-pre__tools; «Copiar» queda
@@ -2153,6 +2222,9 @@ html[data-bp~='620'] #mission-composer { width: 100%; }
    alarma: se marca con el acento (hueso en el tema negro) y un filo, que se
    distingue también sin color. */
 .sess-row--pending { border-left: 2px solid var(--accent); }
+/* U4: la sesión abierta se distingue siempre — fondo de activo y filo
+   derecho, para que se vea aunque la fila también esté «por aprobar». */
+.sess-row--active { box-shadow: inset 0 0 0 1px var(--border-strong), inset 3px 0 0 var(--accent); }
 .section-label--pending { padding: 8px 8px 4px; color: var(--fg); }
 .badge--pending { background: transparent; color: var(--accent); border: 1px solid var(--border-strong); }
 .badge--warn { background: color-mix(in srgb, var(--warning) 16%, transparent); color: var(--warning); }

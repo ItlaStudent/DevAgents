@@ -233,6 +233,12 @@ void CoreClient::ResolveApi() {
   Resolve(m, "da_get_governance_mode", m_api.get_governance_mode);
   Resolve(m, "da_set_reasoning_effort", m_api.set_reasoning_effort);
   Resolve(m, "da_approval_resolve_scoped", m_api.approval_resolve_scoped);
+  Resolve(m, "da_review_notes_json", m_api.review_notes_json);
+  Resolve(m, "da_review_notes_submit", m_api.review_notes_submit);
+  Resolve(m, "da_artifact_mark_human_edit", m_api.artifact_mark_human_edit);
+  Resolve(m, "da_artifact_authorship_json", m_api.artifact_authorship_json);
+  Resolve(m, "da_artifact_read_json", m_api.artifact_read_json);
+  Resolve(m, "da_task_id_for_plan_task", m_api.task_id_for_plan_task);
   Resolve(m, "da_specialists_json", m_api.specialists_json);
   Resolve(m, "da_model_scores_json", m_api.model_scores_json);
   Resolve(m, "da_evolution_summary_json", m_api.evolution_summary_json);

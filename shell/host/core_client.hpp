@@ -215,6 +215,18 @@ struct CoreApi {
   int (*ledger_escalations_json)(void *, char **) = nullptr;
   int (*approval_pending_json)(void *, char **) = nullptr;
   int (*approval_resolve)(void *, long long, int) = nullptr;
+  // Notas de diff y autoría por línea.
+  int (*review_notes_json)(void *, long long, long long, char **) = nullptr;
+  int (*review_notes_submit)(void *, long long, long long,
+                             const char *) = nullptr;
+  int (*artifact_mark_human_edit)(void *, long long, long long, const char *,
+                                  long long) = nullptr;
+  int (*artifact_authorship_json)(void *, long long, long long, const char *,
+                                  const char *, char **) = nullptr;
+  // Lee un artefacto del worktree de la orden (confinado) para la revisión.
+  int (*artifact_read_json)(void *, long long, const char *, char **) = nullptr;
+  // Resuelve tasks.id desde el id de tarea del plan ("t1"…).
+  long long (*task_id_for_plan_task)(void *, long long, const char *) = nullptr;
   int (*set_permission_config)(void *, const char *) = nullptr;
   int (*get_permission_config)(void *, char **) = nullptr;
   // Hooks de ciclo de vida: comandos que el usuario engancha antes o despues

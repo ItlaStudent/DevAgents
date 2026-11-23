@@ -4,6 +4,7 @@ import { escapeAttribute } from '../design/html';
 
 export interface EngineStatus {
   online: boolean;
+  starting?: boolean;
   pid: number;
   version: string;
   governanceMode: string;
@@ -212,8 +213,9 @@ export function updateEngineStatus(status: EngineStatus): void {
   const ver = document.getElementById('status-ver');
 
   if (dot && text && pid) {
-    dot.style.background = status.online ? 'var(--success)' : 'var(--danger)';
-    text.innerText = status.online ? 'Motor: en línea' : 'Motor: desconectado';
+    const starting = !status.online && !!status.starting;
+    dot.style.background = status.online ? 'var(--success)' : starting ? 'var(--warning)' : 'var(--danger)';
+    text.innerText = status.online ? 'Motor: en línea' : starting ? 'Motor: arrancando…' : 'Motor: desconectado';
     pid.innerText = status.pid > 0 ? String(status.pid) : '—';
   }
   if (gov) gov.innerText = `Gobernanza: ${status.governanceMode || '—'}`;
@@ -256,6 +258,8 @@ export function updatePermissionBadge(mode: string): void {
  * arriba de la conversación. Un valor guardado desconocido se lee como B.
  */
 export type LayoutId = 'A' | 'B' | 'C';
+/** Lista única de disposiciones válidas: la usan applyLayout/initLayout y Apariencia. */
+export const LAYOUT_IDS: readonly LayoutId[] = ['A', 'B', 'C'];
 export const LAYOUT_KEY = 'devagents.layout.v1';
 
 export function readLayout(): LayoutId {
@@ -291,8 +295,8 @@ export function initLayout(): void {
   layoutListening = true;
   document.addEventListener('devagents:set-layout', (ev) => {
     const id = (ev as CustomEvent).detail;
-    if (id !== 'A' && id !== 'B' && id !== 'C') return;
-    applyLayout(id, true);
+    if (typeof id !== 'string' || !(LAYOUT_IDS as readonly string[]).includes(id)) return;
+    applyLayout(id as LayoutId, true);
   });
 }
 

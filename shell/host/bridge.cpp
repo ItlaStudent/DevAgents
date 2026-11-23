@@ -3538,6 +3538,145 @@ void Bridge::BindCoreHandlers(CoreClient *coreClient) {
         return okPayload(msg.id, "{\"resolved\":true}");
       });
 
+  // --- Notas humanas sobre el diff --------------------
+  // orderId/taskId son ids de orders/tasks; rutas, hashes y lado los valida
+  // el motor (rutas relativas, side old|new). notesJson viaja como string con
+  // el array JSON serializado: el puente no duplica el parser del motor.
+  RegisterHandler(
+      "core.review.notes.list",
+      [coreClient, failure, respond,
+       ready](const BridgeMessage &msg) -> std::string {
+        if (!ready(coreClient))
+          return failure(msg.id, "El motor no esta disponible");
+        if (!coreClient->Api().review_notes_json)
+          return failure(msg.id, "da_review_notes_json no disponible");
+        long long orderId = GetInt64Prop(msg.payloadJson, "orderId", 0);
+        long long taskId = GetInt64Prop(msg.payloadJson, "taskId", 0);
+        if (orderId <= 0 || taskId <= 0)
+          return failure(msg.id, "Faltan orderId/taskId");
+        char *out = nullptr;
+        auto result = coreClient->Wrap(coreClient->Api().review_notes_json(
+            coreClient->Handle(), orderId, taskId, &out));
+        if (out) {
+          result.json = out;
+          coreClient->Api().string_free(out);
+        }
+        return respond(msg.id, result);
+      });
+
+  RegisterHandler(
+      "core.review.notes.submit",
+      [coreClient, failure, okPayload,
+       ready](const BridgeMessage &msg) -> std::string {
+        if (!ready(coreClient))
+          return failure(msg.id, "El motor no esta disponible");
+        if (!coreClient->Api().review_notes_submit)
+          return failure(msg.id, "da_review_notes_submit no disponible");
+        long long orderId = GetInt64Prop(msg.payloadJson, "orderId", 0);
+        long long taskId = GetInt64Prop(msg.payloadJson, "taskId", 0);
+        std::string notesJson = GetStringProp(msg.payloadJson, "notesJson");
+        if (orderId <= 0 || taskId <= 0 || notesJson.empty())
+          return failure(msg.id, "Faltan orderId/taskId/notesJson");
+        CoreResult r = coreClient->Wrap(coreClient->Api().review_notes_submit(
+            coreClient->Handle(), orderId, taskId, notesJson.c_str()));
+        if (!r.ok())
+          return failure(msg.id, r.error);
+        return okPayload(msg.id, "{\"submitted\":true}");
+      });
+
+  RegisterHandler(
+      "core.review.markHuman",
+      [coreClient, failure, okPayload,
+       ready](const BridgeMessage &msg) -> std::string {
+        if (!ready(coreClient))
+          return failure(msg.id, "El motor no esta disponible");
+        if (!coreClient->Api().artifact_mark_human_edit)
+          return failure(msg.id, "da_artifact_mark_human_edit no disponible");
+        long long orderId = GetInt64Prop(msg.payloadJson, "orderId", 0);
+        long long taskId = GetInt64Prop(msg.payloadJson, "taskId", 0);
+        std::string filePath = GetStringProp(msg.payloadJson, "filePath");
+        long long line = GetInt64Prop(msg.payloadJson, "line", 0);
+        if (orderId <= 0 || taskId <= 0 || filePath.empty() || line <= 0)
+          return failure(msg.id, "Faltan orderId/taskId/filePath/line");
+        CoreResult r =
+            coreClient->Wrap(coreClient->Api().artifact_mark_human_edit(
+                coreClient->Handle(), orderId, taskId, filePath.c_str(), line));
+        if (!r.ok())
+          return failure(msg.id, r.error);
+        return okPayload(msg.id, "{\"marked\":true}");
+      });
+
+  RegisterHandler(
+      "core.review.authorship",
+      [coreClient, failure, respond,
+       ready](const BridgeMessage &msg) -> std::string {
+        if (!ready(coreClient))
+          return failure(msg.id, "El motor no esta disponible");
+        if (!coreClient->Api().artifact_authorship_json)
+          return failure(msg.id, "da_artifact_authorship_json no disponible");
+        long long orderId = GetInt64Prop(msg.payloadJson, "orderId", 0);
+        long long taskId = GetInt64Prop(msg.payloadJson, "taskId", 0);
+        std::string filePath = GetStringProp(msg.payloadJson, "filePath");
+        std::string side = GetStringProp(msg.payloadJson, "side");
+        if (orderId <= 0 || taskId <= 0 || filePath.empty() || side.empty())
+          return failure(msg.id, "Faltan orderId/taskId/filePath/side");
+        char *out = nullptr;
+        auto result =
+            coreClient->Wrap(coreClient->Api().artifact_authorship_json(
+                coreClient->Handle(), orderId, taskId, filePath.c_str(),
+                side.c_str(), &out));
+        if (out) {
+          result.json = out;
+          coreClient->Api().string_free(out);
+        }
+        return respond(msg.id, result);
+      });
+
+  // La Vista conoce el id de tarea del plan ("t1"…) pero las
+  // APIs de notas/autoria piden el rowid de tasks — el motor lo resuelve.
+  RegisterHandler(
+      "core.review.taskId",
+      [coreClient, failure, okPayload,
+       ready](const BridgeMessage &msg) -> std::string {
+        if (!ready(coreClient))
+          return failure(msg.id, "El motor no esta disponible");
+        if (!coreClient->Api().task_id_for_plan_task)
+          return failure(msg.id, "da_task_id_for_plan_task no disponible");
+        long long orderId = GetInt64Prop(msg.payloadJson, "orderId", 0);
+        std::string planTaskId = GetStringProp(msg.payloadJson, "planTaskId");
+        if (orderId <= 0 || planTaskId.empty())
+          return failure(msg.id, "Faltan orderId/planTaskId");
+        long long taskId = coreClient->Api().task_id_for_plan_task(
+            coreClient->Handle(), orderId, planTaskId.c_str());
+        char buf[48];
+        std::snprintf(buf, sizeof(buf), "{\"taskId\":%lld}", taskId);
+        return okPayload(msg.id, buf);
+      });
+
+  // Contenido de un artefacto del worktree de la orden, leído
+  // por el motor con confinamiento (la UI nunca ve la ruta absoluta).
+  RegisterHandler(
+      "core.review.fileRead",
+      [coreClient, failure, respond,
+       ready](const BridgeMessage &msg) -> std::string {
+        if (!ready(coreClient))
+          return failure(msg.id, "El motor no esta disponible");
+        if (!coreClient->Api().artifact_read_json)
+          return failure(msg.id, "da_artifact_read_json no disponible");
+        long long orderId = GetInt64Prop(msg.payloadJson, "orderId", 0);
+        std::string filePath = GetStringProp(msg.payloadJson, "filePath");
+        if (orderId <= 0 || filePath.empty())
+          return failure(msg.id, "Faltan orderId/filePath");
+        char *out = nullptr;
+        auto result = coreClient->Wrap(coreClient->Api().artifact_read_json(
+            coreClient->Handle(), orderId, filePath.c_str(), &out));
+        if (out) {
+          result.json = out;
+          coreClient->Api().string_free(out);
+        }
+        return respond(msg.id, result);
+      });
+
   RegisterHandler("core.governance.get",
                   [coreClient, failure,
                    okPayload](const BridgeMessage &msg) -> std::string {

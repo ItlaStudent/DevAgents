@@ -171,3 +171,9 @@ da_model_preferences_set_v1_json
     ; --- order_progress.v1 ---
     da_order_progress_get
     da_order_progress_set
+    da_review_notes_json
+    da_review_notes_submit
+    da_artifact_mark_human_edit
+    da_artifact_authorship_json
+    da_artifact_read_json
+    da_task_id_for_plan_task

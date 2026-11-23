@@ -156,8 +156,28 @@ pub const CommandFacts = struct {
     }
 };
 
+/// Espera tras lanzar en segundo plano antes de anunciar «running» (ver
+/// app_server.waitSettle) y cuánto de la salida de un proceso que murió al
+/// arrancar se le devuelve al agente.
+pub const BACKGROUND_SETTLE_MS: u64 = 1500;
+pub const BACKGROUND_DIED_OUTPUT_BYTES: usize = 4096;
+
 pub const TIMEOUT_DETAIL = "El comando en primer plano superó el tiempo límite y DevAgents lo detuvo." ++
     (if (@import("builtin").os.tag == .windows) " Si debe seguir activo, relánzalo con run_command y background=true." else "");
+
+/// U3-b (22-nov): run_command NO es una shell — exe + args. El agente mandó
+/// `python - <<'PY'` y `python3` en Windows (orden 68) porque nada se lo
+/// decía. Estas notas acompañan a TODA descripción de la herramienta y se
+/// eligen según el SO real del motor; la variante POSIX no menciona Windows.
+pub const RUN_COMMAND_OS_NOTE_WINDOWS =
+    " Este sistema es Windows: run_command NO es una shell — exe + args, sin heredocs (nada de `python - <<'PY'`), sin tuberías, sin `&&` ni redirecciones; `python3` no existe en Windows (usa `python` o `py`); para código en línea escribe el archivo con write_file y ejecútalo.";
+pub const RUN_COMMAND_OS_NOTE_POSIX =
+    " run_command ejecuta exe + args directamente (no es una shell interactiva): sin expansiones de shell ni heredocs; escribe los scripts a archivo y ejecútalos.";
+
+/// La nota del SO que corresponde a este binario (comptime: el texto viaja en
+/// la descripción de la herramienta y en los prompts).
+pub const RUN_COMMAND_OS_NOTE =
+    if (@import("builtin").os.tag == .windows) RUN_COMMAND_OS_NOTE_WINDOWS else RUN_COMMAND_OS_NOTE_POSIX;
 
 pub const GovernedToolExecutor = struct {
     browser: ?*browser_service.Service = null,
@@ -201,6 +221,11 @@ pub const GovernedToolExecutor = struct {
     /// A diferencia de `finish_files` (lo que el modelo declara), esto es lo
     /// que pasó en disco: lo usa Directo para anunciar `file_written`.
     written_files: std.ArrayList([]u8) = .empty,
+    /// Callback de autoría por línea. Recibe (ctx, ruta pedida
+    /// por el modelo, contenido anterior ?[]u8, contenido nuevo) tras cada
+    /// escritura real. Best-effort: un fallo se registra y no tumba la tool.
+    authorship_fn: ?*const fn (?*anyopaque, []const u8, ?[]const u8, []const u8) anyerror!void = null,
+    authorship_ctx: ?*anyopaque = null,
     command_facts: CommandFacts = .{},
 
     pub fn execute(ctx: ?*anyopaque, tool_name: []const u8, args_json: []const u8) anyerror![]const u8 {
@@ -819,8 +844,15 @@ pub const GovernedToolExecutor = struct {
             error.Cancelled => return error.Cancelled,
             error.Timeout => return error.BackgroundLaunchTimeout,
         };
+        // Un proceso que muere al arrancar no está «running»: se espera a que
+        // se asiente y, si terminó con error, el agente recibe ok:false, su
+        // código y el final de su salida para corregirlo (app_server.waitSettle).
+        app_server.waitSettle(server, BACKGROUND_SETTLE_MS, self.is_cancelled_fn, self.cancelled_ctx) catch return error.Cancelled;
         const state = server.snapshot();
         if (state.state == .running) self.command_facts.background +|= 1 else if (state.exit_code == 0) self.command_facts.succeeded +|= 1 else self.command_facts.failed +|= 1;
+        const died = state.state != .running and state.exit_code != 0;
+        const tail = if (died) try server.read(a, 0, null, BACKGROUND_DIED_OUTPUT_BYTES) else null;
+        defer if (tail) |t| a.free(t.text);
         const json = try std.json.Stringify.valueAlloc(a, .{
             .ok = state.state == .running or state.exit_code == 0,
             .background = true,
@@ -829,7 +861,8 @@ pub const GovernedToolExecutor = struct {
             .exe = exe,
             .state = @tagName(state.state),
             .exit_code = state.exit_code,
-            .detail = state.failure,
+            .detail = if (died and state.failure == null) @as(?[]const u8, "El proceso terminó con error justo después de arrancar; su salida está en «output».") else state.failure,
+            .output = if (tail) |t| @as(?[]const u8, t.text) else null,
         }, .{});
         if (self.response) |old| a.free(old);
         self.response = json;
@@ -1142,9 +1175,18 @@ pub const GovernedToolExecutor = struct {
         self.chargeWrite(content.len) catch
             return self.respondError(allocator, "task_write_limit", "la tarea agotó su cota de escritura");
 
+        // Contenido previo para la autoría por línea (null si
+        // el archivo no existía o no se pudo leer — la escritura manda).
+        var old_content: ?[]u8 = null;
+        defer if (old_content) |b| allocator.free(b);
+        if (self.authorship_fn != null) {
+            old_content = write_root.readFileAlloc(allocator, resolved, EDIT_FILE_READ_MAX_BYTES) catch null;
+        }
+
         write_root.writeFile(resolved, content) catch |err|
             return self.mutationError(allocator, err);
         try self.noteWritten(allocator, path_v.string);
+        self.emitAuthorship(path_v.string, old_content, content);
 
         var hex: [64]u8 = undefined;
         const sha_hex = sha256Hex(content, &hex);
@@ -1244,6 +1286,7 @@ pub const GovernedToolExecutor = struct {
         edit.writeAll(merged) catch |err|
             return self.mutationError(allocator, err);
         try self.noteWritten(allocator, path_v.string);
+        self.emitAuthorship(path_v.string, prev, merged);
 
         var hex: [64]u8 = undefined;
         const sha_hex = sha256Hex(merged, &hex);
@@ -1337,6 +1380,18 @@ pub const GovernedToolExecutor = struct {
         const copy = try allocator.dupe(u8, path);
         errdefer allocator.free(copy);
         try self.written_files.append(allocator, copy);
+    }
+
+    /// Entrega (ruta, antes, después) al registrador de autoría.
+    /// Best-effort deliberado: la escritura ya ocurrió en disco; un fallo del
+    /// libro de autoría se anota y no convierte una escritura buena en error.
+    fn emitAuthorship(self: *GovernedToolExecutor, path: []const u8, old_content: ?[]const u8, new_content: []const u8) void {
+        const fn_ptr = self.authorship_fn orelse return;
+        fn_ptr(self.authorship_ctx, path, old_content, new_content) catch |err| {
+            if (err != error.OutOfMemory) {
+                std.log.warn("governed_tool_executor: authorship no registrada para {s}: {s}", .{ path, @errorName(err) });
+            }
+        };
     }
 
     /// Guarda `bytes` como respuesta de la tool — el executor posee una sola
@@ -1858,6 +1913,8 @@ pub const OwnedGovernedToolExecutor = struct {
             .delegate_fn = source.delegate_fn,
             .delegate_ctx = source.delegate_ctx,
             .allocator = allocator,
+            .authorship_fn = source.authorship_fn,
+            .authorship_ctx = source.authorship_ctx,
         };
         if (source.browser) |service| service.retain();
         return res;
@@ -3427,6 +3484,39 @@ test "VG2: comando en segundo plano conserva salida, requiere aprobación y se p
     try std.testing.expectEqual(@as(usize, 0), registry.background_commands.running());
 }
 
+test "23-nov: un proceso en segundo plano que muere al arrancar devuelve ok:false, su código y su salida" {
+    if (@import("builtin").os.tag != .windows) return @import("platform.zig").skip("VG2: cabina y Job Object de Windows");
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(root);
+    // Lo que hizo el agente en la batería: un script con una errata que
+    // revienta nada más arrancar.
+    try tmp.dir.writeFile(io, .{ .sub_path = "roto.js", .data = "console.error('errata: agula_segundo no existe'); process.exit(3);" });
+    var registry: browser_service.Registry = .{};
+    defer registry.deinit(a);
+    const service = try registry.acquire(a, .{ .order_id = 1, .space_id = 0, .workspace_root = root });
+    defer service.release();
+    var tool = testAgenticTool(root);
+    defer tool.deinitState(a);
+    tool.browser = service;
+    const Approve = struct {
+        fn call(_: ?*anyopaque, _: []const u8, _: []const []const u8, _: []const u8) !bool {
+            return true;
+        }
+    };
+    tool.approve_command_fn = Approve.call;
+    const raw = try GovernedToolExecutor.execute(&tool, RUN_COMMAND_TOOL_NAME, "{\"exe\":\"node\",\"args\":[\"roto.js\"],\"cwd\":\".\",\"background\":true}");
+    var res = try std.json.parseFromSlice(std.json.Value, a, raw, .{ .allocate = .alloc_always });
+    defer res.deinit();
+    try std.testing.expect(!res.value.object.get("ok").?.bool);
+    try std.testing.expect(!std.mem.eql(u8, "running", res.value.object.get("state").?.string));
+    try std.testing.expectEqual(@as(i64, 3), res.value.object.get("exit_code").?.integer);
+    try std.testing.expect(std.mem.indexOf(u8, res.value.object.get("output").?.string, "agula_segundo") != null);
+}
+
 test "VG2: timeout en primer plano informa el corte y cómo relanzar" {
     const Fixture = struct {
         fn spawn(_: std.mem.Allocator, _: []const u8, _: []const []const u8, _: []const u8, _: u32, _: usize, _: ?executor.StreamSink, _: ?*anyopaque, _: []const u8) executor.ExecutorError!executor.RunResult {
@@ -3442,4 +3532,18 @@ test "VG2: timeout en primer plano informa el corte y cómo relanzar" {
     if (@import("builtin").os.tag == .windows)
         try std.testing.expect(std.mem.indexOf(u8, result, "background=true") != null);
     try std.testing.expectEqual(@as(u32, 1), tool.command_facts.timed_out);
+}
+
+test "U3-b: la nota de SO de run_command describe Windows sin shell y POSIX sin mencionar Windows" {
+    try std.testing.expect(std.mem.indexOf(u8, RUN_COMMAND_OS_NOTE_WINDOWS, "NO es una shell") != null);
+    try std.testing.expect(std.mem.indexOf(u8, RUN_COMMAND_OS_NOTE_WINDOWS, "python3") != null);
+    try std.testing.expect(std.mem.indexOf(u8, RUN_COMMAND_OS_NOTE_WINDOWS, "write_file") != null);
+    try std.testing.expect(std.mem.indexOf(u8, RUN_COMMAND_OS_NOTE_WINDOWS, "heredoc") != null);
+    try std.testing.expect(std.mem.indexOf(u8, RUN_COMMAND_OS_NOTE_POSIX, "Windows") == null);
+    try std.testing.expect(std.mem.indexOf(u8, RUN_COMMAND_OS_NOTE_POSIX, "shell") != null);
+    if (@import("builtin").os.tag == .windows) {
+        try std.testing.expectEqualStrings(RUN_COMMAND_OS_NOTE_WINDOWS, RUN_COMMAND_OS_NOTE);
+    } else {
+        try std.testing.expectEqualStrings(RUN_COMMAND_OS_NOTE_POSIX, RUN_COMMAND_OS_NOTE);
+    }
 }

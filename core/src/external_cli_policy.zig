@@ -1287,6 +1287,9 @@ test "RELOJ Codex profile integration accepts resolved local sandbox writers" {
         std.debug.print("SKIP RELOJ Codex profile integration: local CodexSandboxUsers alias absent\n", .{});
         return error.SkipZigTest;
     }
+    // La nocturna alojada (21 y 22-nov) falló aquí sin decir con qué valor:
+    // -1 = la búsqueda del alias o de sus miembros falló (codex_sandbox_load).
+    if (resolved != 1) std.debug.print("RELOJ Codex: da_codex_sandbox_sids={d} identidades='{s}'\n", .{ resolved, std.mem.sliceTo(&identities, 0) });
     try std.testing.expectEqual(@as(c_int, 1), resolved);
     var sids = std.mem.tokenizeScalar(u8, std.mem.sliceTo(&identities, 0), '\n');
     const group = sids.next() orelse return error.MissingSandboxFixture;

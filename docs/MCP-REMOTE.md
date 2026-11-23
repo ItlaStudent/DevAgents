@@ -4,7 +4,7 @@ Servidor MCP (Model Context Protocol) sobre stdio que expone el núcleo
 DevAgents a cualquier IDE o agente compatible (Claude Code, Cursor, Codex,
 Zed, Opencode, etc.).
 
-**Corte documental: 12-oct-2026.** El catálogo estático actual contiene 108 nombres únicos (`tools/mcp_server.zig:1420-1529`; la prueba del catálogo espera 108 en `:3205-3211`). Las menciones a 106 se conservan como medición histórica de E5.26/E5.27 del 2-oct (`la documentación interna:1019`). La tabla de este documento sigue siendo parcial; `tools/list` entrega el catálogo vivo.
+**Corte documental: 12-oct-2026.** El catálogo estático actual contenía 108 nombres únicos al 12-oct; al 23-nov son 127 (`tools/mcp_server.zig`, prueba del catálogo). Las menciones a 106 se conservan como medición histórica de E5.26/E5.27 del 2-oct (`la documentación interna:1019`). La tabla de este documento sigue siendo parcial; `tools/list` entrega el catálogo vivo.
 
 ## Token de autenticación y logs
 
@@ -117,6 +117,45 @@ El ejemplo sin `--data-dir` describe el comportamiento de la edición original. 
 }
 ```
 
+#### Registro en una línea (F2.5)
+
+```bash
+# Claude Code
+claude mcp add devagents -- "C:\path\to\devagents-mcp.exe" --data-dir "C:\path\to\data"
+
+# Codex CLI
+codex mcp add devagents -- "C:\path\to\devagents-mcp.exe" --data-dir "C:\path\to\data"
+```
+
+### Auditoría de un cambio hecho por otro fabricante (F2.5)
+
+`audit_change` crea una orden de auditoría gobernada sobre un diff que la IDE
+externa ya produjo (Claude Code, Codex…): el diff viaja embebido en el prompt
+(tope 160 KiB), el motor fuerza una tarea `auditar` terminal de solo lectura
+con veredicto PASS/FAIL y citas `archivo:línea` verificadas contra el worktree,
+y todo queda en el `audit_ledger`. Exige la credencial MCP (token del panel o
+`authenticate`). Regla de independencia: el auditor NO puede ser del mismo
+fabricante que el `author` declarado — el servidor lo fuerza: con
+`auditor_provider`+`auditor_model` explícitos rechaza el conflicto
+(-32602), y sin pin elige automáticamente el primer candidato del router para
+`auditar` de otro fabricante (fabricante `unknown` no prueba independencia y
+se salta; si no hay ninguno, la orden queda sin pin y la respuesta lo avisa en
+`auditor_veto`). Además el motor poda del plan cualquier tarea productora
+(`programar`, `corregir`, `ui`…) cuando la orden se declara auditoría: la
+orden solo puede investigar y auditar.
+
+```json
+→ tools/call audit_change {"diff":"<salida de git diff>","author":"Claude Code","focus":"revisa el manejo de errores"}
+← {"order_id": 42}
+→ tools/call order_status {"order_id": 42}     // plan_poll/confirm_plan/dispatch como siempre
+→ tools/call order_events {"order_id": 42}     // veredicto y evidencia
+→ tools/call order_receipt {"order_id": 42}    // recibo devagents-receipt-v1 verificable
+```
+
+`order_receipt` también sirve para cualquier orden normal: devuelve el recibo
+`devagents-receipt-v1` (hash de integridad + cadena del ledger) que se verifica
+offline con `devagents receipt-verify <archivo>`.
+
 ## Protocolo
 
 - **Transporte**: stdio (JSON-RPC 2.0 line-delimited)
@@ -173,11 +212,11 @@ Respuesta (dentro de `content[0].text`):
 }
 ```
 
-Los valores de catálogo y proveedores de este bloque son un ejemplo de forma JSON, no datos medidos ni una muestra de la base del usuario. El conteo vigente de herramientas es 108 (`tools/mcp_server.zig:1420-1529,3205`).
+Los valores de catálogo y proveedores de este bloque son un ejemplo de forma JSON, no datos medidos ni una muestra de la base del usuario. El conteo vigente de herramientas es 127 (23-nov-2026; `tools/mcp_server.zig`).
 
 ## Catálogo de Tools (106 herramientas; tabla de referencia parcial)
 
-**Histórico (2-oct-2026):** 106 herramientas únicas en E5.26/E5.27 (`la documentación interna:1019`). **Hoy, 12-oct-2026:** 108 nombres únicos en el arreglo de capacidades, sin duplicados; la prueba fuente fija `tools.len == 108` (`tools/mcp_server.zig:1420-1529,3205`). Se conserva el valor histórico para que el cambio de catálogo sea trazable.
+**Histórico (2-oct-2026):** 106 herramientas únicas en E5.26/E5.27 (`la documentación interna:1019`). **Hoy, 23-nov-2026:** 127 nombres únicos en el arreglo de capacidades, sin duplicados; la prueba fuente fija `tools.len == 127`. Se conserva el valor histórico para que el cambio de catálogo sea trazable.
 
 El catálogo completo y vigente se obtiene con `tools/list`; `capabilities.tools`
 contiene los mismos nombres únicos que el servidor anuncia al cliente. Incluye incidencias B8,
@@ -205,6 +244,7 @@ webhooks/remoto B9 y configuración de agentes externos B13.
 | `list_artifacts` | Archivos generados por orden | `order_id?: int` |
 | `ledger_escalations` | Filas ESCALATION del ledger | — |
 | `audit_ledger` | Todas las acciones del audit ledger | — |
+| `order_receipt` | Recibo verificable `devagents-receipt-v1` de una orden | `order_id: int` |
 | `memory_context` | Contexto de memoria para un proyecto | `project: string` |
 | `usage_summary` | Resumen de uso de tokens | `order_id?: int` |
 | `specialists` | Registro de especialistas y divisiones | — |
@@ -221,6 +261,8 @@ webhooks/remoto B9 y configuración de agentes externos B13.
 |---|---|---|
 | `da_submit_order` | Envía orden en lenguaje natural | `order_text: string, project_id?: string` |
 | `da_submit_order_async` | Envía orden asíncrona (no bloquea) | `order_text: string, project_id?: string` |
+| `audit_change` | F2.5: orden de auditoría gobernada sobre un diff de OTRO fabricante (tarea `auditar` de solo lectura, veredicto PASS/FAIL, citas verificadas) | `diff: string, author?, focus?, auditor_provider?, auditor_model?, project_id?, conversation_id?` |
+| `repo_explain` | F2.3: explica el repo con citas `archivo:line` verificadas por la maquinaria del auditor; `ok:false` si no cita o alguna cita no se sostiene | `question: string, root?, max_results?` |
 | `plan_poll` | Consulta si planificación async terminó | — |
 | `answer_order` | Responde preguntas de clarificación | `order_id: int, answers_json: string` |
 | `confirm_plan` | Guarda/reemplaza el plan; no despacha ni es aprobación humana | `order_id: int, plan_json?: string` |
@@ -381,7 +423,7 @@ $req | .\zig-out\bin\devagents-mcp.exe --data-dir .\engine\data
 
 Debe devolver:
 1. Respuesta `initialize` con `protocolVersion: 2024-11-05`.
-2. Array de tools con schemas: 106 fue el conteo histórico tras integrar B8, B9 y B13 (2-oct); el código actual contiene 108 nombres únicos al 12-oct (`tools/mcp_server.zig:1420-1529,3205`; `la documentación interna:1019`).
+2. Array de tools con schemas: 106 fue el conteo histórico tras integrar B8, B9 y B13 (2-oct); el código actual contiene 127 nombres únicos al 23-nov (`tools/mcp_server.zig`).
 3. JSON de capabilities con versión, tools, providers.
 
 ## Cliente Python de prueba

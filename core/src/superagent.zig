@@ -50,6 +50,7 @@ fn visionUnavailableResult(allocator: std.mem.Allocator, task_id: []const u8) !w
     const message = try allocator.dupe(u8, "ningún modelo con visión medida disponible");
     return .{ .task_id = owned_id, .artifacts = &.{}, .success = false, .error_msg = message };
 }
+const review_notes = @import("review_notes.zig");
 const contracts = @import("contracts.zig");
 const scheduler = @import("scheduler.zig");
 const sandbox = @import("sandbox.zig");
@@ -392,6 +393,10 @@ pub const ModelAssignment = struct {
     /// FIX-5 / FALLBACK-01: modelos de respaldo (ordenados, free) a intentar si el primario
     /// falla. Precomputados en assignModel (un hilo); NO incluyen el primario.
     fallbacks: []ModelChoice = &.{},
+    /// E-GOV.3 (reauditoría 21-nov): la asignación salió de un pin efectivo del
+    /// usuario — pin de orden O pin de rol (composer_roles). El despacho la
+    /// trata como ejecutor fijado: sin respaldos en silencio.
+    pinned: bool = false,
 
     pub fn deinit(self: ModelAssignment, allocator: std.mem.Allocator) void {
         allocator.free(self.provider_name);
@@ -1380,9 +1385,40 @@ pub const Superagent = struct {
         // H3: encadena tambien cuando el plan ya venia con varios productores,
         // que es como llego el de la orden 437.
         try chainSiblingProducers(self.allocator, &plan);
-        // una orden que se declara auditoría termina en una tarea
-        // `auditar`. Queda en la traza para que se vea que la puso el motor.
+        // una orden que se declara auditoría no produce código: primero se
+        // podan las tareas productoras que el planificador haya emitido y
+        // después se garantiza la tarea `auditar` terminal. Ambas quedan en
+        // la traza para que se vea que las puso el motor.
         if (esOrdenDeAuditoria(order_text)) {
+            const quitadas = try planner.retieneTareas(&plan, struct {
+                fn keep(tt: model_router.TaskType) bool {
+                    return switch (tt) {
+                        .programar,
+                        .programar_c,
+                        .programar_cpp,
+                        .programar_zig,
+                        .corregir,
+                        .disenar,
+                        .ui,
+                        .ejecutar,
+                        .documentar,
+                        => false,
+                        else => true,
+                    };
+                }
+            }.keep);
+            if (quitadas > 0) {
+                var evp: std.Io.Writer.Allocating = .init(self.allocator);
+                defer evp.deinit();
+                var eps: std.json.Stringify = .{ .writer = &evp.writer, .options = .{} };
+                eps.beginObject() catch {};
+                eps.objectField("tareas_podadas") catch {};
+                eps.write(quitadas) catch {};
+                eps.objectField("reason") catch {};
+                eps.write("la orden declara una auditoria: las tareas productoras no pueden generar codigo") catch {};
+                eps.endObject() catch {};
+                self.recordEvent("plan_audit_producers_stripped_v1", evp.written());
+            }
             if (try aseguraAuditoriaTerminal(&plan)) |nueva| {
                 var ev: std.Io.Writer.Allocating = .init(self.allocator);
                 defer ev.deinit();
@@ -3267,10 +3303,20 @@ pub const Superagent = struct {
                     // DEVAGENTS_LOCAL_ALLOW_FALLBACK (modelos locales, ya
                     // aplicado en assignModel); un pin de rol no lo tiene →
                     // la tarea falla con el motivo real y sin provider_fallback.
-                    const exec_pin = ctx.sa.pinFor(pt.task_type);
-                    const pinned_executor = exec_pin.provider != null and exec_pin.model != null;
-                    const pin_fallback_allowed = pinned_executor and
-                        providers.providers.isLocalProviderName(exec_pin.provider.?) and
+                    // E-GOV.3 (reauditoría 21-nov): el trato estricto lo decide
+                    // el pin EFECTIVO con que se asignó la tarea — pin de orden
+                    // O pin de rol (composer_roles), marcado en
+                    // ModelAssignment.pinned por assignModel. Antes solo se
+                    // miraba pinFor (orden) y un pin de rol a agent:* caía a
+                    // otro proveedor en silencio. La unión con pinFor conserva
+                    // el comportamiento para asignaciones sin marca (tests,
+                    // restauradas).
+                    const order_pin = ctx.sa.pinFor(pt.task_type);
+                    const pinned_executor = a.pinned or
+                        (order_pin.provider != null and order_pin.model != null);
+                    const pin_provider: ?[]const u8 = if (a.pinned) a.provider_name else order_pin.provider;
+                    const pin_fallback_allowed = pinned_executor and pin_provider != null and
+                        providers.providers.isLocalProviderName(pin_provider.?) and
                         providers.providers.envFlagEnabled("DEVAGENTS_LOCAL_ALLOW_FALLBACK");
                     const strict_pin = pinned_executor and !pin_fallback_allowed;
                     var ci: usize = 0;
@@ -6115,6 +6161,11 @@ pub const Superagent = struct {
         // Los argumentos se construyen en este frame: inferCommand solo devuelve
         // una estrategia y nunca slices que apunten a un array local ya destruido.
         var args_storage: [3][]const u8 = undefined;
+        // E-GOV.4: paquete Go multi-archivo — argv dinámico ([verb, f1.go, ...])
+        // que vive hasta el final de la función (runGoverned/approval lo usan
+        // de forma síncrona y executionApproval serializa una copia).
+        var go_pkg: ?GoPkgArgs = null;
+        defer if (go_pkg) |g| g.deinit(self.allocator);
         const args: []const []const u8 = switch (cmd.kind) {
             .script => blk: {
                 args_storage[0] = file;
@@ -6125,7 +6176,14 @@ pub const Superagent = struct {
                 // es `main` es una biblioteca; `go run` la rechaza siempre («is not
                 // a main package») y el gobierno reprobaba trabajo correcto. Se
                 // compila con `go build`, que la comprueba y descarta el resultado.
-                args_storage[0] = if (goFileIsMainPackage(self.allocator, path)) "run" else "build";
+                // Reauditoría 21-nov: con varios .go en el directorio se pasan
+                // TODOS (sin _test.go) — un archivo suelto no verifica el paquete.
+                const verb: []const u8 = if (goFileIsMainPackage(self.allocator, path)) "run" else "build";
+                if (goPackageArgs(self.allocator, ws_abs, dir, verb)) |g| {
+                    go_pkg = g;
+                    break :blk g.argv;
+                }
+                args_storage[0] = verb;
                 args_storage[1] = file;
                 break :blk args_storage[0..2];
             },
@@ -7530,6 +7588,12 @@ pub const Superagent = struct {
             .programar, .programar_c, .programar_cpp, .programar_zig, .investigar, .resumir, .documentar, .disenar, .testear => true,
             else => false,
         }) pin = .{ .provider = null, .model = null };
+        // E-GOV.3 (reauditoría 21-nov): pin EFECTIVO = orden ?? rol, ya resuelto
+        // arriba (el enjambre lo anula para productoras sin especialista). Las
+        // guardas de más abajo (agent_pin, strict_pin en el despacho) deben usar
+        // este pin, no solo el de orden: un pin de rol a agent:* también es un
+        // ejecutor fijado por el usuario.
+        const user_pinned = pin.provider != null;
         // ENJAMBRE: sin pin fijado, las productoras se reparten de forma
         // determinista entre los miembros del conjunto elegido por el usuario
         // y el auditor usa el primer miembro que no produjo lo que revisa.
@@ -7646,7 +7710,7 @@ pub const Superagent = struct {
         // / E-GOV.3 (rama e5-gov): un agente CLI fijado tampoco
         // lleva respaldos en su asignación; el despacho ya no los usaría
         // y la tarjeta no debe prometerlos.
-        const agent_pin = self.pinFor(pt.task_type).provider != null and external_agents.isAgentProvider(candidate.provider_name);
+        const agent_pin = user_pinned and external_agents.isAgentProvider(candidate.provider_name);
         if (self.deterministic or agent_pin) {
             return ModelAssignment{
                 .task_id = pt.id,
@@ -7656,6 +7720,7 @@ pub const Superagent = struct {
                 .is_free = candidate.is_free,
                 .reason = try self.allocator.dupe(u8, if (self.deterministic) "modo determinista: modelo fijado por el usuario, sin respaldos" else "ejecutor fijado por el usuario: sin respaldos no autorizados"),
                 .fallbacks = try self.allocator.alloc(ModelChoice, 0),
+                .pinned = user_pinned,
             };
         }
 
@@ -7678,6 +7743,7 @@ pub const Superagent = struct {
                 .is_free = candidate.is_free,
                 .reason = try self.allocator.dupe(u8, "modelo local: ejecucion exacta sin respaldos (opt-in: DEVAGENTS_LOCAL_ALLOW_FALLBACK=1)"),
                 .fallbacks = try self.allocator.alloc(ModelChoice, 0),
+                .pinned = user_pinned,
             };
         }
 
@@ -7802,6 +7868,7 @@ pub const Superagent = struct {
             .is_free = candidate.is_free,
             .reason = try self.allocator.dupe(u8, candidate.reason),
             .fallbacks = try fallbacks.toOwnedSlice(self.allocator),
+            .pinned = user_pinned,
         };
     }
 
@@ -8054,6 +8121,37 @@ pub const Superagent = struct {
         ctx.fallback_notes.append(allocator, note) catch note.deinit(allocator);
     }
 
+    /// Añade las notas abiertas/enviadas del revisor humano al
+    /// prompt del productor como feedback tipado por línea — nunca como
+    /// veredicto de auditoría. Resuelve tasks.id por plan_task_id; sin fila
+    /// no hay ámbito. Los fallos de base de datos se anotan y se omiten: la
+    /// inyección es telemetría, no puede tumbar la tarea.
+    fn appendReviewNotes(allocator: std.mem.Allocator, ctx: *FanoutContext, pt: planner.PlannedTask, prompt: *std.ArrayList(u8)) !void {
+        if (pt.id.len == 0) return;
+        const st = ctx.sa.runtime.prepare("SELECT t.id FROM tasks t JOIN plans p ON p.id=t.plan_id WHERE p.order_id=? AND t.plan_task_id=? ORDER BY t.id DESC LIMIT 1") catch |e| {
+            std.log.warn("superagent: notas de revisión no consultadas (prepare): {s}", .{@errorName(e)});
+            return;
+        };
+        defer ctx.sa.runtime.finalize(st);
+        db.bindInt(st, 1, ctx.outcome.order_id) catch return;
+        db.bindText(st, 2, pt.id) catch return;
+        if (db.c.sqlite3_step(st) != db.c.SQLITE_ROW) return;
+        const task_id = db.c.sqlite3_column_int64(st, 0);
+        var notes = review_notes.openNotesForRound(ctx.sa.runtime, ctx.outcome.order_id, task_id) catch |e| {
+            std.log.warn("superagent: notas de revisión no leídas: {s}", .{@errorName(e)});
+            return;
+        };
+        defer notes.deinit();
+        if (notes.items.len == 0) return;
+        try prompt.appendSlice(allocator, "\n[NOTAS DEL REVISOR HUMANO — comentarios sobre líneas concretas de tu entrega anterior; son feedback, NO un veredicto de auditoría]\n");
+        for (notes.items) |sn| {
+            const line = try std.fmt.allocPrint(allocator, "  - {s}:{s}:{d} — {s}\n", .{ sn.note.file_path, sn.note.side, sn.note.line, sn.note.body });
+            defer allocator.free(line);
+            try prompt.appendSlice(allocator, line);
+        }
+        try prompt.appendSlice(allocator, "[FIN NOTAS DEL REVISOR]\n");
+    }
+
     /// Prompt de la rama externa: mismo contenido que el del worker nativo
     /// (system prompt + tarea + contrato + manifiesto + upstream) pero pide
     /// ARCHIVOS REALES en el worktree — el agente opera con sus herramientas,
@@ -8100,6 +8198,7 @@ pub const Superagent = struct {
         if (pt.task_type == .auditar) {
             try prompt.appendSlice(allocator, "El campo verdict del JSON debe empezar con PASS o FAIL, seguido de los hallazgos concretos con rutas y líneas reales leídas del worktree. Un comando que termina con exit 0 no demuestra por sí solo cobertura ni funcionamiento de la interfaz.\n");
         }
+        try appendReviewNotes(allocator, ctx, pt, &prompt);
         return try prompt.toOwnedSlice(allocator);
     }
 
@@ -8709,7 +8808,12 @@ pub const Superagent = struct {
             "- grep_files{{pattern, path?, ignore_case?, max_results?}}: busca un texto literal en archivos.\n" ++
             "- write_file{{path, content}}: crea o sobrescribe un archivo de texto UTF-8 (content = contenido COMPLETO del archivo). Crea los directorios padre necesarios.\n" ++
             "- edit_file{{path, old, new}}: sustituye la ÚNICA aparición de `old` por `new` en un archivo existente (error si `old` aparece 0 o más de 1 vez — acota el ancla).\n" ++
-            "- run_command{{exe, args, cwd?, background?}}: ejecuta un programa gobernado dentro del worktree (exe = nombre del ejecutable, args = array de strings, cwd opcional). Puede requerir aprobación. En la cabina de Windows usa background=true para ventanas, servidores o procesos que deben continuar después de la orden. Consulta con process_logs y detén con process_stop usando el identificador y la generación. Si un comando en primer plano vence, explica el corte y ofrece relanzarlo en segundo plano.\n" ++
+            "- run_command{{exe, args, cwd?, background?}}: ejecuta un programa gobernado dentro del worktree (exe = nombre del ejecutable, args = array de strings, cwd opcional). Puede requerir aprobación." ++
+            (if (@import("builtin").os.tag == .windows)
+                " En la cabina de Windows usa background=true para ventanas, servidores o procesos que deben continuar después de la orden. Consulta con process_logs y detén con process_stop usando el identificador y la generación. Si un comando en primer plano vence, explica el corte y ofrece relanzarlo en segundo plano."
+            else
+                "") ++
+            governed_tool_executor.RUN_COMMAND_OS_NOTE ++ "\n" ++
             "- finish{{summary, files}}: OBLIGATORIA para cerrar la tarea. `summary` resume lo hecho; `files` lista las rutas relativas al worktree creadas o modificadas.\n" ++
             "Reglas innegociables: lee antes de editar; verifica con run_command cuando la tarea lo pida (por ejemplo correr los tests); y termina SIEMPRE con finish. Una respuesta sin llamada a finish no cuenta como trabajo entregado.\n", .{base});
     }
@@ -8751,6 +8855,7 @@ pub const Superagent = struct {
             try prompt.appendSlice(allocator, mt);
             try prompt.appendSlice(allocator, "[FIN MAPA DEL REPOSITORIO]\n");
         }
+        try appendReviewNotes(allocator, ctx, pt, &prompt);
         try prompt.appendSlice(allocator, "\nCuando el trabajo esté hecho en el worktree, llama a la herramienta `finish` con el resumen y la lista de archivos creados o modificados.\n");
         return prompt.toOwnedSlice(allocator);
     }
@@ -8898,12 +9003,30 @@ pub const Superagent = struct {
     /// Inserta la fila de una orden y devuelve su rowid. Pública para que el
     /// submit async reserve la fila ANTES de planificar.
     pub fn insertOrderRow(conn: db.Connection, project_id: []const u8, prompt: []const u8, status: []const u8, now: i64) !i64 {
-        const stmt = try conn.prepare("INSERT INTO orders (project_id, user_prompt, status, created_at) VALUES (?, ?, ?, ?)");
+        return insertOrderRowWithConversation(conn, project_id, prompt, status, null, now);
+    }
+
+    /// U4 (22-nov): igual que insertOrderRow pero con `conversation_id` en el
+    /// MISMO INSERT — la fila nace ya vinculada a su hilo. Antes el submit
+    /// async reservaba la fila sin hilo y solo lo escribía tras processOrder:
+    /// una orden fallida o cancelada en planificación quedaba con
+    /// conversation_id NULL para siempre y la UI no la agrupaba en su sesión.
+    pub fn insertOrderRowWithConversation(conn: db.Connection, project_id: []const u8, prompt: []const u8, status: []const u8, conversation_id: ?[]const u8, now: i64) !i64 {
+        const stmt = try conn.prepare("INSERT INTO orders (project_id, user_prompt, status, created_at, conversation_id) VALUES (?, ?, ?, ?, ?)");
         defer conn.finalize(stmt);
         try db.bindText(stmt, 1, project_id);
         try db.bindText(stmt, 2, prompt);
         try db.bindText(stmt, 3, status);
         try db.bindInt(stmt, 4, now);
+        if (conversation_id) |cid| {
+            if (cid.len == 0) {
+                if (db.c.sqlite3_bind_null(stmt, 5) != db.c.SQLITE_OK) return error.BindFailed;
+            } else {
+                try db.bindText(stmt, 5, cid);
+            }
+        } else {
+            if (db.c.sqlite3_bind_null(stmt, 5) != db.c.SQLITE_OK) return error.BindFailed;
+        }
         if (db.c.sqlite3_step(stmt) != db.c.SQLITE_DONE) return error.ExecFailed;
         return db.c.sqlite3_last_insert_rowid(conn.db);
     }
@@ -8940,7 +9063,7 @@ pub const Superagent = struct {
     }
 
     fn insertTask(self: *Superagent, plan_id: i64, pt: planner.PlannedTask, contract_id: i64, model_id: ?i64) !void {
-        const stmt = try self.runtime.prepare("INSERT INTO tasks (plan_id, department, task_type, description, contract_id, assigned_model_id, status, created_at) VALUES (?, ?, ?, ?, ?, ?, 'planned', ?)");
+        const stmt = try self.runtime.prepare("INSERT INTO tasks (plan_id, department, task_type, description, contract_id, assigned_model_id, status, created_at, plan_task_id) VALUES (?, ?, ?, ?, ?, ?, 'planned', ?, ?)");
         defer self.runtime.finalize(stmt);
         try db.bindInt(stmt, 1, plan_id);
         try db.bindText(stmt, 2, pt.department);
@@ -8953,6 +9076,7 @@ pub const Superagent = struct {
             if (db.c.sqlite3_bind_null(stmt, 6) != db.c.SQLITE_OK) return error.BindFailed;
         }
         try db.bindInt(stmt, 7, self.now);
+        try db.bindText(stmt, 8, pt.id);
         if (db.c.sqlite3_step(stmt) != db.c.SQLITE_DONE) return error.ExecFailed;
     }
 
@@ -10450,43 +10574,137 @@ fn isGuiProgram(allocator: std.mem.Allocator, path: []const u8) bool {
     return false;
 }
 
-/// E-GOV.4: ¿el archivo Go declara `package main`? Se salta la cabecera de
-/// comentarios (`//` y `/* */`). Un archivo ilegible cuenta como `main`, que es
-/// el comportamiento de siempre (`go run`); sin cláusula `package`, no.
+/// E-GOV.4: ¿el archivo Go declara `package main`? Se lee el archivo completo
+/// (hasta 4 MiB): la cláusula `package` puede quedar tras una cabecera de
+/// comentarios de cualquier tamaño y el tope anterior de 64 KB la hacía
+/// invisible — un `main` se compilaba con `go build` y nunca se ejecutaba
+/// (falso verde, rea auditoría 21-nov). Por encima del tope o si el archivo no
+/// se puede leer, cuenta como `main` (`go run`), el comportamiento de siempre:
+/// en una biblioteca `go run` falla honesto en vez de dar verde.
 fn goFileIsMainPackage(allocator: std.mem.Allocator, path: []const u8) bool {
     const path_z = allocator.dupeZ(u8, path) catch return true;
     defer allocator.free(path_z);
     const h = CreateFileA(path_z.ptr, GENERIC_READ, FILE_SHARE_READ, null, OPEN_EXISTING, 0, null);
     if (h == INVALID_HANDLE_VALUE) return true;
     defer _ = CloseHandle(h);
-    var buf: [64 * 1024]u8 = undefined;
-    var read: u32 = 0;
-    if (ReadFile(h, &buf, buf.len, &read, null) == 0) return true;
-    return goSourceIsMainPackage(buf[0..read]);
+    var content = std.ArrayList(u8).empty;
+    defer content.deinit(allocator);
+    var chunk: [64 * 1024]u8 = undefined;
+    while (true) {
+        var read: u32 = 0;
+        if (ReadFile(h, &chunk, chunk.len, &read, null) == 0) return true;
+        if (read == 0) break;
+        content.appendSlice(allocator, chunk[0..read]) catch return true;
+        if (content.items.len > 4 * 1024 * 1024) return true;
+    }
+    return goSourceIsMainPackage(content.items);
 }
 
+/// E-GOV.4 (reauditoría 21-nov): tokenizer propio que salta comentarios `//`
+/// y `/* */` en cualquier posición — incluido ENTRE `package` y el nombre —
+/// y trata `\n` como separador. Antes `package /*c*/ main`, `package\nmain`
+/// y `package main//x` eludían la clasificación y un `main` se compilaba sin
+/// ejecutarse. Devuelve true solo si los dos primeros tokens son
+/// `package` `main` (los comentarios de Go no anidan).
 fn goSourceIsMainPackage(content: []const u8) bool {
-    var lines = std.mem.splitScalar(u8, content, '\n');
-    var block_comment = false;
-    while (lines.next()) |line| {
-        var trimmed = std.mem.trim(u8, line, " \t\r");
-        while (true) {
-            if (block_comment) {
-                const end = std.mem.indexOf(u8, trimmed, "*/") orelse break;
-                trimmed = std.mem.trimStart(u8, trimmed[end + 2 ..], " \t");
-                block_comment = false;
-            }
-            if (!std.mem.startsWith(u8, trimmed, "/*")) break;
-            block_comment = true;
-            trimmed = trimmed[2..];
+    var i: usize = 0;
+    var tok: [2][]const u8 = undefined;
+    var n: usize = 0;
+    while (i < content.len and n < 2) {
+        switch (content[i]) {
+            ' ', '\t', '\r', '\n', ';' => i += 1,
+            '/' => {
+                if (i + 1 < content.len and content[i + 1] == '/') {
+                    i += 2;
+                    while (i < content.len and content[i] != '\n') i += 1;
+                } else if (i + 1 < content.len and content[i + 1] == '*') {
+                    i += 2;
+                    while (i + 1 < content.len and !(content[i] == '*' and content[i + 1] == '/')) i += 1;
+                    i = @min(i + 2, content.len);
+                } else {
+                    // '/' sin comentario: carácter de token (Go inválido en
+                    // esta zona; se consume dentro del token).
+                    const start = i;
+                    i += 1;
+                    while (i < content.len and !std.ascii.isWhitespace(content[i]) and content[i] != ';') : (i += 1) {}
+                    tok[n] = content[start..i];
+                    n += 1;
+                }
+            },
+            else => {
+                const start = i;
+                while (i < content.len and !std.ascii.isWhitespace(content[i]) and content[i] != ';' and
+                    !(content[i] == '/' and i + 1 < content.len and (content[i + 1] == '/' or content[i + 1] == '*'))) i += 1;
+                tok[n] = content[start..i];
+                n += 1;
+            },
         }
-        if (block_comment or trimmed.len == 0 or std.mem.startsWith(u8, trimmed, "//")) continue;
-        var words = std.mem.tokenizeAny(u8, trimmed, " \t\r;");
-        if (!std.mem.eql(u8, words.next() orelse "", "package")) return false;
-        const name = words.next() orelse return false;
-        return std.mem.eql(u8, name, "main") or std.mem.startsWith(u8, name, "main//") or std.mem.startsWith(u8, name, "main/*");
     }
-    return false;
+    if (n < 2 or !std.mem.eql(u8, tok[0], "package")) return false;
+    return std.mem.eql(u8, tok[1], "main");
+}
+
+/// E-GOV.4 (reauditoría 21-nov): `go run/build file.go` compila UN solo
+/// archivo; un paquete Go multi-archivo quedaba sin verificar — falso verde
+/// si el `main` hermano fallaba en runtime y falso negativo si el archivo
+/// listado era un helper autocontenido. Devuelve el argv completo
+/// `[verb, f1.go, f2.go, ...]` con TODOS los `.go` no-test del directorio,
+/// o null si hay <=1 (se conserva el camino de archivo único) o si el
+/// directorio no se puede leer.
+const GoPkgArgs = struct {
+    argv: []const []const u8,
+    owned: [][]const u8,
+    fn deinit(self: GoPkgArgs, a: std.mem.Allocator) void {
+        for (self.owned) |f| a.free(f);
+        a.free(self.owned);
+        a.free(self.argv);
+    }
+};
+
+fn goPackageArgs(allocator: std.mem.Allocator, ws_abs: []const u8, dir: []const u8, verb: []const u8) ?GoPkgArgs {
+    const abs_dir = if (std.mem.eql(u8, dir, "."))
+        ws_abs
+    else
+        std.fs.path.join(allocator, &.{ ws_abs, dir }) catch return null;
+    defer if (!std.mem.eql(u8, dir, ".")) allocator.free(abs_dir);
+    var threaded = std.Io.Threaded.init(allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    var d = std.Io.Dir.cwd().openDir(io, abs_dir, .{ .iterate = true }) catch return null;
+    defer d.close(io);
+    var it = d.iterate();
+    var names = std.ArrayList([]const u8).empty;
+    errdefer {
+        for (names.items) |f| allocator.free(f);
+        names.deinit(allocator);
+    }
+    while (true) {
+        const maybe_entry = it.next(io) catch break;
+        const entry = maybe_entry orelse break;
+        if (entry.kind != .file) continue;
+        const n = entry.name;
+        if (!std.mem.endsWith(u8, n, ".go") or std.mem.endsWith(u8, n, "_test.go")) continue;
+        names.append(allocator, allocator.dupe(u8, n) catch break) catch break;
+    }
+    if (names.items.len <= 1) {
+        for (names.items) |f| allocator.free(f);
+        names.deinit(allocator);
+        return null;
+    }
+    const argv = allocator.alloc([]const u8, names.items.len + 1) catch {
+        for (names.items) |f| allocator.free(f);
+        names.deinit(allocator);
+        return null;
+    };
+    argv[0] = verb;
+    for (names.items, 0..) |f, idx| argv[idx + 1] = f;
+    const owned = names.toOwnedSlice(allocator) catch {
+        allocator.free(argv);
+        for (names.items) |f| allocator.free(f);
+        names.deinit(allocator);
+        return null;
+    };
+    return .{ .argv = argv, .owned = owned };
 }
 
 test "E-GOV.4: un archivo Go que no es package main se compila, no se ejecuta" {
@@ -10498,6 +10716,50 @@ test "E-GOV.4: un archivo Go que no es package main se compila, no se ejecuta" {
     try std.testing.expect(!goSourceIsMainPackage("invalid"));
     try std.testing.expect(!goSourceIsMainPackage("package"));
     try std.testing.expect(!goSourceIsMainPackage(""));
+    // Reauditoría 21-nov: bypasses que antes daban falso verde.
+    try std.testing.expect(goSourceIsMainPackage("package /*c*/ main\nfunc main() {}"));
+    try std.testing.expect(goSourceIsMainPackage("package\nmain\nfunc main() {}"));
+    try std.testing.expect(goSourceIsMainPackage("package main// entry\nfunc main() {}"));
+    try std.testing.expect(goSourceIsMainPackage("package/*x*/main"));
+    try std.testing.expect(goSourceIsMainPackage("//go:build ignore\n\npackage main\n"));
+    try std.testing.expect(!goSourceIsMainPackage("package /*c*/ pflag\nfunc Get() {}"));
+    try std.testing.expect(!goSourceIsMainPackage("/* sin cerrar package main"));
+    try std.testing.expect(!goSourceIsMainPackage("package mainly\n")); // 'mainly' no es 'main'
+}
+
+test "E-GOV.4: paquete Go multi-archivo reune todos los .go no-test del directorio" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "main.go", .data = "package main\nfunc main() {}\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "helper.go", .data = "package main\nfunc help() {}\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "helper_test.go", .data = "package main\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "nota.txt", .data = "no es go\n" });
+    const root = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(root);
+    const g = goPackageArgs(a, root, ".", "run") orelse return error.TestUnexpectedResult;
+    defer g.deinit(a);
+    try std.testing.expectEqual(@as(usize, 3), g.argv.len);
+    try std.testing.expectEqualStrings("run", g.argv[0]);
+    var saw_main = false;
+    var saw_helper = false;
+    var saw_test = false;
+    for (g.argv[1..]) |f| {
+        if (std.mem.eql(u8, f, "main.go")) saw_main = true;
+        if (std.mem.eql(u8, f, "helper.go")) saw_helper = true;
+        if (std.mem.eql(u8, f, "helper_test.go")) saw_test = true;
+        if (std.mem.eql(u8, f, "nota.txt")) return error.TestUnexpectedResult;
+    }
+    try std.testing.expect(saw_main and saw_helper and !saw_test);
+    // Un solo .go -> null: se conserva el camino de archivo único.
+    var tmp2 = std.testing.tmpDir(.{});
+    defer tmp2.cleanup();
+    try tmp2.dir.writeFile(io, .{ .sub_path = "solo.go", .data = "package main\n" });
+    try tmp2.dir.writeFile(io, .{ .sub_path = "solo_test.go", .data = "package main\n" });
+    const root2 = try tmp2.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(root2);
+    try std.testing.expect(goPackageArgs(a, root2, ".", "build") == null);
 }
 
 /// Infiere un comando allowlisted para ejecutar/compilar un archivo según su
@@ -12641,7 +12903,8 @@ fn idUsado(tasks: []const planner.PlannedTask, id: []const u8) bool {
 /// depende de todas las tareas hoja (las que nadie espera) y devuelve su id.
 /// Un plan que ya audita no se toca: el planificador sabe mejor dónde va.
 fn aseguraAuditoriaTerminal(plan: *planner.Plan) !?[]const u8 {
-    if (plan.tasks.len == 0) return null;
+    // Plan vacío también recibe la tarea: una orden de auditoría cuyas
+    // productoras fueron podadas sigue necesitando su `auditar` (F2.5).
     for (plan.tasks) |t| {
         if (t.task_type == .auditar) return null;
     }
@@ -15942,8 +16205,16 @@ fn gatePayloadConHipotesisDeAuditor(allocator: std.mem.Allocator, runtime: db.Co
 
     // Lo que escribió el planificador en la orden 7: la pregunta de la
     // auditoría convertida en «el archivo contiene…», sobre código que la
-    // orden no produce.
-    const t2 = &outcome.plan.tasks[1];
+    // orden no produce. En una orden de auditoría el plan ya no trae la
+    // productora (F2.5 la poda el motor): la tarea auditar es la única.
+    var tarea_auditar: ?*planner.PlannedTask = null;
+    for (outcome.plan.tasks) |*task| {
+        if (task.task_type == .auditar) {
+            tarea_auditar = task;
+            break;
+        }
+    }
+    const t2 = tarea_auditar orelse return error.AuditTaskMissing;
     const old_fields = t2.contract_fields;
     const new_fields = try allocator.alloc(planner.ContractField, old_fields.len + 1);
     @memcpy(new_fields[0..old_fields.len], old_fields);
@@ -15954,11 +16225,25 @@ fn gatePayloadConHipotesisDeAuditor(allocator: std.mem.Allocator, runtime: db.Co
         allocator.free(new_fields);
     }
 
-    var llm = AuditSeqLlm{
+    const audit_response = "[{\"field\":\"verdict\",\"content\":\"PASS: la suma es correcta\"}]";
+    var hay_productor = false;
+    for (outcome.plan.tasks) |task| {
+        switch (task.task_type) {
+            .programar, .programar_c, .programar_cpp, .programar_zig, .corregir, .ui => hay_productor = true,
+            else => {},
+        }
+    }
+    var llm_seq = AuditSeqLlm{
         .producer_response = "[{\"field\":\"source\",\"content\":\"def add(a, b):\\n    return a + b\"},{\"field\":\"filename\",\"content\":\"calculator.py\"}]",
-        .audit_response = "[{\"field\":\"verdict\",\"content\":\"PASS: la suma es correcta\"}]",
+        .audit_response = audit_response,
     };
-    var dr = try sa.approveAndDispatch(&outcome, AuditSeqLlm.call, &llm, null);
+    var llm_verdict = AuditVerdictLlm{ .response = audit_response };
+    // En orden de auditoría la productora fue podada (F2.5): la única tarea
+    // es la auditar y debe recibir la respuesta de veredicto, no la de código.
+    var dr = if (hay_productor)
+        try sa.approveAndDispatch(&outcome, AuditSeqLlm.call, &llm_seq, null)
+    else
+        try sa.approveAndDispatch(&outcome, AuditVerdictLlm.call, &llm_verdict, null);
     defer dr.deinit(allocator);
 
     const st = try runtime.prepare("SELECT payload_json FROM events WHERE order_id = ? AND kind = 'semantic_gate_v1'");
@@ -19606,6 +19891,16 @@ const AuditUnavailablePlanner = struct {
     fn deinit(_: *anyopaque) void {}
 };
 
+/// Devuelve siempre la misma respuesta — para planes donde la única tarea es
+/// la `auditar` (órdenes de auditoría sin productoras tras la poda F2.5).
+const AuditVerdictLlm = struct {
+    response: []const u8,
+    fn call(ctx: *anyopaque, _: []const u8, _: []const u8) []const u8 {
+        const self: *@This() = @ptrCast(@alignCast(ctx));
+        return self.response;
+    }
+};
+
 const AuditSeqLlm = struct {
     calls: usize = 0,
     producer_response: []const u8,
@@ -21146,18 +21441,19 @@ test "E-101: una orden de auditoría sin tarea auditar sale del superagente term
     var outcome = try sa.processOrder("auditoria-motor", "Eres un AUDITOR INDEPENDIENTE ejecutándote como orden real dentro de DevAgents. Declara tu modelo al inicio del informe.", &.{}, pb, null, null);
     defer outcome.deinit();
 
-    try std.testing.expectEqual(@as(usize, 3), outcome.plan.tasks.len);
-    const ultima = outcome.plan.tasks[2];
+    // F2.5: la orden declara auditoría → las dos `programar` del plan se
+    // podan y queda SOLO la tarea `auditar` que el motor añade al plan vacío.
+    try std.testing.expectEqual(@as(usize, 1), outcome.plan.tasks.len);
+    const ultima = outcome.plan.tasks[0];
     try std.testing.expectEqual(model_router.TaskType.auditar, ultima.task_type);
     try std.testing.expectEqualStrings("auditoria", ultima.department);
-    // Depende de la hoja (t2), que a su vez espera a t1: audita todo el plan.
-    try std.testing.expectEqual(@as(usize, 1), ultima.depends_on.len);
-    try std.testing.expectEqualStrings("t2", ultima.depends_on[0]);
+    try std.testing.expectEqual(@as(usize, 0), ultima.depends_on.len);
     try std.testing.expectEqualStrings("verdict", ultima.contract_fields[0].name);
     // Persistida como tarea de verdad y visible en la traza.
-    try std.testing.expectEqual(@as(i32, 3), try countRows(runtime, "tasks"));
+    try std.testing.expectEqual(@as(i32, 1), try countRows(runtime, "tasks"));
     try std.testing.expectEqual(@as(i32, 1), try countRows(runtime, "tasks WHERE task_type = 'auditar'"));
     try std.testing.expectEqual(@as(i32, 1), try countRows(runtime, "events WHERE kind LIKE 'plan_audit_enf%'"));
+    try std.testing.expectEqual(@as(i32, 1), try countRows(runtime, "events WHERE kind LIKE 'plan_audit_prod%'"));
 }
 
 test "E-101: el mismo plan para una orden que NO es auditoría no se toca" {
@@ -22892,17 +23188,23 @@ test "CK-PRV-003 C2: specialist pins route programmer sidekick and second audito
     defer ab.deinit(allocator);
     try std.testing.expect(ab.assigned);
     try std.testing.expectEqualStrings("gemini-fixture", ab.model_name);
+    // E-GOV.3 (reauditoría 21-nov): el pin de ROL también marca la asignación
+    // como ejecutor fijado — sin respaldos y trato estricto en el despacho.
+    try std.testing.expect(ab.pinned);
     const ar = try sa.assignModel(research, &tasks, &.{});
     defer ar.deinit(allocator);
     try std.testing.expectEqualStrings("claude-fixture", ar.model_name);
+    try std.testing.expect(ar.pinned);
     const aa = try sa.assignModel(audit, &.{ build, audit, second }, &.{ab});
     defer aa.deinit(allocator);
     try std.testing.expect(aa.assigned);
     try std.testing.expectEqualStrings("claude-fixture", aa.model_name);
+    try std.testing.expect(aa.pinned);
     const as = try sa.assignModel(second, &.{ build, audit, second }, &.{ab});
     defer as.deinit(allocator);
     try std.testing.expect(as.assigned);
     try std.testing.expectEqualStrings("gpt-fixture", as.model_name);
+    try std.testing.expect(as.pinned);
     try composer_roles.setSwarmEnabled(catalog, false);
     sa.setSwarmJson("[{\"provider\":\"OpenRouter\",\"model\":\"gpt-fixture\"}]");
     defer sa.deinitSwarm();
@@ -23437,8 +23739,12 @@ test "CK-MOT-034 C3-1 post-worker: productor solo registra omision una vez" {
     try mot034DispatchFile(true, false);
 }
 
-// / E-GOV.3 (rama e5-gov, prueba reaplicada el 11-nov sobre el motor de hoy). E-GOV.4 de superagent y las notas del gate de E-GOV.1 no se reaplicaron.
-// Sin checkpoint_root_fn (los handles retenidos de las rondas 4-5 no se reaplicaron).
+// / E-GOV.3 (rama e5-gov, prueba reaplicada el 11-nov sobre el motor de hoy).
+// Actualización 21-nov (reauditoría): E-GOV.4 de superagent (go run/build por
+// paquete completo + clasificador de comentarios) y las notas del gate de
+// E-GOV.1 SÍ están reaplicados en main; los handles retenidos de las rondas
+// 4-5 del checkpoint también (confined_fs.Root). checkpoint_root_fn sigue
+// sin inyectarse en esta prueba.
 
 // Reproducciones con los contratos y el archivo exactos de la medición;
 // ejecución/LLM inyectados, sin cuenta, proveedor ni datos del propietario.
@@ -23555,6 +23861,9 @@ test "E-GOV.3: pin externo sin respaldo y fallo ArtifactTooLarge preservado sin 
     try std.testing.expectEqual(@as(usize, 1), result.failed_count);
     try std.testing.expectEqual(@as(i32, 0), try govCount(a, runtime, "events WHERE kind='task_provider_ok'"));
     try std.testing.expectEqual(@as(i32, 1), try govCount(a, runtime, "events WHERE kind='task_failed' AND payload_json LIKE '%ArtifactTooLarge%' AND payload_json LIKE '%agent:codex%'"));
+    // La frase solo la escribe pinnedExecutorFailed: sin strict_pin el despacho
+    // habría caído a un respaldo y el error_msg no la contendría (B4 reauditoría).
+    try std.testing.expectEqual(@as(i32, 1), try govCount(a, runtime, "events WHERE kind='task_failed' AND payload_json LIKE '%no se usó otro proveedor porque lo fijaste%' AND payload_json LIKE '%agent:codex%'"));
     // Una asignación restaurada/antigua con respaldo tampoco puede cruzar el
     // pin en ejecución, aunque no pase por assignModel en este despacho.
     var stale = try sa.processOrder("gov", record.object.get("order").?.object.get("user_prompt").?.string, &.{}, pp.backend(), null, null);

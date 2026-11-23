@@ -16,6 +16,40 @@ const CONTAINER_ID = 'beats-notices';
 /** Cuántos avisos se ven a la vez. Por encima, se retira el más antiguo. */
 const MAX_VISIBLE = 3;
 
+interface NoticeEntry {
+  card: HTMLElement;
+  message: string;
+  count: number;
+  timer: number | null;
+  closed: boolean;
+  dismiss: () => void;
+}
+
+/** U6 (22-nov): el mismo aviso (tipo+texto) no se apila: suma una cuenta ×N
+ *  y reinicia su cuenta atrás. La clave lleva el tipo para que un «error» y
+ *  un «info» con el mismo texto sigan siendo dos avisos distintos. */
+const entries = new Map<string, NoticeEntry>();
+
+function noticeKey(kind: NoticeKind, message: string): string {
+  return kind + '' + message;
+}
+
+function paintCount(entry: NoticeEntry): void {
+  entry.card.textContent = '';
+  entry.card.appendChild(document.createTextNode(entry.message));
+  if (entry.count > 1) {
+    const badge = document.createElement('span');
+    badge.textContent = ` ×${entry.count}`;
+    badge.style.cssText = 'margin-left:8px;opacity:.6;font-weight:700;white-space:nowrap';
+    entry.card.appendChild(badge);
+  }
+}
+
+function armTimer(entry: NoticeEntry, durationMs: number): void {
+  if (entry.timer !== null) window.clearTimeout(entry.timer);
+  entry.timer = durationMs > 0 ? window.setTimeout(entry.dismiss, durationMs) : null;
+}
+
 function container(): HTMLElement {
   let el = document.getElementById(CONTAINER_ID);
   if (el) return el;
@@ -55,6 +89,18 @@ function accentFor(kind: NoticeKind): string {
  */
 export function notice(message: string, kind: NoticeKind = 'info', durationMs = 4000): () => void {
   const host = container();
+  const key = noticeKey(kind, message);
+
+  // U6: mismo tipo+texto ya visible → no nace otro aviso; se cuenta y se
+  // reinicia el tiempo (un error que se repite no se apila ni se queda
+  // caducado por la primera emisión).
+  const prev = entries.get(key);
+  if (prev && !prev.closed && prev.card.isConnected) {
+    prev.count += 1;
+    paintCount(prev);
+    armTimer(prev, durationMs);
+    return prev.dismiss;
+  }
 
   const card = document.createElement('div');
   card.style.cssText = [
@@ -77,12 +123,30 @@ export function notice(message: string, kind: NoticeKind = 'info', durationMs = 
   ].join(';');
   // textContent, nunca innerHTML: el mensaje puede llevar una ruta del sistema
   // de archivos o el texto de un error del motor, y ninguno de los dos está
-  // saneado.
+  // saneado. El contador ×N lo pinta paintCount sobre este mismo texto.
   card.textContent = message;
+
+  const entry: NoticeEntry = { card, message, count: 1, timer: null, closed: false, dismiss: () => {} };
+  entries.set(key, entry);
+  entry.dismiss = () => {
+    if (entry.closed) return;
+    entry.closed = true;
+    card.style.opacity = '0';
+    card.style.transform = 'translateY(6px)';
+    window.setTimeout(() => {
+      card.remove();
+      // Solo se borra el registro si sigue siendo esta misma entrada: una
+      // repetición posterior pudo haber creado ya la suya.
+      if (entries.get(key) === entry) entries.delete(key);
+    }, 180);
+  };
 
   host.appendChild(card);
   while (host.childElementCount > MAX_VISIBLE) {
-    host.firstElementChild?.remove();
+    const oldest = host.firstElementChild;
+    if (!oldest) break;
+    oldest.remove();
+    for (const [k, e] of entries) if (e.card === oldest) entries.delete(k);
   }
 
   // Un fotograma antes de animar, para que la transición tenga desde dónde
@@ -92,15 +156,6 @@ export function notice(message: string, kind: NoticeKind = 'info', durationMs = 
     card.style.transform = 'translateY(0)';
   });
 
-  let closed = false;
-  const close = () => {
-    if (closed) return;
-    closed = true;
-    card.style.opacity = '0';
-    card.style.transform = 'translateY(6px)';
-    window.setTimeout(() => card.remove(), 180);
-  };
-
-  if (durationMs > 0) window.setTimeout(close, durationMs);
-  return close;
+  armTimer(entry, durationMs);
+  return entry.dismiss;
 }

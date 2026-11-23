@@ -509,6 +509,19 @@ pub fn waitLaunch(server: *Server, cancelled: ?*const fn (?*anyopaque) bool, ctx
     }
 }
 
+/// 23-nov (batería, visto en pantalla): un proceso que muere nada más
+/// arrancar (una errata en el script del agente) se anunciaba «running» y el
+/// agente daba por buena una ventana que nunca apareció. Tras el arranque se
+/// espera hasta `ms` a que el proceso se asiente; si termina antes, quien
+/// llama lo ve en `snapshot()` y puede devolver su salida al agente.
+pub fn waitSettle(server: *Server, ms: u64, cancelled: ?*const fn (?*anyopaque) bool, ctx: ?*anyopaque) error{Cancelled}!void {
+    const started = GetTickCount64();
+    while (!server.finished.load(.acquire) and GetTickCount64() -| started < ms) {
+        if (cancelled) |check| if (check(ctx)) return error.Cancelled;
+        Sleep(25);
+    }
+}
+
 pub const StartError = error{ ServerLimit, PortInUse, SpawnFailed, OutOfMemory };
 
 pub const Registry = struct {

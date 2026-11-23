@@ -142,6 +142,12 @@ core.remote.start
 core.remote.status
 core.remote.stop
 core.repo.clone
+core.review.authorship
+core.review.markHuman
+core.review.notes.list
+core.review.notes.submit
+core.review.taskId
+core.review.fileRead
 core.roles.getModels
 core.roles.setModel
 core.router.candidates

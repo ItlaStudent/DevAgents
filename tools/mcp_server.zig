@@ -990,6 +990,11 @@ const PRIVILEGED_READ_TOOLS = [_][]const u8{
     "issues_list",
     "issue_read",
     "issue_prompt",
+    // F2.5: el recibo contiene rutas, hashes y veredictos de la orden — dato privado.
+    "order_receipt",
+    // F2.2: el registro ACP es público pero su refresh sale a la red; misma
+    // gobernanza que el resto de lecturas que tocan red o disco de datos.
+    "acp_registry_list",
 };
 
 const PRIVILEGED_TOOLS = [_][]const u8{
@@ -1003,6 +1008,8 @@ const PRIVILEGED_TOOLS = [_][]const u8{
     "da_submit_order",
     "da_submit_order_async",
     "order_submit",
+    // F2.5: audit_change crea una orden de auditoria (gasta cuota de modelo).
+    "audit_change",
     "vision_probe",
     "confirm_plan",
     "answer_order",
@@ -1020,6 +1027,9 @@ const PRIVILEGED_TOOLS = [_][]const u8{
     "space_create",
     "space_archive",
     "spaces_prune",
+    "space_apply",
+    // F2.2: install descarga de la red y escribe en la carpeta de datos.
+    "acp_agent_install",
     "mount_add",
     "mount_remove",
     "mcp_disconnect",
@@ -1052,6 +1062,8 @@ const PRIVILEGED_TOOLS = [_][]const u8{
     // llamada real — misma gobernanza que embeddings_config_set/health_probe.
     "repo_embed_index",
     "embeddings_probe",
+    // F2.3: repo_explain manda fragmentos del repo al modelo del router.
+    "repo_explain",
     "health_probe_all",
     "screenshot",
     "capture_screenshot",
@@ -1836,7 +1848,7 @@ const SPACES_MCP_PREFIX = "spaces_mcp";
 const SPACES_APPROVAL_CONSUMED: i64 = 2;
 
 /// Documentación compartida del argumento approval_id en tools/list.
-const CK_MCP_001_R3_APPROVAL_DESC = "CK-MCP-001 r3/r4/r5: id de la solicitud humana registrada por la primera llamada. Ausente: SOLO registra la solicitud (isError, pendiente, nada ejecuta). Presente: ejecuta únicamente si ese humano ya concedió esta acción exacta y la aprobación no se consumió antes (es de un solo uso); en poda se podan SOLO los spaces archivados que el humano vio al aprobar (los archivados después no se tocan).";
+const APPROVAL_ID_DESC = "id de la solicitud humana registrada por la primera llamada. Ausente: SOLO registra la solicitud (isError, pendiente, nada ejecuta). Presente: ejecuta únicamente si ese humano ya concedió esta acción exacta y la aprobación no se consumió antes (es de un solo uso); en poda se podan SOLO los spaces archivados que el humano vio al aprobar (los archivados después no se tocan).";
 
 /// Descriptor canónico (JSON) de la ACCIÓN EXACTA pedida para archivar: la
 /// fase 2 compara esto contra args_json de la fila compartida, así que no sirve
@@ -1909,11 +1921,24 @@ const SPACE_CREATE_FIELDS = [_]SchemaField{
 };
 const SPACE_ARCHIVE_FIELDS = [_]SchemaField{
     .{ .name = "space_id", .typ = "integer", .req = true, .desc = "ID numérico del space (fila spaces.id, > 0)." },
-    .{ .name = "approval_id", .typ = "integer", .req = false, .desc = CK_MCP_001_R3_APPROVAL_DESC },
+    .{ .name = "approval_id", .typ = "integer", .req = false, .desc = APPROVAL_ID_DESC },
 };
 const SPACES_PRUNE_FIELDS = [_]SchemaField{
     .{ .name = "project_id", .typ = "string", .req = false, .desc = "Proyecto a podar; default si ausente.", .default_val = "default" },
-    .{ .name = "approval_id", .typ = "integer", .req = false, .desc = CK_MCP_001_R3_APPROVAL_DESC },
+    .{ .name = "approval_id", .typ = "integer", .req = false, .desc = APPROVAL_ID_DESC },
+};
+const SPACE_APPLY_FIELDS = [_]SchemaField{
+    .{ .name = "space_id", .typ = "integer", .req = true, .desc = "ID numérico del space (fila spaces.id, > 0) cuyo trabajo se copia a la carpeta del proyecto." },
+};
+// F2.2: registro ACP oficial — lista agentes y canal npx disponibles;
+// install descarga el archive, verifica SHA-256 contra el registro y
+// escribe manifest.json + argv para acp_client.
+const ACP_REGISTRY_LIST_FIELDS = [_]SchemaField{
+    .{ .name = "refresh", .typ = "boolean", .req = false, .desc = "Fuerza bajar el registro oficial; sin él se usa la caché local (o se baja una vez si no hay)." },
+};
+const ACP_AGENT_INSTALL_FIELDS = [_]SchemaField{
+    .{ .name = "agent_id", .typ = "string", .req = true, .desc = "ID del agente en el registro ACP (p. ej. 'claude-code-acp')." },
+    .{ .name = "platform", .typ = "string", .req = false, .desc = "Plataforma del binario a instalar (p. ej. 'windows-x86_64'); por defecto la de este equipo." },
 };
 
 fn buildToolsListResp(allocator: std.mem.Allocator, id: i64) ![]u8 {
@@ -1975,6 +2000,11 @@ fn buildToolsListResp(allocator: std.mem.Allocator, id: i64) ![]u8 {
         .{ .name = "root", .typ = "string", .req = false, .desc = "Raiz del repo (default = raiz efectiva del workspace)." },
         .{ .name = "max_results", .typ = "integer", .req = false, .desc = "Maximo de resultados (default=20, max=100)." },
         .{ .name = "mode", .typ = "string", .req = false, .desc = "'bm25' (default) | 'semantic' (vectorial puro) | 'hybrid' (RRF BM25+coseno sobre el indice vectorial; solo si embeddings_config lo habilita — si no, bm25 + semantic_status honesto).", .enum_vals = &.{ "bm25", "semantic", "hybrid" } },
+    });
+    try writeTool(&js, "repo_explain", "explica el repo respondiendo una pregunta con citas archivo:line VERIFICADAS por la maquinaria del auditor. Busca los trozos relevantes (BM25), genera la explicacion por el router y comprueba cada cita contra el worktree: si no cita nada o alguna cita no se sostiene devuelve ok:false con el detalle — nunca una explicacion que no se pueda comprobar. Devuelve {ok, explanation?, citations:{total,verificadas,solo_existencia,fallidas,fallos?}, provider, model, error?}. PRIVILEGIADA: envia fragmentos del repo al proveedor del modelo.", &.{
+        .{ .name = "question", .typ = "string", .req = true, .desc = "Pregunta sobre el repo (p. ej. 'como se verifica una cita de auditoria').", .min_length = 1, .max_length = 512 },
+        .{ .name = "root", .typ = "string", .req = false, .desc = "Raiz del repo (default = raiz efectiva del workspace)." },
+        .{ .name = "max_results", .typ = "integer", .req = false, .desc = "Trozos de contexto (default=10, max=25)." },
     });
     try writeTool(&js, "embeddings_config_get", "Config de la capa semantica E5.15 {enabled, provider, model}. enabled=true autoriza a enviar chunks del repo al endpoint de embeddings del proveedor.", &.{
         .{ .name = "dummy", .typ = "null", .req = false, .desc = "" },
@@ -2172,10 +2202,10 @@ fn buildToolsListResp(allocator: std.mem.Allocator, id: i64) ![]u8 {
     try writeTool(&js, "models_list", "Lista todos los modelos disponibles en el catalogo.", &.{
         .{ .name = "dummy", .typ = "null", .req = false, .desc = "" },
     });
-    try writeTool(&js, "models_selection_v1", "CK-PRV-004: capacidades de texto, gratuidad y permisos persistentes por modelo; no hace sondeos.", &.{
+    try writeTool(&js, "models_selection_v1", "capacidades de texto, gratuidad y permisos persistentes por modelo; no hace sondeos.", &.{
         .{ .name = "dummy", .typ = "null", .req = false, .desc = "" },
     });
-    try writeTool(&js, "models_preferences_set_v1", "CK-PRV-004: guarda Mostrar en selectores y Permitir al router/enjambre. Devuelve el preflight con aviso si falta auditor independiente; conserva los pines manuales. PRIVILEGIADA.", &.{
+    try writeTool(&js, "models_preferences_set_v1", "guarda Mostrar en selectores y Permitir al router/enjambre. Devuelve el preflight con aviso si falta auditor independiente; conserva los pines manuales. PRIVILEGIADA.", &.{
         .{ .name = "json", .typ = "string", .req = true, .desc = "JSON {provider,model,show_in_selectors:boolean,allow_automatic:boolean}; modelo conocido." },
     });
 
@@ -2219,6 +2249,9 @@ fn buildToolsListResp(allocator: std.mem.Allocator, id: i64) ![]u8 {
     // puente (bridge.cpp:3265-3328). Esquema estricto anunciado
     // (additionalProperties:false) y rechazo real de claves no declaradas.
     try writeToolStrict(&js, "space_create", "Crea un space manual (worktree devagents/<name> o directorio aislado sin git) y devuelve su ficha. Mismo contrato que core.space.create de la cabina.", &SPACE_CREATE_FIELDS, true);
+    try writeToolStrict(&js, "space_apply", "Trae el trabajo de un space a la carpeta del proyecto SIN pull request ni forja: copia los archivos cambiados del worktree a la raíz (la misma fusión que usa la delegación). Un space con orden solo aplica si la orden terminó y su auditor no la rechazó; el informe del auditor se queda en el worktree como evidencia. El space no se archiva: eso lo decide el usuario.", &SPACE_APPLY_FIELDS, true);
+    try writeToolStrict(&js, "acp_registry_list", "Lista los agentes del registro ACP oficial (agentclientprotocol.com): id, versión, repositorio, licencias y si tienen binario o canal npx. Usa la caché local salvo que refresh sea true.", &ACP_REGISTRY_LIST_FIELDS, true);
+    try writeToolStrict(&js, "acp_agent_install", "Instala el binario de un agente del registro ACP en la carpeta de datos: descarga el archive, verifica su SHA-256 contra el registro (falla cerrado si no coincide), extrae y escribe manifest.json con el argv para acp_client.", &ACP_AGENT_INSTALL_FIELDS, true);
     try writeToolStrict(&js, "space_archive", "Archiva un space: retira su worktree y sella archivedAt; la fila se borra con spaces_prune. Exige aprobacion humana en dos fases: sin approval_id registra la solicitud (el humano la ve y decide en la cabina) y devuelve el id; con approval_id ejecuta solo si fue concedida y aun no consumida (un solo uso).", &SPACE_ARCHIVE_FIELDS, true);
     try writeToolStrict(&js, "spaces_prune", "Poda los spaces ya archivados del proyecto: borra sus filas y limpia worktrees/ramas colgantes. Exige aprobacion humana en dos fases: sin approval_id registra la solicitud con el conjunto exacto de spaces archivados que el humano ve; con approval_id ejecuta solo si fue concedida, aun no consumida y ese conjunto no cambio (lo archivado despues no se poda).", &SPACES_PRUNE_FIELDS, true);
     try writeToolStrict(&js, "order_progress", "order_progress.v1: lee (get) o escribe (set) avance por orden. set exige autenticacion, expected_seq de lectura previa, state y note (maximo 2 KiB); autor agent fijado por el servidor. La nota humana se conserva.", &ORDER_PROGRESS_FIELDS, true);
@@ -2281,6 +2314,23 @@ fn buildToolsListResp(allocator: std.mem.Allocator, id: i64) ![]u8 {
     });
     try writeTool(&js, "audit_checklist", "Estado de checklist DERIVADO del audit_ledger por subject: pending/built/audited/verified/reopened con constructor y auditores. Solo cuenta auditoria de modelos distintos del constructor.", &.{
         .{ .name = "dummy", .typ = "null", .req = false, .desc = "" },
+    });
+    // F2.5: DevAgents como auditor dentro de Claude Code/Codex. audit_change
+    // somete una orden de auditoria gobernada (diff embebido en el prompt,
+    // tarea auditar terminal, herramientas de solo lectura, auditor de otro
+    // fabricante que el autor declarado) y order_receipt devuelve el recibo
+    // verificable devagents-receipt-v1 de cualquier orden.
+    try writeTool(&js, "audit_change", "F2.5: audita un cambio escrito por OTRO fabricante (p. ej. Claude Code o Codex). Crea una orden de auditoria gobernada: el diff unificado va embebido en el prompt, el motor fuerza una tarea 'auditar' de solo lectura con veredicto PASS/FAIL y citas archivo:line verificadas, y el resultado queda en el audit_ledger con su recibo. El autor declarado NO puede ser del mismo fabricante que el auditor: con pin explícito el conflicto se rechaza (-32602); sin pin el servidor elige el primer candidato del router para 'auditar' de otro fabricante (y avisa en auditor_veto si no hay ninguno). Devuelve {order_id}; sigue con order_status/order_events y cierra con order_receipt.", &.{
+        .{ .name = "diff", .typ = "string", .req = true, .desc = "Diff unificado del cambio (salida de git diff / git show). Tope 160 KiB.", .min_length = 1, .max_length = AUDIT_DIFF_MAX },
+        .{ .name = "author", .typ = "string", .req = false, .desc = "Quien escribio el cambio (p. ej. 'Claude Code', 'Codex', 'humano'). Solo contexto para el auditor.", .max_length = 200 },
+        .{ .name = "focus", .typ = "string", .req = false, .desc = "Punto concreto a revisar (opcional).", .max_length = 4000 },
+        .{ .name = "auditor_provider", .typ = "string", .req = false, .desc = "Pin del auditor (debe acompañar a auditor_model; se rechaza si es del mismo fabricante que author)." },
+        .{ .name = "auditor_model", .typ = "string", .req = false, .desc = "Pin del auditor (debe acompañar a auditor_provider)." },
+        .{ .name = "project_id", .typ = "string", .req = false, .desc = "Proyecto del space; default si ausente.", .default_val = "default" },
+        .{ .name = "conversation_id", .typ = "string", .req = false, .desc = "Hilo de conversacion (opcional)." },
+    });
+    try writeTool(&js, "order_receipt", "F2.5: devuelve el recibo verificable devagents-receipt-v1 de una orden (JSON con prompt_sha256, plan, tareas con modelo, libro mayor completo con prev_hash/row_hash, consumo por proveedor y hash de integridad). Verificable offline con 'devagents receipt-verify'.", &.{
+        .{ .name = "order_id", .typ = "integer", .req = true, .desc = "ID numerico de la orden.", .minimum = 1 },
     });
     try writeTool(&js, "memory_context", "Contexto de memoria persistente del proyecto (hallazgos, sesiones, proximos pasos).", &.{
         .{ .name = "project", .typ = "string", .req = false, .desc = "Identificador del proyecto (default='data')." },
@@ -2489,6 +2539,9 @@ const capability_tools = [_][]const u8{
     "space_create",
     "space_archive",
     "spaces_prune",
+    "space_apply",
+    "acp_registry_list",
+    "acp_agent_install",
     "list_artifacts",
     "skills_discover",
     "inventory",
@@ -2508,11 +2561,14 @@ const capability_tools = [_][]const u8{
     "ledger_escalations",
     "audit_ledger",
     "audit_checklist",
+    "audit_change",
+    "order_receipt",
     "memory_context",
     "usage_summary",
     "preview",
     "web_search",
     "repo_search",
+    "repo_explain",
     "repo_embed_index",
     "repo_embed_status",
     "embeddings_probe",
@@ -2709,6 +2765,68 @@ fn intOf(v: ?std.json.Value) ?i64 {
         .float => |f| if (floatFitsI64(f)) @intFromFloat(f) else null,
         else => null,
     };
+}
+
+/// F2.5: fabricante declarado en `author` de audit_change. Es un texto libre
+/// ("Claude Code", "Codex CLI", "Gemini") así que se resuelve por subcadena
+/// sobre el nombre en minúsculas; null = no se puede establecer y la orden
+/// queda sin veto automático (el pin explícito sigue validándose).
+fn authorManufacturer(allocator: std.mem.Allocator, author: []const u8) ?core.external_agents.Manufacturer {
+    if (author.len == 0) return null;
+    const lower = allocator.alloc(u8, author.len) catch return null;
+    defer allocator.free(lower);
+    for (author, 0..) |c, i| lower[i] = std.ascii.toLower(c);
+    const has = struct {
+        fn f(hay: []const u8, needles: []const []const u8) bool {
+            for (needles) |n| {
+                if (std.mem.indexOf(u8, hay, n) != null) return true;
+            }
+            return false;
+        }
+    }.f;
+    if (has(lower, &.{ "claude", "anthropic" })) return .anthropic;
+    if (has(lower, &.{ "codex", "openai", "gpt" })) return .openai;
+    if (has(lower, &.{ "gemini", "google" })) return .google;
+    if (has(lower, &.{"opencode"})) return .opencode;
+    if (has(lower, &.{"deepseek"})) return .deepseek;
+    if (has(lower, &.{ "qwen", "alibaba" })) return .qwen;
+    if (has(lower, &.{ "grok", "xai" })) return .xai;
+    if (has(lower, &.{ "llama", "meta" })) return .meta;
+    if (has(lower, &.{"mistral"})) return .mistral;
+    if (has(lower, &.{"cohere"})) return .cohere;
+    if (has(lower, &.{ "kimi", "moonshot" })) return .moonshot;
+    if (has(lower, &.{"minimax"})) return .minimax;
+    if (has(lower, &.{ "nvidia", "nemotron" })) return .nvidia;
+    if (has(lower, &.{ "z.ai", "zai", "glm" })) return .zai;
+    return null;
+}
+
+const AuditorPick = struct { prov: []u8, mod: []u8 };
+
+/// F2.5: primer candidato del router para `auditar` cuyo fabricante sea
+/// distinto del prohibido (y conocido — unknown no puede probar
+/// independencia, fail-closed igual que crossModelManufacturerExcluded).
+fn pickAuditorForManufacturer(allocator: std.mem.Allocator, handle: ?*anyopaque, forbidden: core.external_agents.Manufacturer) !?AuditorPick {
+    var out: [*:0]u8 = undefined;
+    if (core.c_api.da_router_candidates_json(handle, "auditar", &out) != 0) return null;
+    defer core.c_api.da_string_free(out);
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    const parsed = std.json.parseFromSlice(std.json.Value, arena.allocator(), std.mem.span(out), .{}) catch return null;
+    if (parsed.value != .array) return null;
+    for (parsed.value.array.items) |item| {
+        if (item != .object) continue;
+        const pv = item.object.get("provider") orelse continue;
+        const mv = item.object.get("model") orelse continue;
+        if (pv != .string or mv != .string) continue;
+        const mc = core.external_agents.modelManufacturer(pv.string, mv.string);
+        if (mc == .unknown or mc == forbidden) continue;
+        return AuditorPick{
+            .prov = try allocator.dupe(u8, pv.string),
+            .mod = try allocator.dupe(u8, mv.string),
+        };
+    }
+    return null;
 }
 
 fn orderIdToHandle(id: i64) ?*anyopaque {
@@ -3428,6 +3546,146 @@ fn handleToolCall(allocator: std.mem.Allocator, id: i64, obj: std.json.ObjectMap
         return try buildToolResult(allocator, id, std.mem.span(out), false);
     }
 
+    if (std.mem.eql(u8, name, "order_receipt")) {
+        const oid_i = intOf(a.get("order_id")) orelse return try buildErrorResp(allocator, id, -32602, "missing order_id");
+        if (oid_i <= 0) return try buildErrorResp(allocator, id, -32602, "invalid order_id");
+        var out: [*:0]u8 = undefined;
+        const rc = core.c_api.da_order_receipt_json(handle, oid_i, &out);
+        if (rc != 0) return try lastErrorToolResult(allocator, id);
+        defer core.c_api.da_string_free(out);
+        return try buildToolResult(allocator, id, std.mem.span(out), false);
+    }
+
+    if (std.mem.eql(u8, name, "audit_change")) {
+        const diff = stringOf(a.get("diff")) orelse return try buildErrorResp(allocator, id, -32602, "missing diff");
+        if (diff.len == 0 or diff.len > AUDIT_DIFF_MAX) return try buildErrorResp(allocator, id, -32602, "diff vacio o mayor de 160 KiB");
+        const proj = stringOf(a.get("project_id")) orelse "default";
+        const author = stringOf(a.get("author")) orelse "un fabricante externo";
+        const focus = stringOf(a.get("focus"));
+        const auditor_prov = stringOf(a.get("auditor_provider"));
+        const auditor_model = stringOf(a.get("auditor_model"));
+        if ((auditor_prov == null) != (auditor_model == null)) {
+            return try buildErrorResp(allocator, id, -32602, "auditor_provider y auditor_model deben darse juntos");
+        }
+        // F2.5 veto de fabricante: el auditor no puede ser del mismo
+        // fabricante que el autor declarado. Con pin explícito se valida y se
+        // rechaza el conflicto; sin pin se elige el primer candidato del
+        // router para 'auditar' de OTRO fabricante (fail-closed con unknown).
+        const forbidden = authorManufacturer(allocator, author);
+        var auto_prov: ?[]u8 = null;
+        var auto_mod: ?[]u8 = null;
+        defer {
+            if (auto_prov) |s| allocator.free(s);
+            if (auto_mod) |s| allocator.free(s);
+        }
+        var veto_note: ?[]const u8 = null;
+        if (auditor_prov) |ap| {
+            if (forbidden) |f| {
+                const mc = core.external_agents.modelManufacturer(ap, auditor_model.?);
+                if (mc != .unknown and mc == f) {
+                    return try buildErrorResp(allocator, id, -32602, "auditor del mismo fabricante que el autor declarado");
+                }
+            }
+        } else if (forbidden) |f| {
+            if (try pickAuditorForManufacturer(allocator, handle, f)) |pick| {
+                auto_prov = pick.prov;
+                auto_mod = pick.mod;
+            } else {
+                veto_note = "sin candidato de auditor de otro fabricante; la orden queda sin pin de auditor";
+            }
+        }
+        const eff_prov: ?[]const u8 = auditor_prov orelse auto_prov;
+        const eff_mod: ?[]const u8 = auditor_model orelse auto_mod;
+        const focus_block = if (focus) |f| try std.fmt.allocPrint(allocator, "[FOCO DE LA AUDITORIA]\n{s}\n\n", .{f}) else "";
+        defer if (focus != null) allocator.free(focus_block);
+        const order_text = try std.fmt.allocPrint(allocator,
+            \\Audita el siguiente cambio como auditor independiente. El cambio fue escrito por {s}; tu trabajo es verificarlo, no reescribirlo. Lee los archivos afectados en el worktree para comprobar cada cita archivo:line, ejecuta las comprobaciones deterministas que apliquen y entrega un informe con veredicto final PASS o FAIL y los hallazgos numerados. Si el diff no esta aplicado en el worktree, audita el diff contra el estado real del repo.
+            \\
+            \\{s}[CAMBIO BAJO AUDITORIA — diff unificado]
+            \\```diff
+            \\{s}
+            \\```
+        , .{ author, focus_block, diff });
+        defer allocator.free(order_text);
+
+        // Pin temporal del auditor: la orden lo captura en su snapshot al
+        // someterse; se restaura al salir para no cambiar la gobernanza global.
+        var saved_prov: ?[:0]u8 = null;
+        var saved_mod: ?[:0]u8 = null;
+        var pin_set = false;
+        defer {
+            if (pin_set) {
+                _ = core.c_api.da_audit_set_model(handle, if (saved_prov) |s| s.ptr else null, if (saved_mod) |s| s.ptr else null);
+                if (saved_prov) |s| allocator.free(s);
+                if (saved_mod) |s| allocator.free(s);
+            }
+        }
+        if (eff_prov) |ap| {
+            var gp: ?[*:0]const u8 = null;
+            var gm: ?[*:0]const u8 = null;
+            if (core.c_api.da_audit_get_model(handle, &gp, &gm) == 0) {
+                if (gp) |x| {
+                    saved_prov = allocator.dupeZ(u8, std.mem.span(x)) catch null;
+                    core.c_api.da_string_free(@constCast(x));
+                }
+                if (gm) |x| {
+                    saved_mod = allocator.dupeZ(u8, std.mem.span(x)) catch null;
+                    core.c_api.da_string_free(@constCast(x));
+                }
+            }
+            const pz = try allocator.dupeZ(u8, ap);
+            defer allocator.free(pz);
+            const mz = try allocator.dupeZ(u8, eff_mod.?);
+            defer allocator.free(mz);
+            if (core.c_api.da_audit_set_model(handle, pz, mz) != 0) return try lastErrorToolResult(allocator, id);
+            pin_set = true;
+        }
+
+        const text_z = try allocator.dupeZ(u8, order_text);
+        defer allocator.free(text_z);
+        const proj_z = try allocator.dupeZ(u8, proj);
+        defer allocator.free(proj_z);
+        const conv_id_opt = stringOf(a.get("conversation_id"));
+        const conv_id_dup: ?[:0]u8 = if (conv_id_opt) |cid| try allocator.dupeZ(u8, cid) else null;
+        defer if (conv_id_dup) |c| allocator.free(c);
+        const conv_id_z: ?[*:0]const u8 = if (conv_id_dup) |c| c.ptr else null;
+        var out_order: ?*anyopaque = null;
+        const rc = core.c_api.da_order_submit_images_async(handle, text_z, proj_z, conv_id_z, null, &out_order);
+        if (rc != 0) {
+            var err: [*:0]u8 = undefined;
+            _ = core.c_api.da_last_error(&err);
+            defer core.c_api.da_string_free(err);
+            return try buildToolResult(allocator, id, std.mem.span(err), true);
+        }
+        const oid: i64 = @intCast(@intFromPtr(out_order.?));
+        var msg: std.Io.Writer.Allocating = .init(allocator);
+        defer msg.deinit();
+        var jw: std.json.Stringify = .{ .writer = &msg.writer, .options = .{} };
+        jw.beginObject() catch return error.WriteFailed;
+        jw.objectField("order_id") catch return error.WriteFailed;
+        jw.write(oid) catch return error.WriteFailed;
+        jw.objectField("siguiente") catch return error.WriteFailed;
+        jw.write("order_status/order_events y luego order_receipt") catch return error.WriteFailed;
+        if (pin_set) {
+            jw.objectField("auditor_pin") catch return error.WriteFailed;
+            jw.beginObject() catch return error.WriteFailed;
+            jw.objectField("provider") catch return error.WriteFailed;
+            jw.write(eff_prov.?) catch return error.WriteFailed;
+            jw.objectField("model") catch return error.WriteFailed;
+            jw.write(eff_mod.?) catch return error.WriteFailed;
+            if (auto_prov != null) {
+                jw.objectField("auto") catch return error.WriteFailed;
+                jw.write(true) catch return error.WriteFailed;
+            }
+            jw.endObject() catch return error.WriteFailed;
+        } else if (veto_note) |vn| {
+            jw.objectField("auditor_veto") catch return error.WriteFailed;
+            jw.write(vn) catch return error.WriteFailed;
+        }
+        jw.endObject() catch return error.WriteFailed;
+        return try buildToolResult(allocator, id, msg.written(), false);
+    }
+
     if (std.mem.eql(u8, name, "memory_context")) {
         const project = stringOf(a.get("project")) orelse "data";
         const project_z = try allocator.dupeZ(u8, project);
@@ -3505,6 +3763,34 @@ fn handleToolCall(allocator: std.mem.Allocator, id: i64, obj: std.json.ObjectMap
         const body = out orelse return try buildErrorResp(allocator, id, -32603, "repo_search: salida nula del motor");
         defer core.c_api.da_string_free(body);
         return try buildToolResult(allocator, id, std.mem.span(body), false);
+    }
+
+    if (std.mem.eql(u8, name, "repo_explain")) {
+        // F2.3: {question, root?, max_results?} — el motor busca, genera y
+        // verifica las citas; la validacion de args ya la hizo el schema.
+        const question = stringOf(a.get("question")) orelse return try buildErrorResp(allocator, id, -32602, "missing question");
+        var arg_buf: std.Io.Writer.Allocating = .init(allocator);
+        defer arg_buf.deinit();
+        var ajs: std.json.Stringify = .{ .writer = &arg_buf.writer, .options = .{} };
+        try ajs.beginObject();
+        try ajs.objectField("question");
+        try ajs.write(question);
+        if (stringOf(a.get("root"))) |root| {
+            try ajs.objectField("root");
+            try ajs.write(root);
+        }
+        if (intOf(a.get("max_results"))) |mr| {
+            try ajs.objectField("max_results");
+            try ajs.write(mr);
+        }
+        try ajs.endObject();
+        const arg_z = try allocator.dupeZ(u8, arg_buf.written());
+        defer allocator.free(arg_z);
+        var out: [*:0]u8 = undefined;
+        const rc = core.c_api.da_repo_explain_json(handle, arg_z, &out);
+        if (rc != 0) return try lastErrorToolResult(allocator, id);
+        defer core.c_api.da_string_free(out);
+        return try buildToolResult(allocator, id, std.mem.span(out), false);
     }
 
     // E5.15: las tres tools nuevas comparten el mismo shape ({root?} /
@@ -4097,6 +4383,56 @@ fn handleToolCall(allocator: std.mem.Allocator, id: i64, obj: std.json.ObjectMap
         return try buildToolResult(allocator, id, std.mem.span(out), false);
     }
 
+    if (std.mem.eql(u8, name, "space_apply")) {
+        if (try rejectUnknownArgs(allocator, id, a, &SPACE_APPLY_FIELDS)) |resp| return resp;
+        const space_id = intOf(a.get("space_id")) orelse
+            return try buildErrorResp(allocator, id, -32602, "missing space_id");
+        if (space_id <= 0) return try buildErrorResp(allocator, id, -32602, "space_id debe ser un entero > 0");
+        var out: [*:0]u8 = undefined;
+        const rc = core.c_api.da_space_apply_json(handle, space_id, &out);
+        if (rc != 0) return try lastErrorToolResult(allocator, id);
+        defer core.c_api.da_string_free(out);
+        return try buildToolResult(allocator, id, std.mem.span(out), false);
+    }
+
+    // F2.2: registro ACP — lista agentes y canal npx; install verifica
+    // SHA-256 del archive contra el registro antes de escribir nada.
+    if (std.mem.eql(u8, name, "acp_registry_list")) {
+        if (try rejectUnknownArgs(allocator, id, a, &ACP_REGISTRY_LIST_FIELDS)) |resp| return resp;
+        var refresh: c_int = 0;
+        if (a.get("refresh")) |v| {
+            const b = boolOf(v) orelse return try buildErrorResp(allocator, id, -32602, "refresh debe ser boolean");
+            refresh = if (b) 1 else 0;
+        }
+        var out: [*:0]u8 = undefined;
+        const rc = core.c_api.da_acp_registry_list_json(handle, refresh, &out);
+        if (rc != 0) return try lastErrorToolResult(allocator, id);
+        defer core.c_api.da_string_free(out);
+        return try buildToolResult(allocator, id, std.mem.span(out), false);
+    }
+
+    if (std.mem.eql(u8, name, "acp_agent_install")) {
+        if (try rejectUnknownArgs(allocator, id, a, &ACP_AGENT_INSTALL_FIELDS)) |resp| return resp;
+        const agent_raw = stringOf(a.get("agent_id")) orelse
+            return try buildErrorResp(allocator, id, -32602, "missing agent_id");
+        if (agent_raw.len == 0 or agent_raw.len > 128) return try buildErrorResp(allocator, id, -32602, "agent_id debe tener 1..128 caracteres");
+        var platform_z: ?[:0]u8 = null;
+        defer if (platform_z) |pz| allocator.free(pz);
+        if (a.get("platform")) |v| {
+            const plat = stringOf(v) orelse return try buildErrorResp(allocator, id, -32602, "platform debe ser string");
+            if (plat.len == 0 or plat.len > 64) return try buildErrorResp(allocator, id, -32602, "platform debe tener 1..64 caracteres");
+            platform_z = try allocator.dupeZ(u8, plat);
+        }
+        const agent_z = try allocator.dupeZ(u8, agent_raw);
+        defer allocator.free(agent_z);
+        var out: [*:0]u8 = undefined;
+        const platform_arg: ?[*:0]const u8 = if (platform_z) |pz| pz.ptr else null;
+        const rc = core.c_api.da_acp_agent_install_json(handle, agent_z, platform_arg, &out);
+        if (rc != 0) return try lastErrorToolResult(allocator, id);
+        defer core.c_api.da_string_free(out);
+        return try buildToolResult(allocator, id, std.mem.span(out), false);
+    }
+
     if (std.mem.eql(u8, name, "list_artifacts")) {
         const oid = intOf(a.get("order_id")) orelse 0;
         var out: [*:0]u8 = undefined;
@@ -4382,6 +4718,7 @@ const GIT_LOG_MAX: i64 = 200;
 const GIT_ADD_MAX_PATHS: usize = 64;
 const COMMIT_MESSAGE_MAX: usize = 4096;
 const REPLAN_CHANGES_MAX: usize = 16384;
+const AUDIT_DIFF_MAX: usize = 160 * 1024;
 
 /// Mismas opciones que el git domesticado de la cabina (bridge.cpp
 /// RunGitCapture): sin bloqueos opcionales, rutas literales, sin fsmonitor,
@@ -4746,7 +5083,7 @@ test "mcp server tools/list returns all tools" {
     const parsed = try std.json.parseFromSlice(std.json.Value, allocator, resp.?, .{});
     defer parsed.deinit();
     const tools = parsed.value.object.get("result").?.object.get("tools").?.array.items;
-    try std.testing.expectEqual(@as(usize, 121), tools.len);
+    try std.testing.expectEqual(@as(usize, 127), tools.len);
     var names = std.StringHashMap(void).init(allocator);
     defer names.deinit();
     for (tools) |tool| {
@@ -5724,7 +6061,8 @@ test "MCP-AUTH: tools privilegiadas rechazan sin sesion autenticada" {
         "mcp_call_tool",   "set_workspace_root", "confirm_plan",
         "da_submit_order", "fs_write",           "external_model_options_set",
         "space_create",    "space_archive",      "spaces_prune",
-        "git_status",      "git_commit",         "session_archive",
+        "space_apply",     "git_status",         "git_commit",
+        "session_archive",
     };
     var req_id: i64 = 40;
     for (privileged_names) |tool_name| {
@@ -6837,7 +7175,7 @@ test "CK-MCP-001: ciclo real create/archive/prune sobre un workspace temporal" {
     defer created_outer.deinit();
     const card = created_outer.value.object.get("result").?.object.get("content").?.array.items[0].object.get("text").?.string;
     if (created_outer.value.object.get("result").?.object.get("isError").?.bool) {
-        std.debug.print("CK-MCP-001 space_create: {s}\n", .{card});
+        std.debug.print("space_create: {s}\n", .{card});
         return error.TestUnexpectedResult;
     }
     var card_json = try std.json.parseFromSlice(std.json.Value, allocator, card, .{});
@@ -7194,7 +7532,7 @@ test "CK-MCP-001 r3: fase 1 registra solicitud sin efecto; granted ejecuta; reje
     const created_txt = try ckMcp001R3ContentText(allocator, created);
     defer allocator.free(created_txt.text);
     if (created_txt.is_error) {
-        std.debug.print("CK-MCP-001 r3 space_create: {s}\n", .{created_txt.text});
+        std.debug.print("space_create r3: {s}\n", .{created_txt.text});
         return error.TestUnexpectedResult;
     }
     var create_json = try std.json.parseFromSlice(std.json.Value, allocator, created_txt.text, .{});
@@ -8007,7 +8345,7 @@ test "CK-MCP-001 r6: la poda aprobada retira worktree y rama del space" {
     defer init.deinit(allocator);
     try std.testing.expectEqual(@as(u32, 0), init.exit_code);
     var commit = try core.headless_adapter.defaultCapture(allocator, &.{
-        "git",                  "-c",                 "user.name=CK-MCP-001",
+        "git",                  "-c",                 "user.name=DevAgents MCP test",
         "-c",                   "user.email=ck@test", "-c",
         "commit.gpgsign=false", "commit",             "--allow-empty",
         "-m",                   "fixture",
@@ -8188,7 +8526,7 @@ test "CK-COMP-015 MCP discovery lists order_progress once with strict schema and
     const parsed = try std.json.parseFromSlice(std.json.Value, a, response, .{});
     defer parsed.deinit();
     const tools = parsed.value.object.get("result").?.object.get("tools").?.array.items;
-    try std.testing.expectEqual(@as(usize, 121), tools.len);
+    try std.testing.expectEqual(@as(usize, 127), tools.len);
     var count: usize = 0;
     for (tools) |tool| {
         if (!std.mem.eql(u8, tool.object.get("name").?.string, "order_progress")) continue;
@@ -8256,7 +8594,7 @@ test "CK-PLT-007: MCP con BEATS_DATA_DIR abre la base en la carpeta indicada y c
     const io = std.testing.io;
     const cwd = try std.Io.Dir.cwd().realPathFileAlloc(io, ".", allocator);
     defer allocator.free(cwd);
-    const dir_plain = try std.fs.path.join(allocator, &.{ cwd, ".zig-cache", "CK-PLT-007-mcp" });
+    const dir_plain = try std.fs.path.join(allocator, &.{ cwd, ".zig-cache", "mcp-fixture" });
     defer allocator.free(dir_plain);
     const dir = try allocator.dupeZ(u8, dir_plain);
     defer allocator.free(dir);
@@ -8295,4 +8633,20 @@ test "CK-PLT-007: MCP con BEATS_DATA_DIR abre la base en la carpeta indicada y c
     // La carpeta REAL abierta, nunca "(cwd default)".
     try std.testing.expectEqualStrings(resolved.dir, obj.get("dataDir").?.string);
     try std.testing.expect((std.Io.Dir.cwd().statFile(io, db_path, .{}) catch null) != null);
+}
+
+test "F2.5: authorManufacturer mapea el autor declarado al fabricante" {
+    const a = std.testing.allocator;
+    const M = core.external_agents.Manufacturer;
+    try std.testing.expectEqual(M.anthropic, authorManufacturer(a, "Claude Code").?);
+    try std.testing.expectEqual(M.anthropic, authorManufacturer(a, "anthropic claude-sonnet").?);
+    try std.testing.expectEqual(M.openai, authorManufacturer(a, "Codex CLI").?);
+    try std.testing.expectEqual(M.openai, authorManufacturer(a, "GPT-5 via OpenAI").?);
+    try std.testing.expectEqual(M.google, authorManufacturer(a, "Gemini CLI").?);
+    try std.testing.expectEqual(M.opencode, authorManufacturer(a, "OpenCode").?);
+    try std.testing.expectEqual(M.deepseek, authorManufacturer(a, "deepseek-v4").?);
+    try std.testing.expectEqual(M.qwen, authorManufacturer(a, "Qwen3 Coder").?);
+    try std.testing.expectEqual(M.xai, authorManufacturer(a, "grok-code").?);
+    try std.testing.expect(authorManufacturer(a, "un autor desconocido xyz") == null);
+    try std.testing.expect(authorManufacturer(a, "") == null);
 }

@@ -1232,7 +1232,13 @@ fn collectDiffArtifactsContext(allocator: std.mem.Allocator, io: std.Io, capture
         defer allocator.free(spec);
         var old = capture(allocator, &.{ "git", "show", spec }, worktree) catch return error.GitFailed;
         defer old.deinit(allocator);
-        if (old.stdout.len > ARTIFACT_CONTENT_CAP) return error.ArtifactTooLarge;
+        // E-GOV.3 (reauditoría 21-nov, B1): sin ctx.report este exceso caía en
+        // plainStartFailure y el usuario veía «no pudo arrancar» en vez del
+        // límite de tamaño real.
+        if (old.stdout.len > ARTIFACT_CONTENT_CAP) {
+            ctx.report("limite", rel, error.ArtifactTooLarge, false);
+            return error.ArtifactTooLarge;
+        }
         const inherited = try artifact_quality.placeholderLines(allocator, if (old.exit_code == 0) old.stdout else "");
         errdefer allocator.free(inherited);
         try artifacts.append(allocator, .{

@@ -57,3 +57,13 @@ We reply within 7 days with a first assessment. Once fixed, the correction is pu
 - Taking over the app from a web page, a project file or a model's reply (prompt injection that turns into action).
 
 What a model does **within** the permissions you granted is not a DevAgents vulnerability; a failure of those permissions is.
+
+---
+
+## Firma de versiones (ES)
+
+Las versiones publicadas se firman en CI con un certificado de firma de código de la **SignPath Foundation** a través de [SignPath.io](https://signpath.io): **Free code signing provided by SignPath.io, certificate by SignPath Foundation**. El certificado se emite para el titular del proyecto tras la revisión de SignPath; mientras no haya una versión publicada, los binarios que compilas tú no llevan esa firma. La autofirma que usa `tools/package_installer.ps1` sin `-SigningCertThumbprint` es solo para pruebas locales y no acredita la identidad del editor.
+
+## Release signing (EN)
+
+Published releases are signed in CI with a code-signing certificate from the **SignPath Foundation** through [SignPath.io](https://signpath.io): **Free code signing provided by SignPath.io, certificate by SignPath Foundation**. The certificate is issued to the project owner after SignPath's review; until a release is published, binaries you build yourself do not carry that signature. The self-signed certificate used by `tools/package_installer.ps1` without `-SigningCertThumbprint` is for local testing only and does not authenticate the publisher.

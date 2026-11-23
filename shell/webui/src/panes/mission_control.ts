@@ -194,6 +194,31 @@ export class MissionControlPanel {
   private inlineSuggestionPending = false;
   private hasKeys = false;
 
+  // ---- Revisión del diff con notas por línea -----------------
+  /** Tareas con archivos escritos, por orden; taskId=0 si el plan no tiene fila. */
+  private reviewTasks: { planTaskId: string; taskId: number; files: { path: string; name: string }[] }[] = [];
+  private reviewOrderId = 0;
+  private reviewBusy = false;
+  /** Archivo abierto en el panel de revisión (contenido + hashes del motor). */
+  private reviewFile: {
+    planTaskId: string; taskId: number; path: string; content: string;
+    lineHashes: string[]; contextHashes: string[]; tooLarge: boolean;
+    notes: Record<string, unknown>[]; authorship: Record<string, unknown>[];
+  } | null = null;
+  /** Línea con el editor de nota desplegado (1-based); 0 = ninguno. */
+  private reviewNoteLine = 0;
+  /** Borradores de nota pendientes de enviar; task_id agrupa el lote por tarea. */
+  private reviewDrafts = new Map<string, string>();
+  private reviewPending: { file_path: string; side: string; line: number; line_hash: string; context_hash: string; body: string; round: number; task_id: number }[] = [];
+  private reviewMsg = '';
+
+  // ---- F1.4: replay paso a paso de los order_events de la orden -----------
+  private replayOpen = false;
+  private replayEvents: OrderEvent[] | null = null;
+  private replayIdx = 0;
+  private replayBusy = false;
+  private replayMsg = '';
+
   /**
    * Identificador del hilo actual. Viaja en cada `submitOrder` y es lo que
    * permite al motor recuperar los turnos anteriores. Se renueva al empezar una
@@ -357,6 +382,33 @@ export class MissionControlPanel {
       setGraphEnabled(box.checked);
       this.renderBody();
     });
+    // U5 (22-nov): la capa de aprobaciones sobre el chat. Los botones llaman
+    // al MISMO resolveThreadApproval que las tarjetas del hilo; Esc minimiza
+    // sin rechazar. Delegado porque el contenido se repinta con cada evento.
+    this.container.addEventListener('click', (ev) => {
+      const btn = (ev.target as HTMLElement | null)?.closest<HTMLElement>('[data-u5]');
+      if (!btn) return;
+      const act = btn.dataset.u5;
+      const id = Number(btn.dataset.u5Id);
+      if (act === 'approve' || act === 'reject') {
+        if (Number.isSafeInteger(id) && id > 0) void this.resolveThreadApproval(id, act === 'approve');
+      } else if (act === 'minimize') {
+        this.u5Minimized = true;
+        this.u5MinKey = this.u5CurrentKey();
+        this.syncApprovalOverlay();
+      } else if (act === 'reopen') {
+        this.u5Minimized = false;
+        this.syncApprovalOverlay();
+      }
+    });
+    this.container.addEventListener('keydown', (ev) => {
+      if (ev.key !== 'Escape') return;
+      if (!(ev.target as Element | null)?.closest?.('#approval-overlay')) return;
+      if (this.u5Minimized) return;
+      this.u5Minimized = true;
+      this.u5MinKey = this.u5CurrentKey();
+      this.syncApprovalOverlay();
+    });
     void this.refreshStatus();
 
     // B2/E2.4 — desync del selector de modelo: los pines también cambian desde
@@ -366,11 +418,18 @@ export class MissionControlPanel {
       if (document.visibilityState === 'visible' && this.core) void this.refreshModelPickers();
     });
     document.addEventListener('devagents:models-changed', () => {
-      if (this.core) void this.refreshModelPickers();
+      // U6: clave guardada, modelo cambiado o proveedor añadido puede apagar
+      // la causa de las alertas setup:* y preflight:* — se reevalúan aquí en
+      // vez de esperar a la próxima orden o al retorno a la pestaña.
+      if (this.core) void this.refreshStatus();
     });
     // La tarjeta «Contexto» puede montarse después de la última publicación
     // de renderBody(); al montar pide el uso vigente y se le re-emite.
     document.addEventListener('devagents:thread-usage-request', this.onThreadUsageRequest);
+    // U2 (22-nov): la disposición C enciende el grafo (`graphEnabledNow` lee
+    // data-centro); sin repintar, la orden se quedaba en la tira de puntos
+    // hasta el siguiente evento.
+    document.addEventListener('devagents:layout-changed', () => this.renderBody());
 
     // E2.6 — «Ejecutar esto»: delegado en el contenedor para seguir vivo tras
     // cada repintado del hilo. El comando sale del <code> del bloque, no de un
@@ -444,6 +503,11 @@ export class MissionControlPanel {
   /** Orden que la sesión tiene cargada (0 = ninguna). La usa el gesto «Abrir en ventana nueva». */
   public getActiveOrderId(): number {
     return this.orderId;
+  }
+
+  /** Conversación abierta ahora mismo. Las filas de sesión se agrupan por conversación, no por orden. */
+  public getActiveConversationId(): string {
+    return this.conversationId;
   }
 
   /** No se abandona una orden que aún necesita respuesta, aprobación o ejecución. */
@@ -521,7 +585,7 @@ export class MissionControlPanel {
       const banner = this.container.querySelector<HTMLElement>('#mission-banner');
       if (banner) banner.style.display = 'none';
       const openProviders = { label: 'Configurar', run: () => document.dispatchEvent(new CustomEvent('devagents:settings-section', { detail: 'providers' })) };
-      if (!st.engineReady) {
+      if (!st.engineReady && !st.running) {
         raiseAlert({ id: 'setup:engine', level: 'error', title: 'El motor no se inicializó', body: st.initError || 'Motivo desconocido.' });
       } else {
         clearAlert('setup:engine');
@@ -2097,6 +2161,7 @@ export class MissionControlPanel {
           <div class="orbit-layer orbit-layer--vivo" id="mission-orbit" aria-hidden="true">${orbitBackdrop()}</div>
           <div class="grow scroll-y" id="mission-body" style="display:flex"></div>
           <div id="mission-minimap" style="display:none" title="Minimapa del transcript: cada marca es un bloque; clic salta a él"></div>
+          <div id="approval-overlay" class="approval-overlay-host"></div>
         </div>
 
         <div style="padding:12px 16px 16px">
@@ -2671,7 +2736,10 @@ export class MissionControlPanel {
         return;
       }
       const text = input?.value.trim();
-      if (!text) return;
+      if (!text) {
+        if (this.attachments.length === 0) notice('Escribe un mensaje o adjunta un archivo antes de enviar.', 'info');
+        return;
+      }
       if (this.pendingIssue) {
         try { issueInstruction(text, this.pendingIssue.prompt); }
         catch (error) { notice(String(error), 'error'); return; }
@@ -3316,6 +3384,7 @@ export class MissionControlPanel {
     const body = this.container.querySelector<HTMLElement>('#mission-body');
     if (!body) return;
     this.publishThreadUsage();
+    this.syncApprovalOverlay();
 
     // `#mission-body` nace como `display:flex` sin direccion, es decir, FILA.
     // La pantalla de bienvenida se aprovecha de ello (un unico hijo con
@@ -4401,6 +4470,386 @@ export class MissionControlPanel {
     );
   }
 
+  // ---- Revisión del diff --------------------------------------
+
+  /**
+   * Agrupa los `file_written` de la orden por tarea del plan y resuelve el
+   * rowid de `tasks` (lo que piden las APIs de notas/autoria). Se llama al
+   * llegar a 'done'; si la orden no tiene archivos no pinta nada.
+   */
+  private async refreshReview(): Promise<void> {
+    if (!this.core || this.orderId <= 0 || this.reviewBusy) return;
+    if (this.reviewOrderId === this.orderId && this.reviewTasks.length) return;
+    const byTask = new Map<string, string[]>();
+    for (const e of this.events) {
+      if (String(e.kind || '') !== 'file_written') continue;
+      const p = eventPayload(e);
+      const tid = String(p.task_id ?? '');
+      const fp = String(p.file_path ?? '');
+      if (!tid || !fp) continue;
+      const list = byTask.get(tid) ?? [];
+      if (!list.includes(fp)) list.push(fp);
+      byTask.set(tid, list);
+    }
+    this.reviewBusy = true;
+    try {
+      const tasks: typeof this.reviewTasks = [];
+      for (const [planTaskId, files] of byTask) {
+        const taskId = await this.core.reviewTaskId(this.orderId, planTaskId).catch(() => 0);
+        tasks.push({
+          planTaskId,
+          taskId,
+          files: files.map((f) => ({ path: f, name: basename(f) })),
+        });
+      }
+      if (this.orderId !== this.reviewOrderId || tasks.length) {
+        this.reviewTasks = tasks;
+        this.reviewOrderId = this.orderId;
+        this.reviewFile = null;
+        this.reviewDrafts.clear();
+        this.reviewMsg = '';
+        this.render();
+      }
+    } finally {
+      this.reviewBusy = false;
+    }
+  }
+
+  /** Abre un archivo del worktree de la orden: contenido + hashes + notas. */
+  private async openReviewFile(planTaskId: string, absPath: string): Promise<void> {
+    if (!this.core) return;
+    const task = this.reviewTasks.find((t) => t.planTaskId === planTaskId);
+    if (!task || task.taskId <= 0) {
+      this.reviewMsg = 'La tarea no tiene fila en el plan; no se puede anotar.';
+      this.render();
+      return;
+    }
+    try {
+      const data = await this.core.reviewFileRead(this.orderId, absPath);
+      const [notes, authorship] = await Promise.all([
+        this.core.reviewNotesList(this.orderId, task.taskId).catch(() => []),
+        this.core.reviewAuthorship(this.orderId, task.taskId, data.path, 'new').catch(() => []),
+      ]);
+      this.reviewFile = {
+        planTaskId, taskId: task.taskId, path: data.path, content: data.content,
+        lineHashes: data.line_hashes || [], contextHashes: data.context_hashes || [],
+        tooLarge: data.too_large === true,
+        notes: (notes as Record<string, unknown>[]) || [],
+        authorship: (authorship as Record<string, unknown>[]) || [],
+      };
+      this.reviewNoteLine = 0;
+      this.reviewMsg = '';
+      this.render();
+    } catch (error) {
+      this.reviewMsg = `No se pudo leer el archivo: ${String((error as { message?: string })?.message || error)}`;
+      this.render();
+    }
+  }
+
+  /** Autor de la línea según los rangos de autoría (ai/human). */
+  private reviewAuthorAt(line: number): string {
+    for (const r of this.reviewFile?.authorship || []) {
+      const s = Number(r.line_start ?? 0);
+      const e = Number(r.line_end ?? 0);
+      if (line >= s && line <= e) return String(r.author ?? 'ai');
+    }
+    return '';
+  }
+
+  private reviewFileNotes(line: number): Record<string, unknown>[] {
+    const f = this.reviewFile;
+    if (!f) return [];
+    return f.notes.filter(
+      (n) => String(n.file_path ?? '') === f.path && String(n.side ?? 'new') === 'new' && Number(n.line ?? 0) === line
+    );
+  }
+
+  /** Hasta 600 líneas por vista: suficiente para revisar, sin congelar el panel. */
+  private static readonly REVIEW_LINE_CAP = 600;
+
+  private reviewFileMarkup(): string {
+    const f = this.reviewFile;
+    if (!f) return '';
+    const allLines = f.content.split('\n');
+    const capped = allLines.length > MissionControlPanel.REVIEW_LINE_CAP;
+    const lines = allLines.slice(0, MissionControlPanel.REVIEW_LINE_CAP);
+    const body = lines
+      .map((raw, i) => {
+        const n = i + 1;
+        const text = raw.endsWith('\r') ? raw.slice(0, -1) : raw;
+        const author = this.reviewAuthorAt(n);
+        const notes = this.reviewFileNotes(n);
+        const noteBadge = notes.length ? `<span class="badge" title="${esc(notes.map((x) => String(x.body ?? '')).join(' | '))}">${notes.length} nota(s)</span>` : '';
+        const authorBadge = author === 'human' ? '<span class="badge" style="color:var(--success);border-color:var(--success)">tuya</span>' : author === 'ai' ? '<span class="badge" style="opacity:.7">IA</span>' : '';
+        const draft = this.reviewDrafts.get(`${f.path}:${n}`);
+        const editor =
+          this.reviewNoteLine === n
+            ? `<div class="col" style="gap:4px;margin:4px 0 8px 34px">
+                 <textarea class="textarea" rows="2" data-review-note-input="${n}" placeholder="Qué debe cambiar en esta línea…">${esc(draft ?? '')}</textarea>
+                 <div class="row" style="gap:6px">
+                   <button class="btn btn--primary" data-review-note-add="${n}">Añadir a la lista</button>
+                   <button class="btn btn--ghost" data-review-note-cancel="${n}">Cancelar</button>
+                 </div>
+               </div>`
+            : '';
+        return `<div class="review-line${author === 'human' ? ' review-line--human' : author === 'ai' ? ' review-line--ai' : ''}">
+          <span class="mono subtle" style="width:3.2em;text-align:right;flex:0 0 auto">${n}</span>
+          <code class="grow" style="white-space:pre-wrap;word-break:break-all;font-size:11.5px">${esc(text || ' ')}</code>
+          ${authorBadge}${noteBadge}
+          <button class="btn btn--ghost" style="padding:1px 7px;font-size:11px" data-review-note-open="${n}" title="Anota algo sobre esta línea">nota</button>
+          ${author === 'ai' ? `<button class="btn btn--ghost" style="padding:1px 7px;font-size:11px" data-review-mine="${n}" title="Marcar esta línea como escrita por ti (divide el rango de autoría)">mía</button>` : ''}
+        </div>${editor}`;
+      })
+      .join('');
+    const pendingList = this.reviewPending
+      .filter((d) => d.file_path === f.path)
+      .map((d) => `<li class="subtle" style="font-size:11.5px">línea ${d.line}: ${esc(d.body.slice(0, 90))}${d.body.length > 90 ? '…' : ''}</li>`)
+      .join('');
+    return `<div class="card col" style="gap:8px;border-left:3px solid var(--accent)">
+      <div class="row" style="justify-content:space-between">
+        <span class="section-label">${esc(f.path)}${f.tooLarge ? ' · archivo grande: solo primera parte' : ''}</span>
+        <button class="btn btn--ghost" data-review-file-close>cerrar</button>
+      </div>
+      ${capped ? `<div class="subtle" style="font-size:11px">Mostrando las primeras ${MissionControlPanel.REVIEW_LINE_CAP} de ${allLines.length} líneas.</div>` : ''}
+      <div class="col" style="gap:0;max-height:420px;overflow:auto;border:1px solid var(--border);border-radius:6px;padding:4px 8px">${body}</div>
+      ${pendingList ? `<ul style="margin:0;padding-left:18px">${pendingList}</ul>` : ''}
+      <div class="subtle" style="font-size:11px">Las notas abiertas llegan al productor en la siguiente ronda como feedback humano (no son un veredicto de auditoría). «IA»/«tuya» marcan quién escribió cada línea.</div>
+    </div>`;
+  }
+
+  private reviewMarkup(): string {
+    if (!this.reviewTasks.length) return '';
+    const taskBlocks = this.reviewTasks
+      .map(
+        (t) => `<div class="col" style="gap:4px">
+          <span class="subtle" style="font-size:11.5px">Tarea ${esc(t.planTaskId)}${t.taskId > 0 ? '' : ' · sin fila en el plan (no anotable)'}</span>
+          ${t.files
+            .map(
+              (f) => `<button class="btn btn--ghost" style="justify-content:flex-start" data-review-task="${esc(t.planTaskId)}" data-review-file="${esc(f.path)}" ${t.taskId > 0 ? '' : 'disabled'}>${esc(f.name)}</button>`
+            )
+            .join('')}
+        </div>`
+      )
+      .join('');
+    const pendingCount = this.reviewPending.length;
+    return `<div class="card col" style="gap:8px" id="review-panel">
+      <div class="section-label">Revisión del diff · notas por línea</div>
+      <div class="subtle" style="font-size:11.5px">Elige un archivo escrito por la orden, anota las líneas que quieras corregir y envía el lote: el productor las recibe en su siguiente ronda. Las notas se reubican solas si la línea sigue igual; si cambia o desaparece quedan «huérfanas» y no se reenvían.</div>
+      ${taskBlocks}
+      ${this.reviewFileMarkup()}
+      ${this.reviewMsg ? `<div class="subtle" style="font-size:11.5px;color:var(--warning)">${esc(this.reviewMsg)}</div>` : ''}
+      ${pendingCount ? `<div class="row" style="gap:8px">
+        <button class="btn btn--primary" id="btn-review-submit" title="Envía todas las notas pendientes al motor en una sola transacción">Enviar ${pendingCount} nota(s)</button>
+        <button class="btn btn--ghost" id="btn-review-discard" title="Descarta las notas pendientes sin enviarlas">Descartar</button>
+      </div>` : ''}
+    </div>`;
+  }
+
+  private bindReview(body: HTMLElement): void {
+    body.querySelectorAll<HTMLElement>('[data-review-file]').forEach((el) => {
+      el.addEventListener('click', () => {
+        const planTaskId = el.dataset.reviewTask || '';
+        const filePath = el.dataset.reviewFile || '';
+        if (planTaskId && filePath) void this.openReviewFile(planTaskId, filePath);
+      });
+    });
+    body.querySelectorAll<HTMLElement>('[data-review-note-open]').forEach((el) => {
+      el.addEventListener('click', () => {
+        const n = Number(el.dataset.reviewNoteOpen);
+        this.reviewNoteLine = this.reviewNoteLine === n ? 0 : n;
+        this.render();
+      });
+    });
+    body.querySelectorAll<HTMLElement>('[data-review-mine]').forEach((el) => {
+      el.addEventListener('click', () => {
+        const f = this.reviewFile;
+        const n = Number(el.dataset.reviewMine);
+        if (!this.core || !f || n < 1) return;
+        void this.core
+          .reviewMarkHuman(this.orderId, f.taskId, f.path, n)
+          .then(async () => {
+            const authorship = await this.core!.reviewAuthorship(this.orderId, f.taskId, f.path, 'new').catch(() => []);
+            this.reviewFile = { ...f, authorship: (authorship as Record<string, unknown>[]) || [] };
+            this.reviewMsg = `Línea ${n} marcada como tuya.`;
+            this.render();
+          })
+          .catch((error) => {
+            this.reviewMsg = `No se pudo marcar la línea: ${String((error as { message?: string })?.message || error)}`;
+            this.render();
+          });
+      });
+    });
+    body.querySelectorAll<HTMLElement>('[data-review-note-cancel]').forEach((el) => {
+      el.addEventListener('click', () => {
+        this.reviewNoteLine = 0;
+        this.render();
+      });
+    });
+    body.querySelectorAll<HTMLTextAreaElement>('[data-review-note-input]').forEach((el) => {
+      el.addEventListener('input', () => {
+        const f = this.reviewFile;
+        if (!f) return;
+        const n = Number(el.dataset.reviewNoteInput);
+        this.reviewDrafts.set(`${f.path}:${n}`, el.value);
+      });
+    });
+    body.querySelectorAll<HTMLElement>('[data-review-note-add]').forEach((el) => {
+      el.addEventListener('click', () => {
+        const f = this.reviewFile;
+        const n = Number(el.dataset.reviewNoteAdd);
+        if (!f || n < 1) return;
+        const bodyText = (this.reviewDrafts.get(`${f.path}:${n}`) || '').trim();
+        if (!bodyText) {
+          this.reviewMsg = 'La nota está vacía.';
+          this.render();
+          return;
+        }
+        this.reviewPending.push({
+          file_path: f.path,
+          side: 'new',
+          line: n,
+          line_hash: f.lineHashes[n - 1] || '',
+          context_hash: f.contextHashes[n - 1] || '',
+          body: bodyText,
+          round: 1,
+          task_id: f.taskId,
+        });
+        this.reviewDrafts.delete(`${f.path}:${n}`);
+        this.reviewNoteLine = 0;
+        this.reviewMsg = '';
+        this.render();
+      });
+    });
+    body.querySelector('[data-review-file-close]')?.addEventListener('click', () => {
+      this.reviewFile = null;
+      this.reviewNoteLine = 0;
+      this.render();
+    });
+    body.querySelector('#btn-review-submit')?.addEventListener('click', () => void this.submitReviewNotes());
+    body.querySelector('#btn-review-discard')?.addEventListener('click', () => {
+      this.reviewPending = [];
+      this.reviewDrafts.clear();
+      this.reviewMsg = '';
+      this.render();
+    });
+  }
+
+  /** Envío en lote: una transacción por tarea en el motor; si una nota es inválida no entra ninguna. */
+  private async submitReviewNotes(): Promise<void> {
+    const f = this.reviewFile;
+    if (!this.core || !f || !this.reviewPending.length) return;
+    // Las notas se agrupan por tarea: cada lote va a su rowid de tasks.
+    const byTask = new Map<number, typeof this.reviewPending>();
+    for (const d of this.reviewPending) {
+      const list = byTask.get(d.task_id) ?? [];
+      list.push(d);
+      byTask.set(d.task_id, list);
+    }
+    let sent = 0;
+    const sentDrafts = new Set<typeof this.reviewPending[number]>();
+    try {
+      for (const [taskId, notes] of byTask) {
+        const payload = notes.map(({ task_id: _tid, ...rest }) => rest);
+        await this.core.reviewNotesSubmit(this.orderId, taskId, payload);
+        sent += notes.length;
+        for (const d of notes) sentDrafts.add(d);
+      }
+      this.reviewPending = this.reviewPending.filter((d) => !sentDrafts.has(d));
+      if (!this.reviewPending.length) this.reviewDrafts.clear();
+      this.reviewMsg = `Notas enviadas (${sent}). Llegarán al productor en la siguiente ronda.`;
+      // Recarga notas y autoría del archivo abierto.
+      const [notes, authorship] = await Promise.all([
+        this.core.reviewNotesList(this.orderId, f.taskId).catch(() => []),
+        this.core.reviewAuthorship(this.orderId, f.taskId, f.path, 'new').catch(() => []),
+      ]);
+      this.reviewFile = { ...f, notes: (notes as Record<string, unknown>[]) || [], authorship: (authorship as Record<string, unknown>[]) || [] };
+      this.render();
+    } catch (error) {
+      // Un lote rechazado no borra los borradores enviados ni pendientes:
+      // el usuario ve cuántas entraron y corrige el resto.
+      this.reviewPending = this.reviewPending.filter((d) => !sentDrafts.has(d));
+      this.reviewMsg = `El motor rechazó un lote tras ${sent} nota(s) enviada(s): ${String((error as { message?: string })?.message || error)}`;
+      this.render();
+    }
+  }
+
+  // ---- F1.4: replay paso a paso -------------------------------------------
+
+  /** Abre/cierra el replay; la primera apertura descarga TODOS los eventos. */
+  private async toggleReplay(): Promise<void> {
+    if (this.replayOpen) {
+      this.replayOpen = false;
+      this.render();
+      return;
+    }
+    this.replayOpen = true;
+    if (this.replayEvents === null && this.core && this.orderId > 0 && !this.replayBusy) {
+      this.replayBusy = true;
+      try {
+        this.replayEvents = await this.core.orderEvents(this.orderId, 0);
+        this.replayIdx = Math.max(0, this.replayEvents.length - 1);
+      } catch {
+        this.replayEvents = [];
+        this.replayMsg = 'No se pudo cargar la traza de la orden.';
+      } finally {
+        this.replayBusy = false;
+      }
+    }
+    this.render();
+  }
+
+  private replayMarkup(): string {
+    if (!this.replayOpen) return '';
+    const evs = this.replayEvents;
+    if (evs === null) return `<div class="card subtle">Cargando traza…</div>`;
+    if (!evs.length) return `<div class="card subtle">${esc(this.reviewMsg || 'La orden no tiene eventos.')}</div>`;
+    const ev = evs[Math.min(this.replayIdx, evs.length - 1)];
+    const p = eventPayload(ev);
+    let payloadText = '';
+    try {
+      payloadText = JSON.stringify(p, null, 2);
+    } catch {
+      payloadText = String(p);
+    }
+    if (payloadText.length > 6000) payloadText = payloadText.slice(0, 6000) + '\n… (truncado)';
+    const when = ev.ts ? new Date(Number(ev.ts)).toLocaleTimeString() : '';
+    return `<div class="card col" style="gap:8px" id="replay-panel">
+      <div class="row" style="justify-content:space-between">
+        <span class="section-label">Replay de la orden · ${evs.length} evento(s)</span>
+        <button class="btn btn--ghost" id="btn-replay-close">cerrar</button>
+      </div>
+      <div class="row" style="gap:8px;align-items:center">
+        <button class="btn" id="btn-replay-prev" ${this.replayIdx <= 0 ? 'disabled' : ''}>◀</button>
+        <span class="mono subtle" style="min-width:90px;text-align:center">${this.replayIdx + 1} / ${evs.length}</span>
+        <button class="btn" id="btn-replay-next" ${this.replayIdx >= evs.length - 1 ? 'disabled' : ''}>▶</button>
+        <button class="btn btn--ghost" id="btn-replay-end">Ir al final</button>
+        <span class="badge">${esc(ev.kind)}</span>
+        ${ev.severity ? `<span class="badge badge--warning">${esc(ev.severity)}</span>` : ''}
+        <span class="subtle" style="font-size:11px">#${ev.id} · ${esc(when)} · ${esc(ev.source || '')}</span>
+      </div>
+      <pre class="code-surface" style="max-height:320px;overflow:auto;font-size:11px;margin:0">${esc(payloadText || '(sin payload)')}</pre>
+    </div>`;
+  }
+
+  private bindReplay(body: HTMLElement): void {
+    body.querySelector('#btn-replay-close')?.addEventListener('click', () => {
+      this.replayOpen = false;
+      this.render();
+    });
+    body.querySelector('#btn-replay-prev')?.addEventListener('click', () => {
+      this.replayIdx = Math.max(0, this.replayIdx - 1);
+      this.render();
+    });
+    body.querySelector('#btn-replay-next')?.addEventListener('click', () => {
+      this.replayIdx = Math.min((this.replayEvents?.length ?? 1) - 1, this.replayIdx + 1);
+      this.render();
+    });
+    body.querySelector('#btn-replay-end')?.addEventListener('click', () => {
+      this.replayIdx = Math.max(0, (this.replayEvents?.length ?? 1) - 1);
+      this.render();
+    });
+  }
+
   private renderRun(): string {
     const header = `
       <div class="row" style="justify-content:space-between">
@@ -4584,8 +5033,15 @@ export class MissionControlPanel {
       if (this.phase === 'best-of-n') out += this.bestOfNMarkup();
       if (this.phase === 'done') {
         out += this.checkpointMarkup();
+        // Revisión del diff con notas por línea (si la orden
+        // escribió archivos). Se rellena async vía refreshReview/bindReview.
+        out += this.reviewMarkup();
+        out += this.replayMarkup();
         out += this.shipMarkup();
-        out += `<button class="btn" id="btn-mission-reset" title="Empezar una orden nueva">Nueva orden</button>`;
+        out += `<div class="row" style="gap:8px">
+          <button class="btn" id="btn-mission-reset" title="Empezar una orden nueva">Nueva orden</button>
+          <button class="btn btn--ghost" id="btn-replay-toggle" title="Recorre los eventos de la orden uno a uno">${this.replayOpen ? 'Ocultar replay' : 'Replay'}</button>
+        </div>`;
       }
       return out;
     }
@@ -5122,6 +5578,21 @@ export class MissionControlPanel {
    * comportamiento que había que quitar.
    */
   private activityOpen: boolean | null = null;
+  /**
+   * 23-nov (decisión de producto): el recuadro de actividad («Trabajando…», «Ejecutó 3
+   * comandos…») nace PLEGADO y recuerda la última decisión de la persona
+   * entre órdenes: si lo abrió, las siguientes salen abiertas; si lo cerró,
+   * plegadas. `activityOpen` sigue siendo la decisión dentro de la orden.
+   */
+  private static readonly ACTIVITY_PREF_KEY = 'devagents.activity.open.v1';
+  private activityPref(): boolean {
+    try { return window.localStorage.getItem(MissionControlPanel.ACTIVITY_PREF_KEY) === 'true'; }
+    catch { return false; }
+  }
+  private saveActivityPref(open: boolean): void {
+    try { window.localStorage.setItem(MissionControlPanel.ACTIVITY_PREF_KEY, String(open)); }
+    catch { notice('No se pudo guardar si el recuadro de actividad queda abierto.', 'error'); }
+  }
   /** Aprobaciones contestadas desde el hilo: en curso o con su error. */
   private threadApprovals = new Map<number, { busy: boolean; error: string }>();
 
@@ -5142,6 +5613,105 @@ export class MissionControlPanel {
     return act.construirActividad(this.events, { ahora: Date.now(), vivo });
   }
 
+  // U5 (22-nov): capa de aprobaciones sobre el área del chat. Se alimenta de
+  // los MISMOS `a.pendientes` que las tarjetas del hilo — ningún sondeo nuevo.
+  private u5Minimized = false;
+  private u5MinKey = '';
+  private u5FocusedKey = '';
+
+  /** Clave estable del conjunto de aprobaciones pendientes (ids ordenados). */
+  private u5CurrentKey(): string {
+    return this.actividadActual().pendientes
+      .map((p) => p.approvalId)
+      .filter((id): id is number => id !== undefined)
+      .sort((x, y) => x - y)
+      .join(',');
+  }
+
+  /**
+   * Sincroniza la capa con el estado actual. Se llama tras cada repintado
+   * (renderBody y paintEvents): aparece solo cuando hay aprobaciones con
+   * approvalId, toma el foco al aparecer o al llegar una nueva, y Esc la
+   * minimiza sin rechazar — minimizada sigue contando las pendientes y una
+   * aprobación nueva la reabre.
+   */
+  /**
+   * 23-nov (batería, visto en pantalla): el motor describe el comando a
+   * aprobar como JSON («Aprobar este comando exacto: {"exe":"powershell",
+   * "args":[…],"cwd":"…"}»). Se muestra como se escribiría en una terminal y
+   * la carpeta aparte, como las demás IDE. Si no es ese formato, va tal cual.
+   */
+  static detalleLegible(detalle: string): string {
+    const m = /^(.*?)(\{[\s\S]*\})\s*$/.exec(detalle);
+    if (!m) return detalle;
+    let cmd: { exe?: unknown; args?: unknown; cwd?: unknown };
+    try { cmd = JSON.parse(m[2]) as typeof cmd; } catch { return detalle; }
+    if (typeof cmd.exe !== 'string') return detalle;
+    const args = Array.isArray(cmd.args) ? cmd.args.map((a) => String(a)) : [];
+    const quote = (a: string): string => (/[\s"]/.test(a) ? `"${a.replace(/"/g, '\\"')}"` : a);
+    const linea = [cmd.exe, ...args].map(quote).join(' ');
+    const cwd = typeof cmd.cwd === 'string' && cmd.cwd ? `\nEn: ${cmd.cwd}` : '';
+    return `${m[1].trim()}\n${linea}${cwd}`.trim();
+  }
+
+  private syncApprovalOverlay(): void {
+    const host = this.container.querySelector<HTMLElement>('#approval-overlay');
+    if (!host) return;
+    const approvals = this.actividadActual().pendientes.filter((p) => p.approvalId !== undefined);
+    const ids = approvals.map((p) => p.approvalId as number).sort((x, y) => x - y);
+    const key = ids.join(',');
+    if (!ids.length) {
+      this.u5Minimized = false;
+      this.u5MinKey = '';
+      this.u5FocusedKey = '';
+      host.innerHTML = '';
+      host.hidden = true;
+      return;
+    }
+    host.hidden = false;
+    // Una aprobación nueva (id que no estaba al minimizar) reabre la capa.
+    if (this.u5Minimized && key !== this.u5MinKey) this.u5Minimized = false;
+
+    if (this.u5Minimized) {
+      host.innerHTML = `<button type="button" class="approval-overlay approval-overlay--mini" data-u5="reopen">
+        ${ids.length === 1 ? '1 aprobación pendiente — Revisar' : `${ids.length} aprobaciones pendientes — Revisar`}
+      </button>`;
+      return;
+    }
+
+    const items = approvals.map((p) => {
+      const id = p.approvalId as number;
+      // Única superficie con botones (el hilo ya no los duplica): aquí va
+      // también el «ocupado» y el error de resolver, que antes solo pintaba
+      // la tarjeta del hilo.
+      const st = this.threadApprovals.get(id);
+      const busy = st?.busy ? 'disabled' : '';
+      return `<div class="approval-overlay__item">
+        <span class="approval-overlay__title">${esc(p.titulo)}</span>
+        ${p.detalle ? `<span class="approval-overlay__detail">${esc(MissionControlPanel.detalleLegible(p.detalle))}</span>` : ''}
+        <span class="approval-overlay__actions">
+          <button type="button" class="btn btn--primary btn--sm" data-u5="approve" data-u5-id="${id}" ${busy} title="Permite esta acción una vez">Aprobar</button>
+          <button type="button" class="btn btn--sm" data-u5="reject" data-u5-id="${id}" ${busy} title="No la ejecuta; el agente recibe el rechazo">Rechazar</button>
+        </span>
+        ${st?.error ? `<span role="alert" class="approval-overlay__error" style="font-size:11px;color:var(--danger);white-space:pre-wrap">${esc(st.error)}</span>` : ''}
+      </div>`;
+    }).join('');
+    host.innerHTML = `<div class="approval-overlay" role="alertdialog" aria-label="${ids.length === 1 ? 'Una aprobación te espera' : `${ids.length} aprobaciones te esperan`}" tabindex="-1">
+      <div class="approval-overlay__head">
+        <span class="approval-overlay__count">${ids.length === 1 ? 'Una aprobación te espera' : `${ids.length} aprobaciones te esperan`}</span>
+        <button type="button" class="icon-btn" data-u5="minimize" title="Minimizar (Esc)">${icons.close(12)}</button>
+      </div>
+      ${items}
+    </div>`;
+
+    // El foco entra al aparecer y cuando llega una aprobación nueva; un
+    // repintado cualquiera no se lo quita al usuario.
+    if (key !== this.u5FocusedKey) {
+      this.u5FocusedKey = key;
+      host.querySelector<HTMLElement>('[data-u5="approve"]')?.focus();
+    }
+  }
+
   private static readonly COLOR_ESTADO: Record<act.EstadoOperacion, string> = {
     ejecutando: 'var(--accent)',
     ok: 'var(--success)',
@@ -5157,7 +5727,7 @@ export class MissionControlPanel {
     cancelado: 'Cancelado',
     interrumpido: 'Interrumpido',
     sin_auditar: 'Sin auditar',
-    esperando: 'Esperando',
+    esperando: 'Esperando tu aprobación',
   };
 
   private static readonly COLOR_ESTADO_TURNO: Record<act.EstadoTurno, string> = {
@@ -5228,8 +5798,9 @@ export class MissionControlPanel {
   private renderActivityContent(prelude = '', hasPlan = false): string {
     const a = this.actividadActual();
     if (!this.events.length && !hasPlan) {
+      // U3-c: con una aprobación pendiente el turno no «trabaja»: espera.
       return this.phase === 'running'
-        ? '<div class="subtle" style="padding:4px 2px">Trabajando…</div>'
+        ? `<div class="subtle" style="padding:4px 2px">${a.pendientes.length ? 'Esperando tu aprobación…' : 'Trabajando…'}</div>`
         : prelude;
     }
 
@@ -5262,22 +5833,11 @@ export class MissionControlPanel {
     // (tanda 1): una solicitud del motor se contesta aquí mismo,
     // como en Claude Code o Codex; antes había que abrir Avisos, que llevaba
     // al Monitor y sacaba al usuario de la conversación.
+    // 23-nov (decisión de producto): las que se contestan (approvalId) viven SOLO en la capa
+    // de aprobaciones sobre el chat (U5, syncApprovalOverlay). Pintarlas
+    // también aquí, con sus propios botones, las duplicaba en dos sitios.
     for (const p of a.pendientes) {
-      if (p.approvalId === undefined) {
-        fuera.push(cardMarkup(p.titulo, p.detalle, 'var(--accent)'));
-        continue;
-      }
-      const st = this.threadApprovals.get(p.approvalId);
-      const busy = st?.busy ? 'disabled' : '';
-      fuera.push(`<div class="card col" style="gap:8px;padding:10px 12px" data-thread-approval="${p.approvalId}">
-        <span style="font-size:13px;font-weight:550;color:var(--accent)">${esc(p.titulo)}</span>
-        ${p.detalle ? `<span class="subtle" style="font-size:11px;word-break:break-word">${esc(p.detalle)}</span>` : ''}
-        <div class="row" style="gap:8px">
-          <button class="btn btn--primary btn--sm" data-thread-approve="${p.approvalId}" ${busy} title="Permite esta acción una vez">Aprobar</button>
-          <button class="btn btn--sm" data-thread-reject="${p.approvalId}" ${busy} title="No la ejecuta; el agente recibe el rechazo">Rechazar</button>
-        </div>
-        ${st?.error ? `<span role="alert" style="font-size:11px;color:var(--danger);white-space:pre-wrap">${esc(st.error)}</span>` : ''}
-      </div>`);
+      if (p.approvalId === undefined) fuera.push(cardMarkup(p.titulo, p.detalle, 'var(--accent)'));
     }
 
     // 2. Bloqueos vigentes: qué pasa, qué implica y qué se puede hacer. El
@@ -5315,7 +5875,7 @@ export class MissionControlPanel {
     // terminar. Si no hubo trabajo (un «Hola»), no se pinta nada: los eventos
     // del motor quedan en «Registro completo» y en «Salida del motor».
     if (!act.hayTrabajo(a) && !hasPlan && this.phase !== 'running') return fuera.join('');
-    const abierto = this.activityOpen === null ? !act.deberiaPlegarse(a) : this.activityOpen;
+    const abierto = this.activityOpen === null ? this.activityPref() : this.activityOpen;
     const estadoDistinto = a.estado !== 'completado' && a.estado !== 'ejecutando';
     const chip = estadoDistinto
       ? `<span class="badge" style="color:${MissionControlPanel.COLOR_ESTADO_TURNO[a.estado]}">${MissionControlPanel.ETIQUETA_ESTADO_TURNO[a.estado]}</span>`
@@ -5568,12 +6128,6 @@ export class MissionControlPanel {
    * sería otra forma de decidir por él.
    */
   private bindActivity(host: HTMLElement): void {
-    host.querySelectorAll<HTMLElement>('[data-thread-approve]').forEach(btn => btn.addEventListener('click', () => {
-      void this.resolveThreadApproval(Number(btn.dataset.threadApprove), true);
-    }));
-    host.querySelectorAll<HTMLElement>('[data-thread-reject]').forEach(btn => btn.addEventListener('click', () => {
-      void this.resolveThreadApproval(Number(btn.dataset.threadReject), false);
-    }));
     host.querySelectorAll('[data-authorize-budget]').forEach(btn => btn.addEventListener('click', () => {
       document.dispatchEvent(new CustomEvent('devagents:settings-section', { detail: 'governance' }));
     }));
@@ -5587,6 +6141,7 @@ export class MissionControlPanel {
       det.addEventListener('toggle', () => {
         if (det.open === painted && this.activityOpen === null) return;
         this.activityOpen = det.open;
+        this.saveActivityPref(det.open);
       });
     }
     // USUARIO-NUEVO B: cada subtarea delegada se despliega a sus operaciones;
@@ -5725,6 +6280,14 @@ export class MissionControlPanel {
   }
 
   private bindRun(body: HTMLElement): void {
+    // Al terminar la orden se cargan las tareas con archivos y
+    // se cablea el panel de revisión (notas por línea + envío en lote).
+    if (this.phase === 'done' && this.orderId > 0) {
+      this.bindReview(body);
+      this.bindReplay(body);
+      body.querySelector('#btn-replay-toggle')?.addEventListener('click', () => void this.toggleReplay());
+      void this.refreshReview();
+    }
     body.querySelector('#plan-change-request')?.addEventListener('input', (event) => {
       this.planChangeDraft = (event.target as HTMLTextAreaElement).value;
       const button = body.querySelector<HTMLButtonElement>('#btn-plan-changes');
@@ -7404,6 +7967,7 @@ export class MissionControlPanel {
     // aparecer durante una orden viva — medido en #435 (overflow 417 px y
     // display:none con 0 marcas).
     this.updateMinimap();
+    this.syncApprovalOverlay();
   }
 
   /**

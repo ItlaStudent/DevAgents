@@ -159,21 +159,7 @@ pub const Plan = struct {
             a.free(q.options);
         }
         a.free(self.questions);
-        for (self.tasks) |t| {
-            a.free(t.id);
-            a.free(t.department);
-            a.free(t.description);
-            for (t.contract_fields) |f| {
-                a.free(f.name);
-                if (f.value) |v| a.free(v);
-            }
-            a.free(t.contract_fields);
-            for (t.depends_on) |d| a.free(d);
-            a.free(t.depends_on);
-            for (t.owns) |o| a.free(o);
-            if (t.owns.len > 0) a.free(t.owns);
-            if (t.deliverable) |d| a.free(d);
-        }
+        for (self.tasks) |t| freeTask(a, t);
         a.free(self.tasks);
     }
 
@@ -181,6 +167,71 @@ pub const Plan = struct {
         return self.questions.len > 0;
     }
 };
+
+fn freeTask(a: std.mem.Allocator, t: PlannedTask) void {
+    a.free(t.id);
+    a.free(t.department);
+    a.free(t.description);
+    for (t.contract_fields) |f| {
+        a.free(f.name);
+        if (f.value) |v| a.free(v);
+    }
+    a.free(t.contract_fields);
+    for (t.depends_on) |d| a.free(d);
+    a.free(t.depends_on);
+    for (t.owns) |o| a.free(o);
+    if (t.owns.len > 0) a.free(t.owns);
+    if (t.deliverable) |d| a.free(d);
+}
+
+/// Quita del plan las tareas cuyo tipo no cumple `keep` y repara las
+/// dependencias de las conservadas (las que apuntaban a tareas eliminadas se
+/// descartan y su cadena se libera). Devuelve cuántas se quitaron.
+/// F2.5: una orden que se declara auditoría no puede producir código — el
+/// planificador a veces igual emite tareas `programar` y el motor las poda.
+pub fn retieneTareas(plan: *Plan, keep: *const fn (model_router.TaskType) bool) !usize {
+    const a = plan.allocator;
+    var nuevas = std.ArrayList(PlannedTask).empty;
+    errdefer nuevas.deinit(a);
+    var quitadas: usize = 0;
+    for (plan.tasks) |t| {
+        if (keep(t.task_type)) {
+            try nuevas.append(a, t);
+        } else {
+            quitadas += 1;
+            freeTask(a, t);
+        }
+    }
+    if (quitadas == 0) {
+        nuevas.deinit(a);
+        return 0;
+    }
+    for (nuevas.items) |*t| {
+        var deps = std.ArrayList([]const u8).empty;
+        // Los items son prestados de t.depends_on: en error solo se libera el
+        // buffer, nunca las cadenas (siguen siendo propiedad de la tarea).
+        errdefer deps.deinit(a);
+        for (t.depends_on) |d| {
+            var sigue = false;
+            for (nuevas.items) |otra| {
+                if (std.mem.eql(u8, otra.id, d)) {
+                    sigue = true;
+                    break;
+                }
+            }
+            if (sigue) {
+                try deps.append(a, d);
+            } else {
+                a.free(d);
+            }
+        }
+        a.free(t.depends_on);
+        t.depends_on = try deps.toOwnedSlice(a);
+    }
+    a.free(plan.tasks);
+    plan.tasks = try nuevas.toOwnedSlice(a);
+    return quitadas;
+}
 
 pub const PlanEstimation = struct {
     estimated_tokens: u64,
@@ -481,19 +532,6 @@ pub const MockPlanner = struct {
         return list.toOwnedSlice(allocator);
     }
 };
-
-fn freeTask(allocator: std.mem.Allocator, t: PlannedTask) void {
-    allocator.free(t.id);
-    allocator.free(t.department);
-    allocator.free(t.description);
-    for (t.contract_fields) |f| {
-        allocator.free(f.name);
-        if (f.value) |v| allocator.free(v);
-    }
-    allocator.free(t.contract_fields);
-    for (t.depends_on) |d| allocator.free(d);
-    allocator.free(t.depends_on);
-}
 
 /// P09-T3: Detecta intención de diseño en texto ya en minúsculas.
 /// Palabras clave: diseña/diseño/diseñar, logo, banner, mockup, ui, ux, layout,
@@ -1070,5 +1108,59 @@ test "E2.19: otros lenguajes explicitos tampoco preguntan" {
         defer plan.deinit();
         try std.testing.expect(!plan.needsClarification());
         try std.testing.expectEqual(model_router.TaskType.programar, plan.tasks[0].task_type);
+    }
+}
+
+test "F2.5 retieneTareas: poda productoras y repara dependencias" {
+    const a = std.testing.allocator;
+    const mk = struct {
+        fn f(aa: std.mem.Allocator, id: []const u8, tt: model_router.TaskType, deps: []const []const u8) !PlannedTask {
+            const d = try aa.alloc([]const u8, deps.len);
+            for (deps, 0..) |dep, i| d[i] = try aa.dupe(u8, dep);
+            return .{
+                .id = try aa.dupe(u8, id),
+                .task_type = tt,
+                .department = try aa.dupe(u8, "dep"),
+                .description = try aa.dupe(u8, "t"),
+                .contract_fields = try aa.alloc(ContractField, 0),
+                .depends_on = d,
+            };
+        }
+    }.f;
+    {
+        // t1 programar → t2 auditar depende de t1; t3 investigar suelto.
+        const tareas = try a.alloc(PlannedTask, 3);
+        tareas[0] = try mk(a, "t1", .programar, &.{});
+        tareas[1] = try mk(a, "t2", .auditar, &.{"t1"});
+        tareas[2] = try mk(a, "t3", .investigar, &.{});
+        var plan = Plan{ .allocator = a, .understanding = try a.dupe(u8, "x"), .questions = try a.alloc(ClarificationQuestion, 0), .tasks = tareas };
+        defer plan.deinit();
+        const quitadas = try retieneTareas(&plan, struct {
+            fn keep(tt: model_router.TaskType) bool {
+                return switch (tt) {
+                    .programar, .programar_c, .programar_cpp, .programar_zig, .corregir, .disenar, .ui, .ejecutar, .documentar => false,
+                    else => true,
+                };
+            }
+        }.keep);
+        try std.testing.expectEqual(@as(usize, 1), quitadas);
+        try std.testing.expectEqual(@as(usize, 2), plan.tasks.len);
+        try std.testing.expectEqual(model_router.TaskType.auditar, plan.tasks[0].task_type);
+        // La dependencia a la productora podada se repara: queda vacía.
+        try std.testing.expectEqual(@as(usize, 0), plan.tasks[0].depends_on.len);
+        try std.testing.expectEqual(model_router.TaskType.investigar, plan.tasks[1].task_type);
+    }
+    {
+        // Nada que podar: el plan no se toca.
+        const tareas = try a.alloc(PlannedTask, 1);
+        tareas[0] = try mk(a, "t1", .investigar, &.{});
+        var plan = Plan{ .allocator = a, .understanding = try a.dupe(u8, "x"), .questions = try a.alloc(ClarificationQuestion, 0), .tasks = tareas };
+        defer plan.deinit();
+        try std.testing.expectEqual(@as(usize, 0), try retieneTareas(&plan, struct {
+            fn keep(_: model_router.TaskType) bool {
+                return true;
+            }
+        }.keep));
+        try std.testing.expectEqual(@as(usize, 1), plan.tasks.len);
     }
 }
