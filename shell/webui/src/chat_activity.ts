@@ -1618,6 +1618,34 @@ export function resumenTrabajo(a: ActividadTurno): string {
 }
 
 /**
+ * U19(e): comandos del turno que terminaron con error o se cortaron por
+ * tiempo. La familia es la estructurada del evento (`run_command`), no el
+ * texto del modelo: un «todo bien» en la respuesta no tapa un exit != 0.
+ */
+export function comandosFallidos(a: ActividadTurno): { errores: number; cortados: number } {
+  let errores = 0;
+  let cortados = 0;
+  for (const op of a.operaciones) {
+    if (op.familia !== 'comando') continue;
+    if (op.estado === 'fallo') errores += 1;
+    else if (op.estado === 'bloqueado' && /tiempo agotado/i.test(String(op.detalle ?? ''))) cortados += 1;
+  }
+  return { errores, cortados };
+}
+
+/**
+ * U19(e): la frase del chip visible del turno — «1 comando terminó con error»,
+ * «2 comandos se cortaron por tiempo», o ambas unidas. Vacío si no hubo.
+ */
+export function avisoComandosFallidos(a: ActividadTurno): string {
+  const { errores, cortados } = comandosFallidos(a);
+  const partes: string[] = [];
+  if (errores > 0) partes.push(errores === 1 ? '1 comando terminó con error' : `${errores} comandos terminaron con error`);
+  if (cortados > 0) partes.push(cortados === 1 ? '1 comando se cortó por tiempo' : `${cortados} comandos se cortaron por tiempo`);
+  return partes.join(' · ');
+}
+
+/**
  * A7: ¿hubo trabajo que enseñar? Operaciones reales, algo que espera al
  * usuario o un bloqueo vigente. Un turno que solo conversó no pinta grupo:
  * ni «Trabajó durante 2 s» ni contadores de eventos (eso queda en «Registro

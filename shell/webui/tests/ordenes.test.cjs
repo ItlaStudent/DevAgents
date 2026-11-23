@@ -94,5 +94,81 @@ assert.equal(configuration.textContent,'','«Sin respaldo» vive en un chip, no 
   panel.phase='idle'; panel.orderEpoch=1;
   panel.core.orderPreflight = async()=>{panel.orderEpoch++;return {allowed:true,issues:[],message:''};};
   await panel.submit('Hola'); assert.equal(sent,0,'reset during preflight cannot send an abandoned order');
-  console.log('ORDENES UI: causes, escaping, subscription, deterministic message, bridge parity, denied and overlapping submit PASS');
+
+  // ── U16: el aviso «sin auditor» no sale al abrir ni en Directo; sí al
+  // elegir modo orquestado o al enviar. ──
+  const auditIssue = {role:'auditor',provider:'OpenAI',model:'gpt-x',cause:'audit_unavailable',reason:'sin auditor independiente',action:'añade otro proveedor',severity:'warn'};
+  const auditCheck = {allowed:true,issues:[auditIssue],message:''};
+  const cfgPanel = Object.create(MissionControlPanel.prototype);
+  Object.assign(cfgPanel,{container:{querySelector:s=>s==='#order-configuration'?configuration:null},directMode:false,auditWarnArmed:false,plan:null,pinnedRoles:{},modelRows:[]});
+  alerts.clear();
+  cfgPanel.showConfiguration(auditCheck);
+  assert(!alerts.has('preflight:auditor:audit_unavailable'),'U16: sin modo elegido ni envío, el aviso de auditor no se levanta');
+  cfgPanel.showConfiguration(auditCheck,{auditWarn:true});
+  assert(alerts.has('preflight:auditor:audit_unavailable'),'U16: al enviar (o elegir orquestado) el aviso sí se levanta');
+  alerts.clear();
+  cfgPanel.directMode=true; cfgPanel.auditWarnArmed=false;
+  cfgPanel.showConfiguration(auditCheck,{auditWarn:true});
+  assert(!alerts.has('preflight:auditor:audit_unavailable'),'U16: en Directo el aviso no se levanta ni al enviar');
+
+  // ── U19(e): chip de comandos fallidos/cortados del turno. ──
+  const { comandosFallidos, avisoComandosFallidos } = require('../src/chat_activity.ts');
+  const cmdEvents = [
+    event('shell_command',{command:'python app.py',status:'done',exit_code:1},10),
+    event('shell_command',{command:'npm test',status:'done',timed_out:true,exit_code:124},11),
+    event('shell_command',{command:'dir',status:'done',exit_code:0},12),
+  ];
+  const cmdAct = construirActividad(cmdEvents,{ahora:1790000001000,vivo:false});
+  assert.deepEqual(comandosFallidos(cmdAct),{errores:1,cortados:1},'U19e: cuenta error y corte por tiempo, no el exit 0');
+  const avisoFallos = avisoComandosFallidos(cmdAct);
+  assert.match(avisoFallos,/1 comando terminó con error/);
+  assert.match(avisoFallos,/1 comando se cortó por tiempo/);
+  const okAct = construirActividad([event('shell_command',{command:'dir',status:'done',exit_code:0},13)],{ahora:1790000001000,vivo:false});
+  assert.equal(avisoComandosFallidos(okAct),'','U19e: sin fallos no hay chip');
+
+  // ── U19(f): «Iniciar git aquí» una vez por conversación. ──
+  const gitPanel = Object.create(MissionControlPanel.prototype);
+  Object.assign(gitPanel,{
+    turnCheckpoint:true,checkpoint:null,checkpointMsg:'',checkpointError:'fatal: not a git repository',
+    conversationId:'conv-1',turns:[],priorTurnCount:0,gitInitOffered:new Map(),checkpointTurnSeq:1,
+    events:[event('native_tool_result_v1',{tool_name:'run_command',exit_code:0},20)],
+  });
+  const m1 = gitPanel.turnCheckpointMarkup();
+  assert.match(m1,/Iniciar git aquí/,'U19f: primera vuelta sin git ofrece el botón');
+  // renderBody repinta varias veces la misma vuelta: el botón no puede
+  // desaparecer antes de que la persona lo pulse.
+  assert.match(gitPanel.turnCheckpointMarkup(),/Iniciar git aquí/,'U19f: un repintado de la misma vuelta conserva el botón');
+  gitPanel.checkpointTurnSeq=2;
+  const m2 = gitPanel.turnCheckpointMarkup();
+  assert(!m2.includes('Iniciar git aquí') && m2.includes('Sin punto de control'),'U19f: la vuelta siguiente de la misma conversación no lo repite');
+  gitPanel.conversationId='conv-2';
+  assert.match(gitPanel.turnCheckpointMarkup(),/Iniciar git aquí/,'U19f: otra conversación sí lo ofrece');
+
+  // ── U15: la cola es de su conversación y se pausa tras un fallo. ──
+  const q = Object.create(MissionControlPanel.prototype);
+  let submitted = 0;
+  Object.assign(q,{
+    sendQueue:['primero'],sendChecking:false,draining:false,queuePaused:false,queueConversationId:null,
+    sendQueues:new Map(),conversationId:'conv-A',phase:'idle',container:undefined,statusWatchHandle:null,
+    submit:async()=>{submitted++;return true;},
+  });
+  q.adoptConversationQueue('conv-A','conv-B');
+  assert.equal(q.sendQueue.length,0,'U15: al cambiar de conversación la cola se guarda, no viaja');
+  assert.deepEqual(q.sendQueues.get('conv-A').items,['primero']);
+  q.sendQueue=['de B'];
+  q.adoptConversationQueue('conv-B','conv-A');
+  assert.deepEqual(q.sendQueue,['primero'],'U15: al volver, la cola de esa conversación regresa');
+  // pausa tras error: setPhase('error') con cola → queuePaused, sin drenaje.
+  Object.assign(q,{hooks:{},renderBody:()=>{},orderId:0,keepAwakeActive:false,core:null,errorText:'falló',phase:'running'});
+  q.sendQueue=['x']; q.queuePaused=false;
+  q.setPhase('error');
+  assert.equal(q.queuePaused,true,'U15: un turno fallido pausa la cola');
+  let drained=false; q.submitQueued=()=>{drained=true;};
+  q.drainSendQueue();
+  await new Promise(r=>setTimeout(r,15));
+  assert.equal(drained,false,'U15: la cola en pausa no drena sola');
+  q.queuePaused=false; q.phase='done'; q.drainSendQueue();
+  await new Promise(r=>setTimeout(r,10));
+  assert.equal(drained,true,'U15: «Reanudar» (o fin sin pausa) sí drena');
+  console.log('ORDENES UI: causes, escaping, subscription, deterministic message, bridge parity, denied and overlapping submit, U15 queue, U16 audit warn, U19e/f PASS');
 })().catch(e=>{console.error(e);process.exitCode=1;});

@@ -5251,14 +5251,28 @@ fn configurationJson(st: *CoreState, a: std.mem.Allocator) ![]u8 {
     st.perm_mutex.lock();
     const explicit_audit = st.audit_forced_provider != null;
     const deterministic = st.plan_deterministic;
+    const direct = st.plan_direct;
     st.perm_mutex.unlock();
     const roles = [_]@import("order_preflight.zig").Role{
         .{ .role = "planificador", .provider = selection.provider, .model = selection.model },
         .{ .role = "ejecutor", .provider = selection.exec_provider, .model = selection.exec_model },
         .{ .role = "auditor", .provider = if (explicit_audit) selection.audit_provider else null, .model = if (explicit_audit) selection.audit_model else null },
     };
-    const conflicts = try @import("order_preflight.zig").check(a, st.catalog.db, model_router.GovernanceMode.parse(mode_text), &roles, external, st.db_conn);
-    defer a.free(conflicts);
+    const raw_conflicts = try @import("order_preflight.zig").check(a, st.catalog.db, model_router.GovernanceMode.parse(mode_text), &roles, external, st.db_conn);
+    defer a.free(raw_conflicts);
+    // U16: en modo Directo (y DevAgents, que también es directo) no hay
+    // orquestación ni auditoría independiente; los issues del rol auditor no
+    // aplican y no deben emitirse — ni al abrir la cabina ni al enviar.
+    var filtered = std.ArrayList(@import("order_preflight.zig").Issue).empty;
+    var conflicts: []const @import("order_preflight.zig").Issue = raw_conflicts;
+    if (direct) {
+        for (raw_conflicts) |issue| {
+            if (std.mem.eql(u8, issue.role, "auditor")) continue;
+            try filtered.append(a, issue);
+        }
+        conflicts = filtered.items;
+    }
+    defer filtered.deinit(a);
     const budget = spend_budget.estado(st.catalog.db);
     var paid_roles = [_]bool{ false, false, false };
     for (roles, 0..) |role, i| {
@@ -25201,6 +25215,44 @@ test "ORDENES C ABI rejects conflicting configuration before sync or async plann
     try std.testing.expect(order == null);
     try std.testing.expect(da_order_preflight_json(null, &text) != 0);
     try std.testing.expect(da_order_preflight_json(handle, null) != 0);
+}
+
+test "U16 preflight audit warning follows work mode: absent in Direct, present orchestrated" {
+    var handle: ?*anyopaque = null;
+    try std.testing.expectEqual(@as(c_int, 0), da_core_init(&handle, ":memory:"));
+    defer _ = da_core_shutdown(handle);
+    const st: *CoreState = @ptrCast(@alignCast(handle.?));
+    try st.catalog.db.exec("UPDATE providers SET enabled=1 WHERE name='Cohere'");
+    try st.catalog.db.exec("INSERT INTO models(provider_id,model_name,is_free,available) SELECT id,'u16-fixture',1,1 FROM providers WHERE name='Cohere'");
+    try std.testing.expectEqual(@as(c_int, 0), da_plan_set_model(handle, "Cohere", "u16-fixture"));
+    var text: ?[*:0]const u8 = null;
+    defer if (text) |t| da_string_free(@constCast(t));
+
+    // Orquestado (plan_direct = 0): el aviso de auditor independiente se emite.
+    try std.testing.expectEqual(@as(c_int, 0), da_set_direct_mode(handle, 0));
+    try std.testing.expectEqual(@as(c_int, 0), da_order_preflight_json(handle, &text));
+    try std.testing.expect(std.mem.indexOf(u8, std.mem.span(text.?), "audit_unavailable") != null);
+    if (text) |t| da_string_free(@constCast(t));
+    text = null;
+
+    // Directo: no hay orquestación; el aviso no se emite.
+    try std.testing.expectEqual(@as(c_int, 0), da_set_direct_mode(handle, 1));
+    try std.testing.expectEqual(@as(c_int, 0), da_order_preflight_json(handle, &text));
+    try std.testing.expect(std.mem.indexOf(u8, std.mem.span(text.?), "audit_unavailable") == null);
+    if (text) |t| da_string_free(@constCast(t));
+    text = null;
+
+    // DevAgents (2) también es directo: sigue sin emitirse.
+    try std.testing.expectEqual(@as(c_int, 0), da_set_direct_mode(handle, 2));
+    try std.testing.expectEqual(@as(c_int, 0), da_order_preflight_json(handle, &text));
+    try std.testing.expect(std.mem.indexOf(u8, std.mem.span(text.?), "audit_unavailable") == null);
+    if (text) |t| da_string_free(@constCast(t));
+    text = null;
+
+    // Vuelta a orquestado: el aviso reaparece.
+    try std.testing.expectEqual(@as(c_int, 0), da_set_direct_mode(handle, 0));
+    try std.testing.expectEqual(@as(c_int, 0), da_order_preflight_json(handle, &text));
+    try std.testing.expect(std.mem.indexOf(u8, std.mem.span(text.?), "audit_unavailable") != null);
 }
 
 var sec2_clone_calls: usize = 0;

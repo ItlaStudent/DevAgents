@@ -1,54 +1,54 @@
 # DevAgents
 
-[English](README.en.md)
+[Español](README.es.md)
 
-**DevAgents es un entorno de desarrollo con agentes (ADE), libre y gratuito, en beta.** La cabina gráfica es para Windows 10/11 de 64 bits; el motor, la CLI y el servidor MCP también funcionan en Linux. Puedes trabajar con un modelo en Directo o repartir una orden entre varios modelos en Orquestado y Colmena. Las capacidades y sus límites se detallan abajo.
+**DevAgents is a free, open-source agentic development environment (ADE) in beta.** The graphical app is for 64-bit Windows 10/11; the engine, CLI, and MCP server also run on Linux. Work with one model in Direct mode or distribute an order across several models in Orchestrated and Hive modes. Capabilities and their limits are listed below.
 
-> **Corte documental: 23-nov-2026.** El código es público bajo Apache-2.0; todavía no hay binarios ni instalador publicados: hoy se compila desde el código fuente. Hay un paquete instalable construido y probado en el equipo de desarrollo; falta el recorrido en una máquina limpia. [Informe del paquete](docs/evidencia/FASE0-20261110/T4-informe-20261113.txt).
+> **Documentation snapshot: 23 Nov 2026.** The source code is public under Apache-2.0; there are no published binaries or installer yet: today you build from source. An installable package has been built and tested on the development machine; a clean-machine walkthrough is pending. [Package report](docs/evidencia/FASE0-20261110/T4-informe-20261113.txt).
 
-![DevAgents — entorno de desarrollo con agentes, local y verificable](docs/img/devagents-portada.png)
+![DevAgents — multi-agent orchestrator, local and verifiable](docs/img/devagents-portada.png)
 
-![Maqueta de la cabina de DevAgents](docs/img/devagents-maqueta.png)
+![DevAgents app mockup](docs/img/devagents-maqueta.png)
 
-![Esquema de orquestación: un agente central reparte el trabajo entre modelos y agentes](docs/img/devagents-esquema.png)
+![Orchestration diagram: one central agent distributes work across models and agents](docs/img/devagents-esquema.png)
 
-[Captura de la cabina](docs/img/devagents-cabina.png), tomada el 10-nov-2026 en el equipo de desarrollo.
+[App screenshot](docs/img/devagents-cabina.png), taken on 10 Nov 2026 on the development machine.
 
-La interfaz gráfica está traducida al inglés y al español (se elige en Ajustes); la ayuda de la CLI responde en inglés con `DEVAGENTS_LANG=en`, aunque el resto de la salida de la CLI sigue en español.
+The graphical interface is available in English and Spanish (chosen in Settings); the CLI help also answers in English with `DEVAGENTS_LANG=en`, although the rest of the CLI output remains in Spanish.
 
-## Qué puedes hacer hoy
+## What you can do today
 
-- **Directo** (por defecto): conversar con un modelo, leer y editar el proyecto y ejecutar herramientas, con permisos y aprobaciones.
-- **Orquestado**: planificar una orden, repartir tareas en espacios de Git y someter la entrega a auditoría de otro fabricante y comprobaciones deterministas.
-- **Colmena**: elegir varios modelos y sus papeles para construir y auditar en paralelo.
-- **Mejor de N**: comparar soluciones de varios proveedores en espacios separados.
-- **Modo DevAgents**: el agente principal delega partes independientes a subagentes.
-- **API y modelos locales**: registrar proveedores por API y conectar Ollama.
-- **CLI externas**: usar Claude Code, Codex, Gemini CLI u OpenCode con su configuración y acceso a modelos.
-- **Cuentas y reglas del proyecto**: cuentas aisladas de Codex y Claude Code, rotación por cuota y reglas editables por proyecto.
-- **MCP y CLI nativos**: `devagents-mcp.exe` por stdio y `devagents.exe` como CLI, con archivos, terminal, Git, planes y espacios.
-- **Navegador del agente**: herramientas para inspeccionar e interactuar con páginas y con un servidor de la aplicación.
-- **Grafo de la orden**: ver tareas, auditorías, grupos paralelos, memoria y replanificación.
-- **Paquete y diagnóstico**: paquete instalable en el equipo de desarrollo y comando `doctor` para revisar el entorno.
-- **Actualizador**: avisar de versiones y aplicar al cerrar, con consentimiento y sin órdenes en curso.
-- **Entrega a una forja**: preparar rama, commit y pull request tras aprobación.
+- **Direct** (default): chat with a model, read and edit the project, and run tools, with permissions and approvals.
+- **Orchestrated**: plan an order, distribute tasks across Git spaces, and subject delivery to another vendor's audit and deterministic checks.
+- **Hive**: choose several models and their roles to build and audit in parallel.
+- **Best of N**: compare solutions from several providers in separate spaces.
+- **DevAgents mode**: the main agent delegates independent parts to subagents.
+- **APIs and local models**: register API providers and connect Ollama.
+- **External CLIs**: use Claude Code, Codex, Gemini CLI, or OpenCode with their configuration and model access.
+- **Accounts and project rules**: isolated Codex and Claude Code accounts, quota rotation, and editable project rules.
+- **Native MCP and CLI**: `devagents-mcp.exe` over stdio and `devagents.exe` as the CLI, with files, terminal, Git, plans, and spaces.
+- **Agent browser**: tools to inspect and interact with pages and with an app server.
+- **Order graph**: see tasks, audits, parallel groups, memory, and replanning.
+- **Package and diagnostics**: an installable package on the development machine and a `doctor` command to inspect the environment.
+- **Updater**: notify about releases and apply on exit, with consent and no active orders.
+- **Forge delivery**: prepare a branch, commit, and pull request after approval.
 
-El detalle pieza por pieza, con su estado y su evidencia, está en la [tabla de capacidades](#evidencia-y-estado-de-cada-pieza) y en la [guía de usuario](docs/USER-GUIDE.md).
+The piece-by-piece detail, with status and evidence, is in the [capability table](#evidence-and-status-of-each-piece) and the [user guide](docs/USER-GUIDE.md).
 
-## Instalar y dar la primera orden
+## Install and send your first order
 
-**Hoy no hay binarios descargables ni instalador publicado.** Las instrucciones siguientes son para compilar desde el código fuente. El paquete existente no equivale a una versión publicada ni a una instalación validada en máquina limpia. [Estado del paquete](docs/evidencia/FASE0-20261110/T4-informe-20261113.txt).
+**There are no published binary downloads or installer today.** The following instructions are for building from source. The existing package is not a published release or a clean-machine-validated installation. [Package status](docs/evidencia/FASE0-20261110/T4-informe-20261113.txt).
 
-Requisitos: Windows 10/11 de 64 bits, WebView2, Git para trabajar con espacios y Zig 0.16.0 y Node.js para compilar. Compilar y usar la aplicación ocupa unos **1,8 GiB**, medidos el 23-nov-2026 en un clon limpio del repositorio público: clon 0,83 GiB, caché de compilación 0,71 GiB y binarios 0,22 GiB, sin contar la instalación de Zig y Node.js ni los `node_modules` de la interfaz. La suite completa de pruebas usa además su propia caché, de unos **1,3 GiB** (medida el 23-nov-2026). [Medición](docs/evidencia/FASE1-20261121/DV-R1-espacio.txt). El lanzador avisa si quedan menos de 3 GiB. Estos pasos se contrastaron con el lanzador y la configuración de construcción; **sin probar en vivo una instalación limpia en esta revisión**. [Detalle de revisión](docs/evidencia/FASE0-20261110/T10-sol-informe.txt).
+Requirements: 64-bit Windows 10/11, WebView2, Git for spaces, and Zig 0.16.0 and Node.js to build. Building and running the app takes about **1.8 GiB**, measured on 23 Nov 2026 in a clean clone of the public repository: clone 0.83 GiB, build cache 0.71 GiB, and binaries 0.22 GiB, not counting the Zig and Node.js installations or the interface's `node_modules`. The full test suite also uses its own cache of about **1.3 GiB** (measured on 23 Nov 2026). [Measurement](docs/evidencia/FASE1-20261121/DV-R1-espacio.txt). The launcher warns when fewer than 3 GiB remain. These steps were checked against the launcher and build configuration; **a clean installation was not tested live in this review**. [Review details](docs/evidencia/FASE0-20261110/T10-sol-informe.txt).
 
-1. Clona este repositorio y abre su carpeta.
-2. Ejecuta `DevAgents.bat`. Comprueba las dependencias; si falta Zig ofrece descargarlo en `toolchain\` y comprueba su SHA-256. Si falta Node.js ofrece instalar LTS con `winget`. **Los diálogos de instalación esperan tu respuesta 20 segundos y, sin respuesta, no instalan nada** (la opción por defecto es No); usa `/nodeps` si quieres impedir instalaciones automáticas. El lanzador comprueba/compila y abre la cabina en cada ejecución.
-3. Elige una carpeta de proyecto de prueba. En **Configuración › Proveedores**, añade tu proveedor, o configura una CLI detectada en **Agentes externos**. El proveedor o la suscripción pueden tener sus propios costes.
-4. Selecciona **Directo** y un modelo disponible. Envía una primera orden pequeña: «Lee esta carpeta y describe sus archivos sin modificarlos». Revisa la respuesta y las solicitudes de permiso antes de pedir cambios.
+1. Clone this repository and open its folder.
+2. Run `DevAgents.bat`. It checks dependencies; if Zig is missing it offers a download into `toolchain\` and checks its SHA-256. If Node.js is missing it offers to install LTS through `winget`. **Installation prompts wait for your answer for 20 seconds and, with no answer, install nothing** (the default option is No); use `/nodeps` to prevent automatic dependency installation. The launcher checks/builds and opens the app on every run.
+3. Choose a test project folder. Under **Settings › Providers**, add your provider, or configure a detected CLI under **External agents**. Providers or subscriptions may have their own costs.
+4. Select **Direct** and an available model. Send a small first order: "Read this folder and describe its files without changing them." Review the response and permission requests before asking for changes.
 
-Las opciones leídas en el lanzador son `/rebuild` (compilación completa), `/ui` (solo interfaz), `/nodeps` (no instalar dependencias), `/devtools` (depuración) y `/limpiar` (borra caché y binarios y sale). El flujo anterior es una guía de inicio, **sin probar en vivo de punta a punta en esta revisión**. [Revisión del lanzador](docs/evidencia/FASE0-20261110/T10-sol-informe.txt).
+Options read in the launcher are `/rebuild` (full build), `/ui` (interface only), `/nodeps` (do not install dependencies), `/devtools` (debugging), and `/limpiar` (delete cache and binaries, then exit). This is a getting-started guide, **not tested live end to end in this review**. [Launcher review](docs/evidencia/FASE0-20261110/T10-sol-informe.txt).
 
-Con Zig y Node.js ya preparados, desde la raíz:
+With Zig and Node.js ready, from the repository root:
 
 ```powershell
 zig build runtime-binaries -j1
@@ -56,83 +56,83 @@ zig build runtime-binaries -j1
 .\zig-out\bin\devagents-host.exe
 ```
 
-Los nombres y el destino se contrastaron con `build.zig`; estos comandos no se ejecutaron en esta revisión. [Detalle de revisión](docs/evidencia/FASE0-20261110/T10-sol-informe.txt).
+Names and destinations were checked against `build.zig`; these commands were not executed in this review. [Review details](docs/evidencia/FASE0-20261110/T10-sol-informe.txt).
 
-| Archivo en `zig-out\bin` | Uso previsto |
+| File in `zig-out\bin` | Intended use |
 |---|---|
-| `devagents-host.exe` | Cabina gráfica de Windows |
-| `devagents-engine.exe` | Proceso del motor |
-| `devagents_core.dll` | Biblioteca del motor |
-| `devagents-core.exe` / `devagents.exe` | CLI; el segundo es un alias del mismo binario |
-| `devagents-mcp.exe` | Servidor MCP por stdio |
+| `devagents-host.exe` | Windows graphical app |
+| `devagents-engine.exe` | Engine process |
+| `devagents_core.dll` | Engine library |
+| `devagents-core.exe` / `devagents.exe` | CLI; the latter aliases the same binary |
+| `devagents-mcp.exe` | MCP server over stdio |
 
-Para configurar MCP, consulta la [matriz de superficie y autenticación](docs/MCP-SURFACE-MAP.md). Conectar desde una IDE externa real sigue **sin probar en vivo**.
+For MCP configuration, see the [surface and authentication matrix](docs/MCP-SURFACE-MAP.md). Connecting from a real external IDE remains **not tested live**.
 
-### Linux (motor, CLI y MCP; beta)
+### Linux (engine, CLI and MCP; beta)
 
-**Beta: motor, CLI y MCP; sin cabina gráfica.** En un contenedor Ubuntu 24.04 (Docker sobre WSL2, sin red) la suite del motor pasó el 17-nov-2026: 24/24 pasos, 2276/2492 pruebas y 216 omitidas, cada una con su motivo (semántica solo de Windows o CLI externa no disponible). Hay un paquete `.tar.gz` con `devagents`, `devagents-mcp`, `key-admin`, `LICENSE` y `NOTICE`, probado en un contenedor limpio: `--version`, `doctor`, claves en `~/.config/devagents` con permisos 0700/0600 y MCP por stdio con 121 herramientas. Una orden con el trabajador de prueba planifica y despacha, pero sin modelo real no hay auditoría y la entrega queda bloqueada («sin auditar»); **una orden con modelo real en Linux está sin probar en vivo**. La contención es parcial (`posix_partial`: grupo de procesos y límites por proceso; sin delegación de cgroup v2 no hay tope de procesos). Debian 12 es un objetivo **sin medir**. No hay paquete publicado. La cabina gráfica sigue siendo solo Windows. [Suite Linux](docs/evidencia/FASE0-20261110/T9-B-suite-linux-sol-4c.txt), [paquete](docs/evidencia/FASE0-20261110/T9-B-paquete-sol.txt), [orden y MCP](docs/evidencia/FASE0-20261110/T9-B-orden-mcp-sol.txt).
+**Beta: engine, CLI, and MCP; no graphical app.** In an Ubuntu 24.04 container (Docker on WSL2, no network) the engine suite passed on 17 Nov 2026: 24/24 steps, 2276/2492 tests, and 216 skipped, each with its reason (Windows-only semantics or an external CLI that is not available). A `.tar.gz` package with `devagents`, `devagents-mcp`, `key-admin`, `LICENSE`, and `NOTICE` was tested in a clean container: `--version`, `doctor`, keys in `~/.config/devagents` with 0700/0600 permissions, and MCP over stdio with 121 tools. An order with the test worker plans and dispatches, but without a real model there is no audit and delivery stays blocked ("unaudited"); **an order with a real model on Linux is not yet tested live**. Containment is partial (`posix_partial`: process group and per-process limits; without cgroup v2 delegation there is no process cap). Debian 12 is a target that has **not been measured**. No package is published. The graphical app remains Windows-only. [Linux suite](docs/evidencia/FASE0-20261110/T9-B-suite-linux-sol-4c.txt), [package](docs/evidencia/FASE0-20261110/T9-B-paquete-sol.txt), [order and MCP](docs/evidencia/FASE0-20261110/T9-B-orden-mcp-sol.txt).
 
-## Gobierno
+## Governance
 
-El gobierno de Orquestado/Colmena combina auditoría de otro fabricante, comprobaciones de citas, presupuesto, política de comandos y registro encadenado. Si no hay veredicto usable se muestra «sin auditar» (`audit_unavailable`) y se bloquea la entrega. **Directo no añade esa auditoría.** Son mecanismos con revisión de código y pruebas; su eficacia sin falsas alarmas en un caso controlado de la versión actual sigue **sin probar en vivo**. [Guía de gobierno](docs/USER-GUIDE.md).
+Governance in Orchestrated/Hive combines another vendor's audit, citation checks, budget, command policy, and a chained ledger. If no usable verdict is available, the order shows "unaudited" (`audit_unavailable`) and delivery is blocked. **Direct does not add that audit.** These mechanisms have code review and tests; their effectiveness without false alarms in a controlled case on the current version remains **not tested live**. [Governance guide](docs/USER-GUIDE.md).
 
-MCP mantiene las decisiones de permisos y gasto en la cabina; sus comandos pueden requerir una aprobación humana. No es paridad total con la interfaz. [Mapa MCP](docs/MCP-SURFACE-MAP.md).
+MCP keeps permission and spending decisions in the app; its commands may require human approval. It does not have full interface parity. [MCP map](docs/MCP-SURFACE-MAP.md).
 
-## Privacidad: qué sale del equipo
+## Privacy: what leaves your machine
 
-La cabina guarda por defecto sus datos en **`%LOCALAPPDATA%\DevAgents-Angel`**. Las claves API de DevAgents se cifran con DPAPI de Windows; las credenciales de las CLI las administra cada CLI. Estas afirmaciones proceden de revisar código, no de una auditoría de tráfico.
+The app stores its data in **`%LOCALAPPDATA%\DevAgents-Angel`** by default. DevAgents API keys are encrypted with Windows DPAPI; CLI credentials are managed by each CLI. These statements come from code review, not a traffic audit.
 
-**Local no significa que todo se procese sin red.** Según la configuración y las herramientas utilizadas:
+**Local does not mean everything runs offline.** Depending on configuration and tools used:
 
-- Los mensajes, contexto, memoria y contenido de archivos leído por el agente pueden enviarse al proveedor del modelo. En **Orquestado y Colmena intervienen varios modelos**: planificador, ejecutores y auditores, posiblemente de fabricantes distintos.
-- **Claude Code → Anthropic, Codex → OpenAI y Gemini CLI → Google**; OpenCode utiliza los proveedores/modelos configurados en esa CLI. Cada herramienta externa tiene sus propias reglas de datos y telemetría, que DevAgents no controla.
-- **`web_search`** envía consultas a Tavily o Brave Search si están configurados con clave; sin esa clave usa DuckDuckGo. **`web_fetch`** solicita las páginas públicas indicadas. El navegador integrado carga las páginas que abras tú o el agente.
-- La detección y salud de modelos consultan proveedores; las entregas, incidencias, webhooks y notificaciones contactan los servicios configurados. El actualizador consulta GitHub Releases; se puede desactivar en Ajustes. El lanzador de desarrollo descarga dependencias.
+- Messages, context, memory, and file content read by the agent may be sent to the model provider. **Orchestrated and Hive involve several models**: planner, executors, and auditors, potentially from different vendors.
+- **Claude Code → Anthropic, Codex → OpenAI, and Gemini CLI → Google**; OpenCode uses the providers/models configured in that CLI. Each external tool has its own data and telemetry rules, which DevAgents does not control.
+- **`web_search`** sends queries to Tavily or Brave Search when configured with a key; without that key it uses DuckDuckGo. **`web_fetch`** requests the specified public pages. The integrated browser loads pages opened by you or the agent.
+- Model discovery and health checks contact providers; delivery, issues, webhooks, and notifications contact configured services. The updater checks GitHub Releases and can be disabled in Settings. The development launcher downloads dependencies.
 
-No se encontró envío de sesiones a un servidor propio de DevAgents en el código revisado. Esto **no es una certificación de ausencia de tráfico**: tampoco acredita el comportamiento de WebView2 o de las CLI de terceros.
+No session upload to a DevAgents-owned server was found in the reviewed code. This **does not certify the absence of network traffic** or establish the behavior of WebView2 or third-party CLIs.
 
-## Pruebas y CI
+## Tests and CI
 
-Hay integración continua en GitHub Actions (`.github/workflows/ci.yml`, acciones fijadas por SHA de commit): en cada push y PR corre formato, secretos, compilación, tipos, interfaz, puente y pruebas rápidas; la suite completa corre cada noche. **La ejecución nocturna está en rojo desde el 21-nov-2026** (21 y 22-nov) por un fallo de una prueba de integración del perfil de Codex que solo se da en el entorno del ejecutor alojado (`external_cli_policy.test.RELOJ Codex profile integration accepts resolved local sandbox writers`; el 22-nov, 1 de 2547 pruebas; el resto pasa). No se ha excluido la prueba: desde esta versión imprime los identificadores del sandbox antes de fallar, para localizar la causa en el ejecutor alojado. La última suite completa en el equipo de desarrollo, del **23-nov-2026** y sobre el código de esta versión, terminó con **151/151 pasos, 2565/2573 pruebas aprobadas y 8 omitidas**. [Resumen de la suite](docs/evidencia/FASE1-20261121/OP-suite-20261123.txt); el historial de ejecuciones está en [GitHub Actions](https://github.com/ItlaStudent/DevAgents/actions).
+There is continuous integration on GitHub Actions (`.github/workflows/ci.yml`, actions pinned by commit SHA): every push and PR runs formatting, secrets, build, types, interface, bridge, and quick tests; the full suite runs nightly. **The nightly run has been red since 21 Nov 2026** (21 and 22 Nov) because of one integration test in the Codex profile that only fails in the hosted runner's environment (`external_cli_policy.test.RELOJ Codex profile integration accepts resolved local sandbox writers`; on 22 Nov, 1 of 2547 tests; the rest pass). The test has not been excluded: from this version on it prints the sandbox identifiers before failing, to locate the cause on the hosted runner. The latest complete suite on the development machine, dated **23 Nov 2026** and run on this version's code, finished with **151/151 steps, 2565/2573 tests passed, and 8 skipped**. [Suite summary](docs/evidencia/FASE1-20261121/OP-suite-20261123.txt); the run history is in [GitHub Actions](https://github.com/ItlaStudent/DevAgents/actions).
 
-## Limitaciones conocidas
+## Known limitations
 
-Todo lo que sigue está sin resolver hoy; ninguna de estas líneas es una función verificada:
+Everything below is still unresolved today; none of these lines is a verified feature:
 
-- No hay binarios ni instalador publicados, ni certificado de editor: la compilación es desde el código fuente y toda actualización exige aceptar «sin firma verificable».
-- La cabina gráfica es solo Windows; en Linux no hay interfaz.
-- Una orden con un modelo real en Linux no está probada en vivo; Debian 12 no está medido.
-- Mejor de N, la entrega a forjas reales, el login y la rotación reales de cuentas, las herramientas nuevas del navegador dentro de WebView2 y una actualización completa desde una versión publicada están sin probar en vivo.
-- Colmena con un fallo de auditoría deliberado y corrección, el gobierno sin falsas alarmas y la conexión MCP desde una IDE externa real están pendientes de recorrido.
-- La i18n del runtime de la CLI y de las descripciones MCP está incompleta (la ayuda de la CLI sí responde en inglés con `DEVAGENTS_LANG=en`).
-- La suite nocturna de CI está en rojo por el fallo descrito arriba.
-- Los pendientes de verificación y los límites de cada pieza están en la [tabla de capacidades](#evidencia-y-estado-de-cada-pieza); los detalles de esta revisión documental, en el [informe T10](docs/evidencia/FASE0-20261110/T10-sol-informe.txt).
+- There are no published binaries or installer, and no publisher certificate: builds are from source and every update requires accepting "no verifiable signature."
+- The graphical app is Windows-only; there is no Linux interface.
+- An order with a real model on Linux is untested live; Debian 12 has not been measured.
+- Best of N, real forge delivery, real account login and rotation, the new browser tools inside WebView2, and a complete update from a published release are untested live.
+- Hive with an intentional audit failure and correction, governance without false alarms, and MCP from a real external IDE are pending walkthroughs.
+- i18n of the CLI runtime and MCP descriptions is incomplete (the CLI help does answer in English with `DEVAGENTS_LANG=en`).
+- The nightly CI suite is red because of the failure described above.
+- Verification pending items and each piece's limits are in the [capability table](#evidence-and-status-of-each-piece); details of this documentation review are in the [T10 report](docs/evidencia/FASE0-20261110/T10-sol-informe.txt).
 
-## Evidencia y estado de cada pieza
+## Evidence and status of each piece
 
-«Probado» se refiere a la ejecución fechada que se enlaza, en el equipo de desarrollo. Una prueba automatizada o una revisión de código no equivale a un recorrido en vivo.
+"Tested" refers to the linked, dated run on the development machine. An automated test or code review is not a live walkthrough.
 
-| Pieza | Para qué sirve | Estado y evidencia |
+| Piece | Purpose | Status and evidence |
 |---|---|---|
-| **Directo** (por defecto) | Chat con un solo modelo, leer y editar el proyecto, y ejecutar herramientas. No añade la auditoría de Orquestado. | Órdenes reales documentadas; no implica que todos los proveedores estén probados. [Contraste A1, A9 y A16](docs/evidencia/FASE0-20261110/R3-anuncio-contra-codigo-20261112.txt). |
-| **Orquestado** | Planificar, repartir tareas en espacios de Git y someter la entrega a auditoría de otro fabricante y comprobaciones deterministas. | Recorridos anteriores y órdenes reales con entrega en disco (CLI, 20-nov-2026); falta el recorrido final de la versión actual con fallo deliberado. [Contraste A9 y A16](docs/evidencia/FASE0-20261110/R3-anuncio-contra-codigo-20261112.txt), [validación integral](docs/evidencia/FASE1-20261120/VALIDACION-INTEGRAL-20261120.txt). |
-| **Colmena** | Elegir varios modelos y sus papeles para construir y auditar. | Recorrido en vivo el 20-nov-2026: orden real con 4 modelos gratuitos de 2 fabricantes, entrega verificada en disco y puerta semántica superada. Falta un recorrido con fallo de auditoría y corrección. [Validación integral](docs/evidencia/FASE1-20261120/VALIDACION-INTEGRAL-20261120.txt). |
-| **Mejor de N** | Comparar soluciones de varios proveedores en espacios separados. | Construido; sin probar en vivo. [Revisión de código](docs/evidencia/FASE0-20261110/T10-sol-informe.txt). |
-| **Modo DevAgents** | El agente principal delega partes independientes a subagentes. | Evidencia de dos subtareas integradas; la delegación propia tiene un nivel. [Contraste A16–A17](docs/evidencia/FASE0-20261110/R3-anuncio-contra-codigo-20261112.txt). |
-| **API y modelos locales** | Registrar proveedores por API y conectar Ollama. | API usadas en órdenes reales; Ollama probado en vivo el 17-nov-2026. [Contraste A7 y A12](docs/evidencia/FASE0-20261110/R3-anuncio-contra-codigo-20261112.txt), [validación integral](docs/evidencia/FASE1-20261120/VALIDACION-INTEGRAL-20261120.txt). |
-| **CLI externas** | Usar Claude Code, Codex, Gemini CLI u OpenCode con su configuración. | Matriz real: 9 combinaciones de permisos con Claude Code, Codex y OpenCode; Gemini CLI sin orden real comprobada. [Salida de la matriz](docs/evidencia/FASE0-20261110/T2-matriz/matriz-1.log). |
-| **Cuentas y reglas del proyecto** | Cuentas aisladas, rotación por cuota y reglas por proyecto. | Construidas y probadas con dobles; login y rotación reales sin probar en vivo. [Informe T7](docs/evidencia/FASE0-20261110/T7-informe-20261113.txt). |
-| **MCP y CLI nativos** | `devagents-mcp.exe` por stdio; `devagents.exe` alias de `devagents-core.exe`. MCP expone 117 herramientas; la CLI tiene ayuda en inglés con `DEVAGENTS_LANG=en`. | Protocolo y herramientas comprobados por pruebas y cliente stdio; sin probar en vivo desde una IDE externa real. [Superficie y límites](docs/MCP-SURFACE-MAP.md), [prueba stdio](docs/evidencia/FASE0-20261110/QA-B-mcp-real.txt). |
-| **Navegador del agente** | 15 herramientas para inspeccionar e interactuar con páginas. | Pruebas del host y de Chromium; falta el recorrido con orden real dentro de WebView2. [Informe T6](docs/evidencia/FASE0-20261110/T6-informe-20261113.txt). |
-| **Grafo de la orden** | Tareas, auditorías, grupos paralelos, memoria y replanificación con eventos del motor. | Eventos y renderizado probados; la captura T8 es sintética. [Informe](docs/evidencia/FASE0-20261110/T8-eventos-y-grafo.txt), [captura sintética](docs/evidencia/FASE0-20261110/T8-grafo-sintetico.png). |
-| **Paquete y diagnóstico** | Paquete instalable en el equipo de desarrollo y comando `doctor`. | Instalación y prueba de humo en el equipo de desarrollo; falta máquina limpia y publicación. [Informe T4](docs/evidencia/FASE0-20261110/T4-informe-20261113.txt). |
-| **Actualizador** | Avisar de versiones y aplicar al cerrar, con consentimiento. | Piezas probadas; sin actualización completa en vivo. No hay certificado de editor: toda actualización exige aceptar «sin firma verificable». [Informe T5](docs/evidencia/FASE0-20261110/T5-informe-20261113.txt). |
-| **Entrega a una forja** | Preparar rama, commit y pull request tras aprobación. | Construido; sin probar en vivo contra servicios reales. [Revisión de código](docs/evidencia/FASE0-20261110/T10-sol-informe.txt). |
+| **Direct** (default) | Chat with one model, read and edit the project, and run tools. Does not add Orchestrated mode's audit. | Real orders are documented; this does not mean every provider was tested. [Review A1, A9 and A16](docs/evidencia/FASE0-20261110/R3-anuncio-contra-codigo-20261112.txt). |
+| **Orchestrated** | Plan, distribute tasks in Git spaces, and subject delivery to another vendor's audit and deterministic checks. | Earlier walkthroughs exist and real orders delivered files to disk (CLI, 20 Nov 2026); the final current-version walkthrough with an intentional failure is pending. [Review A9 and A16](docs/evidencia/FASE0-20261110/R3-anuncio-contra-codigo-20261112.txt). |
+| **Hive** | Choose several models and their roles to build and audit. | Live walkthrough on 20 Nov 2026: a real order with 4 free models from 2 vendors, file delivery verified on disk, and the semantic gate passed. An audit-failure-and-correction run is still pending. [Integral validation](docs/evidencia/FASE1-20261120/VALIDACION-INTEGRAL-20261120.txt). |
+| **Best of N** | Compare solutions from several providers in separate spaces. | Built; not tested live. [Code review](docs/evidencia/FASE0-20261110/T10-sol-informe.txt). |
+| **DevAgents mode** | The main agent delegates independent parts to subagents. | Evidence records two integrated subtasks; built-in delegation has one level. [Review A16–A17](docs/evidencia/FASE0-20261110/R3-anuncio-contra-codigo-20261112.txt). |
+| **APIs and local models** | Register API providers and connect Ollama. | APIs used in real orders; Ollama tested live on 17 Nov 2026. [Review A7 and A12](docs/evidencia/FASE0-20261110/R3-anuncio-contra-codigo-20261112.txt). |
+| **External CLIs** | Use Claude Code, Codex, Gemini CLI, or OpenCode with their configuration. | Real matrix: 9 permission combinations with Claude Code, Codex, and OpenCode; Gemini CLI lacks a verified real order. [Matrix output](docs/evidencia/FASE0-20261110/T2-matriz/matriz-1.log). |
+| **Accounts and project rules** | Isolated accounts, quota rotation, and per-project rules. | Built and tested with doubles; real login and rotation not tested live. [T7 report](docs/evidencia/FASE0-20261110/T7-informe-20261113.txt). |
+| **Native MCP and CLI** | `devagents-mcp.exe` over stdio; `devagents.exe` aliases `devagents-core.exe`. MCP exposes 117 tools; the CLI help answers in English with `DEVAGENTS_LANG=en`. | Protocol and tools checked through tests and a stdio client; not tested live from a real external IDE. [Surface and limits](docs/MCP-SURFACE-MAP.md), [stdio test](docs/evidencia/FASE0-20261110/QA-B-mcp-real.txt). |
+| **Agent browser** | 15 tools to inspect and interact with pages. | Host and Chromium tests; the walkthrough with a real order inside WebView2 is pending. [T6 report](docs/evidencia/FASE0-20261110/T6-informe-20261113.txt). |
+| **Order graph** | Tasks, audits, parallel groups, memory, and replanning using engine events. | Events and rendering tested; the T8 screenshot is synthetic. [Report](docs/evidencia/FASE0-20261110/T8-eventos-y-grafo.txt), [synthetic screenshot](docs/evidencia/FASE0-20261110/T8-grafo-sintetico.png). |
+| **Package and diagnostics** | Installable package on the development machine and `doctor` command. | Installation and smoke test on the development machine; clean machine and publication pending. [T4 report](docs/evidencia/FASE0-20261110/T4-informe-20261113.txt). |
+| **Updater** | Notify about releases and apply on exit, with consent. | Components tested; no live complete update. There is no publisher certificate: every update requires accepting "no verifiable signature." [T5 report](docs/evidencia/FASE0-20261110/T5-informe-20261113.txt). |
+| **Forge delivery** | Prepare a branch, commit, and pull request after approval. | Built; not tested live against real services. [Code review](docs/evidencia/FASE0-20261110/T10-sol-informe.txt). |
 
-## Licencia, contribuir y apoyar
+## License, contributing and support
 
-[Apache 2.0](LICENSE). Componentes de terceros: [NOTICE](NOTICE). Nombres y logotipos: [TRADEMARKS.md](TRADEMARKS.md).
+[Apache 2.0](LICENSE). Third-party components: [NOTICE](NOTICE). Names and logos: [TRADEMARKS.md](TRADEMARKS.md).
 
-Para contribuir, consulta [CONTRIBUTING.md](CONTRIBUTING.md) (firma DCO de commits) y [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md). Comunica vulnerabilidades en privado según [SECURITY.md](SECURITY.md).
+To contribute, see [CONTRIBUTING.md](CONTRIBUTING.md) (DCO commit sign-off) and [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md). Report vulnerabilities privately as described in [SECURITY.md](SECURITY.md).
 
-Puedes apoyar voluntariamente en **[Ko-fi](https://ko-fi.com/itlastudent)**, pagando lo que quieras (sugerido: 5 USD). La propuesta de edición fundador es para los primeros 10 000 apoyos; no desbloquea funciones. DevAgents se plantea gratuito, sin muro de pago; los servicios de modelos pueden cobrar por su uso. [Texto de apoyo](docs/evidencia/FASE-X/PUB-005/textos-kofi-y-pagina-20261110.txt).
+You can provide voluntary support on **[Ko-fi](https://ko-fi.com/itlastudent)**, paying what you want (suggested: USD 5). The founder edition proposal is for the first 10,000 supporters; it unlocks no features. DevAgents is intended to remain free, without a paywall; model services may charge for usage. [Support text](docs/evidencia/FASE-X/PUB-005/textos-kofi-y-pagina-20261110.txt).

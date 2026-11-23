@@ -163,7 +163,7 @@ async function run() {
       assert(await evaluate("document.querySelector('#project-name').textContent===document.querySelector('.rc-env__name').textContent&&document.querySelector('#project-name').textContent==='Segundo <proyecto>'&&!document.querySelector('#project-name script')"));
     });
     await section('2 campana incluye cola inicial, clic llega a Monitor y resuelve',async()=>{
-      assert.equal(await evaluate("document.querySelector('#attention-count').textContent"),'1');
+      assert.equal(await evaluate("document.querySelector('#attention-count').dataset.count"),'1');
       await click('#btn-attention');
       await capture('fixture-2-pendientes');
       assert(await evaluate("document.querySelector('#attention-list').innerText.includes('CAB031 aprobar script')"));
@@ -206,15 +206,15 @@ async function run() {
       assert.equal(await evaluate("document.querySelector('#attention-count').hidden"),true);
       await evaluate(`window.fixtureApprovals=[null,{id:-1},{approval_id:311,description:'<script>CAB031</script>'},{id:311,description:'<script>CAB031</script>'}];Promise.all(window.fixtureIntervals.filter(i=>i.fn.name==="pollAttention").map(i=>i.fn()))`);await pause();
       await click('#btn-attention');
-      assert.equal(await evaluate("document.querySelector('#attention-count').textContent"),'1','cola deduplicada y solo ids válidos');
+      assert.equal(await evaluate("document.querySelector('#attention-count').dataset.count"),'1','cola deduplicada y solo ids válidos');
       assert(await evaluate("document.querySelector('#attention-list').textContent.includes('Solicitud #311')&&!document.querySelector('#attention-list script')&&!document.querySelector('#attention-list').textContent.includes('Orden #0')"));
       assert.equal(await evaluate("document.querySelector('#attention-read-all').disabled"),true,'solo cola pendiente: no ofrecer marcar leído sin efecto');
       assert(await evaluate("document.querySelector('#btn-attention').getAttribute('aria-label').includes('aprobaciones pendientes')"));
       await click('#attention-read-all');
-      assert.equal(await evaluate("document.querySelector('#attention-count').textContent"),'1','leer no resuelve una solicitud');
+      assert.equal(await evaluate("document.querySelector('#attention-count').dataset.count"),'1','leer no resuelve una solicitud');
       await evaluate('window.fixtureApprovalError=true;Promise.all(window.fixtureIntervals.filter(i=>i.fn.name==="pollAttention").map(i=>i.fn()))');await pause();
       assert(await evaluate("document.querySelector('#attention-list [role=alert]').textContent.includes('CAB031 cola inaccesible')"),'fallo de cola visible');
-      assert.equal(await evaluate("document.querySelector('#attention-count').textContent"),'1','error no finge cola vacía');
+      assert.equal(await evaluate("document.querySelector('#attention-count').dataset.count"),'1','error no finge cola vacía');
       await evaluate('window.fixtureApprovalError=false;window.fixtureApprovals=[];Promise.all(window.fixtureIntervals.filter(i=>i.fn.name==="pollAttention").map(i=>i.fn()))');await pause();
       assert.equal(await evaluate("document.querySelector('#attention-count').hidden"),true);
       await click('#btn-attention');

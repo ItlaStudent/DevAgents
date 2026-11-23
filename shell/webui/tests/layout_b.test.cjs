@@ -66,7 +66,7 @@ module.exports = async function layoutB() {
       }
     }
     const ts = require('../node_modules/typescript');
-    const files = { layout: 'src/layout/layout.ts', icons: 'src/design/icons.ts', style: 'src/design/stylesheet.ts', tokens: 'src/design/tokens.ts', html: 'src/design/html.ts', router: 'src/app/view_router.ts', sg: 'src/session_groups.ts', sl: 'src/design/status_labels.ts', en: 'src/i18n/en.ts', i18n: 'src/i18n/i18n.ts' };
+    const files = { cmenu: 'src/components/customize_menu.ts', layout: 'src/layout/layout.ts', icons: 'src/design/icons.ts', style: 'src/design/stylesheet.ts', tokens: 'src/design/tokens.ts', html: 'src/design/html.ts', router: 'src/app/view_router.ts', sg: 'src/session_groups.ts', sl: 'src/design/status_labels.ts', en: 'src/i18n/en.ts', i18n: 'src/i18n/i18n.ts' };
     const sources = Object.fromEntries(Object.entries(files).map(([name, file]) => {
       const input = fs.readFileSync(path.join(__dirname, '..', file), 'utf8');
       const out = ts.transpileModule(input, { reportDiagnostics: true, compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2020 } });
@@ -115,6 +115,9 @@ module.exports = async function layoutB() {
       window.initPanelToggles();
       router.bindLayout();
       window.router=router;
+      // 23-nov: «Personalización» del pie, cableada como en main.ts.
+      window.customizeMenu=new (load('cmenu').CustomizeMenu)(v=>router.show(v));
+      for (const id of ['act-custom','sb-foot-custom']) document.getElementById(id)?.addEventListener('click',e=>window.customizeMenu.show(e.currentTarget));
     })()`);
 
 
@@ -166,8 +169,10 @@ module.exports = async function layoutB() {
         arbol: vis('sb-tree-refresh'), spNew: !!document.getElementById('sb-spaces-new'), mcpDot: vis('sb-mcp-dot'), mcpOk: document.getElementById('sb-mcp-dot')?.classList.contains('is-ok'), monitor: vis('sb-monitor-refresh'),
         busqueda: document.getElementById('sb-tools-search').children.length, incidencias: document.getElementById('sb-tools-issues').children.length };
     })()`);
-    assert.deepEqual(tools, { archivo: true, plegar: true, nueva: false, refreshSes: false, arbol: true, spNew: false, mcpDot: true, mcpOk: true, monitor: true, busqueda: 0, incidencias: 0 },
-      'Sesiones: Archivo y Plegar (sin + ni Actualizar); Archivos: Actualizar árbol; sin Spaces; MCP: punto; Monitor: Actualizar');
+    // 23-nov: MCP y Monitor ya no se pintan bajo Archivos (se entra por
+    // «Personalización» del pie): sus botones existen pero no se ven aquí.
+    assert.deepEqual(tools, { archivo: true, plegar: true, nueva: false, refreshSes: false, arbol: true, spNew: false, mcpDot: false, mcpOk: true, monitor: false, busqueda: 0, incidencias: 0 },
+      'Sesiones: Archivo y Plegar (sin + ni Actualizar); Archivos: Actualizar árbol; sin Spaces; MCP y Monitor fuera del panel');
     assert.equal(s.collapseIn, 'titlebar-sidebar-slot', 'El botón de la barra lateral vive arriba a la izquierda (como Claude)');
 
     // (c) Sesiones va aparte: abrir Archivos no la cierra ni cambia el panel central.
@@ -184,16 +189,16 @@ module.exports = async function layoutB() {
     assert.equal(await evaluate('document.activeElement && document.activeElement.id'), 'sb-sec-agent', 'El foco sigue en la cabecera pulsada');
     await click('sb-sec-agent'); await settle();
 
-    // (d) Enlace «Abrir el Monitor»: resumen en la sección, detalle en el centro.
-    await click('sb-sec-monitor'); await settle();
+    // (d) 23-nov: Monitor se abre desde «Personalización» del pie: su resumen
+    // en la sección (la única de las de abajo abierta) y el detalle en el centro.
+    await click('sb-foot-custom'); await settle();
+    await evaluate(`document.querySelector('#customize-menu [data-customize-view="monitor"]').id='cm-monitor-d'`);
+    await click('cm-monitor-d'); await settle();
     s = await st();
+    assert.equal(s.current, 'monitor', 'Elegir Monitor lleva el Monitor al centro');
     assert.deepEqual(s.open, ['agent', 'monitor'], '9-nov: de las de abajo solo una abierta; abrir Monitor cierra Archivos');
     assert.equal(s.expanded['sb-sec-explorer'], 'false', 'Archivos queda plegada');
     assert.equal(await evaluate("document.querySelector('#sb-body-monitor .sb-sec__content').innerText.includes('612')"), true, 'Monitor pinta su resumen');
-    await evaluate("document.querySelector('#sb-body-monitor [data-sec-open]').click()"); await settle();
-    s = await st();
-    assert.equal(s.current, 'monitor', '«Abrir el Monitor» lleva el Monitor al centro');
-    assert.deepEqual(s.open, ['agent', 'monitor'], 'y deja las secciones como estaban');
     await evaluate("window.router.show('agent')"); await settle();
 
     // (e) Sesiones como la maqueta: un campo de búsqueda con la categoría dentro, grupos plegables y puntos de estado.
@@ -269,7 +274,7 @@ module.exports = async function layoutB() {
     await mover(900, 400);
     // Sesiones arriba ocupando el alto; las demás secciones abajo (petición del propietario).
     const pila = await evaluate(`(() => { const sec=v=>document.querySelector('.sb-sec[data-view="'+v+'"]').getBoundingClientRect();
-      const foot=document.getElementById('sidebar-foot').getBoundingClientRect(); const m=sec('monitor');
+      const foot=document.getElementById('sidebar-foot').getBoundingClientRect(); const m=sec('explorer'); // 23-nov: la última visible es Archivos (Monitor va por Personalización)
       return { agentTop: Math.round(sec('agent').top), monitorBottom: Math.round(m.bottom), footTop: Math.round(foot.top) }; })()`);
     assert.ok(pila.footTop - pila.monitorBottom <= 12, `Las secciones de abajo quedan pegadas al pie (${JSON.stringify(pila)})`);
     await evaluate("window.router.show('search')"); await settle();
@@ -287,6 +292,12 @@ module.exports = async function layoutB() {
     assert.equal(await evaluate("!!document.querySelector('#sidebar-body #search-input')"), true, 'En A la barra lateral de la vista activa se pinta sin pulsar nada');
     await evaluate("window.router.show('agent')"); await settle();
     assert.equal(await evaluate("document.getElementById('sidebar-body').innerText.includes('Reloj analógico')"), true, 'En A las sesiones se pintan en la barra lateral');
+    // 23-nov: en A la franja ofrece «Personalización» encima de Ayuda y Configuración, y abre su recuadro.
+    const franjaA = await evaluate(`Object.fromEntries(['act-custom','act-help','act-settings'].map(id=>[id,Math.round(document.getElementById(id).getBoundingClientRect().top)]))`);
+    assert.ok(franjaA['act-custom'] > 0 && franjaA['act-custom'] < franjaA['act-help'] && franjaA['act-help'] < franjaA['act-settings'], 'Franja A: Personalización, Ayuda, Configuración: ' + JSON.stringify(franjaA));
+    await click('act-custom'); await settle();
+    assert.equal(await evaluate(`!document.getElementById('customize-menu').hidden`), true, 'En A el icono abre el recuadro');
+    await click('act-custom'); await settle();
 
     // (i) C se aplica como B con la marca del Centro de mando; un valor
     // guardado desconocido se lee como B. Se vuelve a A para seguir.
@@ -343,52 +354,58 @@ module.exports = async function layoutB() {
       document.removeEventListener('devagents:view-changed', f); return v; })()`);
     assert.deepEqual(anuncios.slice(-2), ['explorer', 'agent'], 'Volver al chat tras abrir un archivo anuncia «agent» (las ventanas de la derecha reaparecen)');
 
-    // (o) U1 (22-nov): «Personalización» agrupa Búsqueda, Conectores MCP,
-    // Incidencias y Monitor en B; plegable por clic y teclado, estado
-    // guardado en devagents.sections.v1 y migración del valor viejo.
-    const grp = await evaluate(`(() => {
+    // (o) 23-nov (corrige U1): «Personalización» es un botón del pie, encima
+    // de Configuración y Ayuda, que abre un recuadro con Búsqueda, Conectores
+    // MCP, Incidencias y Monitor. El grupo ya no ocupa el panel bajo Archivos:
+    // solo se ve la sección de la vista elegida mientras es la actual.
+    await evaluate(`window.router.show('agent')`); await settle();
+    const pie = await evaluate(`(() => {
+      const foot=[...document.querySelectorAll('#sidebar-foot .sidebar__foot-item')].map(b=>b.id);
       const g=document.querySelector('.sb-group[data-group="custom"]');
-      const body=document.getElementById('sb-grp-body-custom');
-      return {
-        existe: !!g && !!body,
-        etiqueta: g?.querySelector('.sb-group__toggle .sb-sec__label')?.textContent ?? '',
-        hijas: Array.from(body?.querySelectorAll('.sb-sec') ?? []).map(s=>s.dataset.view),
-        ids: ['sb-body-search','sb-body-mcp','sb-body-issues','sb-body-monitor'].every(id=>!!document.getElementById(id)),
-        expandido: document.getElementById('sb-grp-custom')?.getAttribute('aria-expanded'),
-      };
+      return { foot, grupoVisible: !!g && getComputedStyle(g).display!=='none',
+        bajoArchivos: [...document.querySelectorAll('#sidebar-sections > *')].filter(e=>getComputedStyle(e).display!=='none').map(e=>e.dataset.view||e.dataset.group) };
     })()`);
-    assert.equal(grp.existe, true, 'Existe el grupo Personalización con su cuerpo');
-    assert.equal(grp.etiqueta, 'Personalización');
-    assert.deepEqual(grp.hijas, ['search','mcp','issues','monitor'], 'Las cuatro vistas dentro del grupo, en orden');
-    assert.equal(grp.ids, true, 'Los #sb-body-* de las hijas se conservan');
-    assert.equal(grp.expandido, 'true', 'El grupo nace desplegado (nada de lo abierto queda escondido)');
-    // Plegar por clic real: las hijas conservan su propio estado.
-    await click('sb-grp-custom'); await settle();
-    let g1 = await evaluate(`(() => ({ bodyHidden: document.getElementById('sb-grp-body-custom').hidden,
-      aria: document.getElementById('sb-grp-custom').getAttribute('aria-expanded'),
-      hijaMonitorHidden: document.getElementById('sb-body-monitor').hidden }))()`);
-    assert.equal(g1.bodyHidden, true, 'El clic pliega el grupo entero');
-    assert.equal(g1.aria, 'false');
-    assert.equal(g1.hijaMonitorHidden, false, 'La hija conserva su estado (sigue «abierta» dentro)');
-    const guardado = JSON.parse(await evaluate(`localStorage.getItem('devagents.sections.v1')`));
-    assert.equal(guardado.v, 2);
-    assert.equal(guardado.groups.custom, false, 'El estado del grupo se guarda en la misma clave');
-    assert.ok(Array.isArray(guardado.secs), 'Las secciones abiertas siguen en secs');
-    // Recarga simulada: se olvida el estado en memoria y se relee del storage.
-    await evaluate(`(() => { window.router.openSecs=null; window.router.groupOpen=new Map(); window.router.renderSections(true); })()`); await settle();
-    assert.equal(await evaluate(`document.getElementById('sb-grp-body-custom').hidden`), true, 'Tras recargar el grupo sigue plegado');
-    // Desplegar por teclado (Enter sobre el botón enfocado).
-    await evaluate(`document.getElementById('sb-grp-custom').focus()`);
-    await send('Input.dispatchKeyEvent', { type: 'keyDown', key: 'Enter', code: 'Enter', windowsVirtualKeyCode: 13, text: '\r' });
-    await send('Input.dispatchKeyEvent', { type: 'keyUp', key: 'Enter', code: 'Enter', windowsVirtualKeyCode: 13 });
+    assert.deepEqual(pie.foot, ['sb-foot-custom','sb-foot-settings','sb-foot-help'], 'Personalización va encima de Configuración y Ayuda');
+    assert.equal(pie.grupoVisible, false, 'El grupo no se pinta bajo Archivos');
+    assert.deepEqual(pie.bajoArchivos, ['agent','explorer'], 'En el panel solo quedan Sesiones y Archivos');
+    await click('sb-foot-custom'); await settle();
+    const menu = await evaluate(`(() => { const m=document.getElementById('customize-menu'); const r=m.getBoundingClientRect(); const a=document.getElementById('sb-foot-custom').getBoundingClientRect();
+      return { abierto: !m.hidden && r.width>0, items: [...m.querySelectorAll('[data-customize-view]')].map(b=>b.dataset.customizeView),
+        junto: r.left >= a.right - 1 && r.bottom <= a.bottom + 1, expanded: document.getElementById('sb-foot-custom').getAttribute('aria-expanded') }; })()`);
+    assert.equal(menu.abierto, true, 'El clic abre el recuadro');
+    assert.deepEqual(menu.items, ['search','mcp','issues','monitor'], 'Las cuatro vistas, en orden');
+    assert.equal(menu.junto, true, 'El recuadro sale junto al botón, como la ayuda');
+    assert.equal(menu.expanded, 'true');
+    await click('sb-foot-custom'); await settle();
+    assert.equal(await evaluate(`document.getElementById('customize-menu').hidden`), true, 'Un segundo clic en el botón lo cierra');
+    await click('sb-foot-custom'); await settle();
+    await send('Input.dispatchKeyEvent', { type: 'keyDown', key: 'Escape', code: 'Escape', windowsVirtualKeyCode: 27 });
+    await send('Input.dispatchKeyEvent', { type: 'keyUp', key: 'Escape', code: 'Escape', windowsVirtualKeyCode: 27 });
     await settle();
-    assert.equal(await evaluate(`document.getElementById('sb-grp-body-custom').hidden`), false, 'Enter despliega el grupo');
-    // Una hija dentro de un grupo plegado se abre igualmente (el grupo se abre).
-    await click('sb-grp-custom'); await settle();
-    await evaluate(`window.router.openSection('monitor')`); await settle();
-    assert.equal(await evaluate(`document.getElementById('sb-grp-body-custom').hidden`), false, 'Abrir una hija despliega su grupo');
-    assert.equal(await evaluate(`!document.getElementById('sb-body-monitor').hidden`), true, 'y la hija queda visible');
-    // Migración: el array viejo se lee y el grupo nace desplegado.
+    assert.equal(await evaluate(`document.getElementById('customize-menu').hidden`), true, 'Escape lo cierra');
+    // Elegir Monitor: se cierra, la vista cambia y solo su sección aparece.
+    await click('sb-foot-custom'); await settle();
+    await evaluate(`document.querySelector('#customize-menu [data-customize-view="monitor"]').id='cm-monitor'`);
+    await click('cm-monitor'); await settle();
+    const elegido = await evaluate(`(() => { const g=document.querySelector('.sb-group[data-group="custom"]');
+      return { cerrado: document.getElementById('customize-menu').hidden, vista: window.router.getCurrent(),
+        grupo: getComputedStyle(g).display!=='none', cabecera: getComputedStyle(g.querySelector('.sb-group__head')).display,
+        hijas: [...g.querySelectorAll('.sb-sec')].filter(s=>getComputedStyle(s).display!=='none').map(s=>s.dataset.view),
+        monitorAbierto: !document.getElementById('sb-body-monitor').hidden }; })()`);
+    assert.equal(elegido.cerrado, true, 'Elegir cierra el recuadro');
+    assert.equal(elegido.vista, 'monitor', 'y abre la vista elegida');
+    assert.equal(elegido.grupo, true); assert.equal(elegido.cabecera, 'none', 'sin la cabecera del grupo');
+    assert.deepEqual(elegido.hijas, ['monitor'], 'Solo la sección elegida, no las cuatro');
+    assert.equal(elegido.monitorAbierto, true);
+    await evaluate(`window.router.show('agent')`); await settle();
+    assert.equal(await evaluate(`getComputedStyle(document.querySelector('.sb-group[data-group="custom"]')).display`), 'none', 'Al volver a Sesiones desaparece');
+    // La franja de iconos también lo ofrece, encima de Ayuda y Configuración.
+    const franja = await evaluate(`[...document.querySelectorAll('#activity-bar .activity-bar__item')].filter(b=>b.getBoundingClientRect().height>0).map(b=>({id:b.id,y:Math.round(b.getBoundingClientRect().top)})).filter(b=>['act-custom','act-help','act-settings'].includes(b.id))`);
+    if (franja.length === 3) {
+      const y = Object.fromEntries(franja.map(b => [b.id, b.y]));
+      assert.ok(y['act-custom'] < y['act-help'] && y['act-custom'] < y['act-settings'], 'En la franja va encima de Ayuda y Configuración: ' + JSON.stringify(y));
+    }
+    // Migración del formato viejo de secciones (sigue vigente).
     const mig = await evaluate(`(() => {
       localStorage.setItem('devagents.sections.v1', JSON.stringify(['agent','monitor']));
       const r=Object.create(Object.getPrototypeOf(window.router)); Object.assign(r, window.router);
@@ -397,13 +414,13 @@ module.exports = async function layoutB() {
       return { secs: Array.from(secs), custom: r.groupOpen.get('custom') };
     })()`);
     assert.deepEqual(mig.secs.sort(), ['agent','monitor'], 'El formato viejo migra conservando lo abierto');
-    assert.equal(mig.custom, true, 'y el grupo nace desplegado para no esconderlo');
+    assert.equal(mig.custom, true);
     await evaluate(`localStorage.removeItem('devagents.sections.v1')`);
-    // En inglés el grupo se llama «Customizations» (traductor en vivo, F3).
+    // En inglés el botón y el recuadro dicen «Customizations» (traductor en vivo, F3).
     await evaluate(`window.i18n.setLang('en')`); await settle();
-    assert.equal(await evaluate(`document.querySelector('.sb-group__toggle .sb-sec__label').textContent`), 'Customizations', 'En inglés el grupo dice Customizations');
+    assert.equal(await evaluate(`document.querySelector('#sb-foot-custom span').textContent`), 'Customizations', 'En inglés dice Customizations');
     await evaluate(`window.i18n.setLang('es')`); await settle();
-    assert.equal(await evaluate(`document.querySelector('.sb-group__toggle .sb-sec__label').textContent`), 'Personalización', 'Y vuelve a Personalización en español');
+    assert.equal(await evaluate(`document.querySelector('#sb-foot-custom span').textContent`), 'Personalización', 'Y vuelve a Personalización en español');
 
     console.log('PASS CK-PUB-006c/e: B sin franja de iconos; botón arriba a la izquierda con vista flotante, fijar con clic y Ctrl+B; Sesiones arriba y el resto abajo; secciones independientes con sus botones; A elegible; C aplica la Unificada con el Centro de mando.');
   } finally {

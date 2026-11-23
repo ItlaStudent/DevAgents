@@ -52,6 +52,10 @@ module.exports = async function rightCardsUi() {
   }
   const settle = () => evaluate('new Promise(resolve => setTimeout(resolve, 60))');
   async function clickSelector(selector) {
+    // 23-nov: los avisos pasajeros viven ahora sobre la columna de actividad
+    // (dock_zone.ts); esta prueba es del modal de git, no de los avisos, así
+    // que se retiran antes del clic para que no tapen el botón.
+    await evaluate(`document.getElementById('beats-notices')?.replaceChildren()`);
     const present = await evaluate(`(() => {const el=document.querySelector(${JSON.stringify(selector)});if(!el)return false;el.scrollIntoView({block:'center'});return true;})()`);
     assert(present, 'elemento presente para el clic: ' + selector);
     await settle();

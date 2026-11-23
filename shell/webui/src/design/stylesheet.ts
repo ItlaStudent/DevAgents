@@ -705,6 +705,27 @@ html[data-layout='B'] .sidebar > .sidebar__body { display: none; }
    y la sección abierta calcula su propio tope: ciclo que deja hueco muerto.
    Tope equivalente en vh, como el resto de la hoja. */
 html[data-layout='B'] .sb-grp__body .sb-sec.is-open { max-height: 48vh; }
+/* 23-nov (corrige U1): el grupo no se pinta bajo Archivos; se entra por el
+   botón «Personalización» del pie. Solo se ve la sección de la vista actual. */
+html[data-layout='B'] .sb-group:not(.has-current) { display: none; }
+html[data-layout='B'] .sb-group__head { display: none; }
+html[data-layout='B'] .sb-grp__body { padding: 0; border-left: 0; margin-left: 0; }
+html[data-layout='B'] .sb-grp__body .sb-sec:not(.is-current) { display: none; }
+.customize-menu {
+  position: fixed; z-index: 8000; min-width: 240px; padding: 6px;
+  display: flex; flex-direction: column; gap: 2px;
+  background: var(--surface-1); border: 1px solid var(--border-strong, var(--border)); border-radius: 8px;
+  box-shadow: 0 4px 20px rgba(0, 0, 0, 0.5);
+}
+.customize-menu[hidden] { display: none; }
+.customize-menu__title { padding: 4px 8px 6px; font-size: 11px; font-weight: 650; letter-spacing: .04em; text-transform: uppercase; color: var(--fg-subtle); }
+.customize-menu__item {
+  display: flex; align-items: center; gap: 8px; height: 30px; padding: 0 10px;
+  border: 0; border-radius: 6px; background: transparent; color: var(--fg-muted);
+  font: inherit; font-size: 12.5px; text-align: left; cursor: pointer;
+}
+.customize-menu__item:hover, .customize-menu__item:focus-visible { background: var(--surface-2); color: var(--fg); outline: none; }
+.customize-menu__ico { display: inline-flex; color: var(--fg-subtle); }
 
 /* 9-nov: vista central «Spaces y sesiones» (Spaces sale del panel izquierdo). */
 .catalog-view { display: flex; flex-direction: column; gap: 18px; max-width: 980px; margin: 0 auto; padding: 22px 24px 28px; color: var(--fg); }
@@ -737,7 +758,8 @@ html[data-layout='B'] .sidebar__foot {
 /* Orden de la franja en B, el de la maqueta: Monitor al final de las vistas;
    abajo Configuracion, Ayuda y (plegada) Desplegar panel. */
 html[data-layout='B'] #act-monitor { order: 1; }
-html[data-layout='B'] #act-settings { order: 2; margin-top: auto; }
+html[data-layout='B'] #act-custom { order: 2; margin-top: auto; }
+html[data-layout='B'] #act-settings { order: 2; margin-top: 0; }
 html[data-layout='B'] #act-help { order: 3; margin-top: 0; }
 html[data-layout='B'] #act-expand { order: 4; }
 /* En B «Nueva conversacion» ya esta en la barra de pestanas: un solo sitio. */
@@ -1676,6 +1698,12 @@ html[data-view='settings'] #tab-bar { display: none; }
 .composer-queue__text { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--fg); }
 .composer-queue__x { flex: 0 0 auto; border: 0; background: transparent; color: var(--fg-muted); cursor: pointer; font-size: 14px; line-height: 1; padding: 0 2px; }
 .composer-queue__x:hover { color: var(--fg); }
+.composer-queue__pause {
+  display: flex; align-items: center; gap: 8px; padding: 6px 8px;
+  border: 1px solid var(--warning, var(--border-strong)); border-radius: var(--radius-sm, 6px);
+  background: var(--surface-2); font-size: 12px; color: var(--fg);
+}
+.composer-queue__pause span { flex: 1 1 auto; }
 /* Compositor: botones Modos y Modelo como pastillas (maqueta .chip.cbtn) y
    chips de modo en tono ambar (maqueta .chip.mode). */
 .composer-pick {
@@ -2150,6 +2178,11 @@ html[data-bp~='620'] #mission-composer { width: 100%; }
   font-size: 9px; font-weight: 700; line-height: 14px; text-align: center;
 }
 .attn-badge[hidden], .attn-tray[hidden] { display: none; }
+/* U18: «Ocultar número» — solo el círculo naranja, sin dígitos. */
+.attn-badge--dot {
+  min-width: 10px; width: 10px; height: 10px; padding: 0; border-radius: 50%;
+  background: var(--warning, var(--highlight)); top: 3px; right: -2px;
+}
 .attn-tray {
   position: fixed; top: 38px; right: 8px; z-index: 9100; width: 340px; max-height: 70vh;
   display: flex; flex-direction: column;
@@ -2172,9 +2205,14 @@ html[data-bp~='620'] #mission-composer { width: 100%; }
 .attn-item[data-read="false"] .attn-item__what { font-weight: 650; }
 .attn-item__sub { font-size: 11px; color: var(--fg-muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .attn-item:focus-visible, .attn-toast__open:focus-visible, .attn-toast__close:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
-.attn-toasts { position: fixed; right: calc(var(--browser-w, 0px) + 16px); bottom: 92px; z-index: 9000; display: flex; flex-direction: column; gap: 8px; align-items: flex-end; pointer-events: none; }
+/* 23-nov (decisión de producto, corrige U17): los avisos viven a la DERECHA,
+   dentro del hueco de la columna de actividad, nunca sobre el chat ni el
+   compositor; con el navegador abierto, a la izquierda de su página nativa.
+   --da-dock-right y --da-dock-w las mide dock_zone.ts sobre #right-cards-host;
+   sin esa columna (otras vistas) quedan junto al borde derecho o al navegador. */
+.attn-toasts { position: fixed; right: var(--da-dock-right, calc(var(--browser-w, 0px) + 16px)); bottom: 68px; z-index: 9000; display: flex; flex-direction: column; gap: 8px; align-items: flex-end; pointer-events: none; width: min(var(--da-dock-w, 300px), 44vw); }
 .attn-toast {
-  pointer-events: auto; display: flex; align-items: flex-start; gap: 4px; max-width: 380px;
+  pointer-events: auto; display: flex; align-items: flex-start; gap: 4px; max-width: 100%;
   background: var(--bg-elevated, var(--bg-panel)); color: var(--fg);
   border: 1px solid var(--border); border-left: 3px solid var(--accent); border-radius: 8px;
   box-shadow: 0 6px 20px rgba(0, 0, 0, 0.35); font-size: 12px;

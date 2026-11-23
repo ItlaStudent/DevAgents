@@ -80,6 +80,10 @@ const MAX_ITEMS = 50;
 interface Persisted {
   items: AttentionItem[];
   native: boolean;
+  /** U18: «Ocultar número» — solo el círculo, sin dígitos. */
+  hideCount?: boolean;
+  /** U18: «Silenciar avisos» — sin número ni círculo; la bandeja sigue lista. */
+  silenced?: boolean;
 }
 
 export interface NotificationLike {
@@ -103,6 +107,12 @@ export interface AttentionDeps {
   openOrder: (orderId: number, conversationId: string | null) => boolean | Promise<boolean>;
   openApproval?: (approvalId: number) => boolean | Promise<boolean>;
   onError?: (message: string) => void;
+  /**
+   * U17: la conversación que el usuario está mirando ahora mismo. Un aviso de
+   * esa conversación (o de su orden activa) nace ya leído y no genera toast ni
+   * notificación: enterarse de lo que uno mismo está viendo es ruido.
+   */
+  viewing?: () => { orderId: number; conversationId: string | null } | null;
 }
 
 export class AttentionCenter {
@@ -115,6 +125,12 @@ export class AttentionCenter {
   private listeners: Array<() => void> = [];
   private toastHost: HTMLElement | null = null;
   private storageWarned = false;
+  /**
+   * 23-nov (decisión de producto): por defecto la campana muestra solo el
+   * círculo, sin número; si la persona lo cambia, su elección se guarda.
+   */
+  private hideCountOn = true;
+  private silenced = false;
 
   constructor(private readonly deps: AttentionDeps) {
     this.load();
@@ -180,6 +196,31 @@ export class AttentionCenter {
     this.emit();
   }
 
+  // --- U18: presentación del contador ---------------------------------------
+
+  public countHidden(): boolean {
+    return this.hideCountOn;
+  }
+
+  public setCountHidden(value: boolean): void {
+    if (this.hideCountOn === value) return;
+    this.hideCountOn = value;
+    this.save();
+    this.emit();
+  }
+
+  public notificationsSilenced(): boolean {
+    return this.silenced;
+  }
+
+  /** Sin número ni círculo; los avisos siguen entrando en la bandeja. */
+  public setNotificationsSilenced(value: boolean): void {
+    if (this.silenced === value) return;
+    this.silenced = value;
+    this.save();
+    this.emit();
+  }
+
   public markRead(key: string): void {
     const item = this.items.find((i) => i.key === key);
     if (!item || item.read) return;
@@ -225,6 +266,7 @@ export class AttentionCenter {
    */
   public observe(sessions: readonly SessionLike[]): void {
     const fresh: AttentionItem[] = [];
+    const viewing = this.deps.viewing?.() ?? null;
     for (const s of sessions) {
       const orderId = Number(s.order_id ?? s.id ?? 0);
       if (!orderId) continue;
@@ -234,6 +276,12 @@ export class AttentionCenter {
       if (!this.primed || !event || previous === event) continue;
       const key = `${orderId}:${event}`;
       if (this.items.some((i) => i.key === key)) continue;
+      // U17: la conversación que el usuario está mirando no avisa — nace
+      // leída en la bandeja y no sale toast ni notificación del sistema.
+      const viewed =
+        !!viewing &&
+        ((viewing.orderId > 0 && viewing.orderId === orderId) ||
+          (!!viewing.conversationId && viewing.conversationId === (s.conversation_id ?? null)));
       fresh.push({
         key,
         orderId,
@@ -241,7 +289,7 @@ export class AttentionCenter {
         event,
         title: String(s.title ?? '').trim(),
         at: (this.deps.now ?? Date.now)(),
-        read: false,
+        read: viewed,
       });
     }
     this.primed = true;
@@ -249,6 +297,7 @@ export class AttentionCenter {
     this.items = [...fresh.reverse(), ...this.items].slice(0, MAX_ITEMS);
     this.save();
     for (const item of fresh) {
+      if (item.read) continue;
       // 8-nov (propietario): un aviso por cada orden terminada «no es debido, ni
       // común ni lo estándar». Terminar solo avisa si el usuario lo activa en
       // Configuración › Avisos; fallos, aprobaciones y preguntas, siempre.
@@ -376,6 +425,8 @@ export class AttentionCenter {
           .slice(0, MAX_ITEMS);
       }
       if (typeof data.native === 'boolean') this.nativeOn = data.native;
+      if (typeof data.hideCount === 'boolean') this.hideCountOn = data.hideCount;
+      if (typeof data.silenced === 'boolean') this.silenced = data.silenced;
     } catch (error) {
       this.deps.onError?.(`No se pudieron leer los avisos guardados: ${String(error)}`);
     }
@@ -383,7 +434,7 @@ export class AttentionCenter {
 
   private save(): void {
     try {
-      this.store()?.setItem(STORAGE_KEY, JSON.stringify({ items: this.items, native: this.nativeOn } satisfies Persisted));
+      this.store()?.setItem(STORAGE_KEY, JSON.stringify({ items: this.items, native: this.nativeOn, hideCount: this.hideCountOn, silenced: this.silenced } satisfies Persisted));
     } catch (error) {
       this.deps.onError?.(`No se pudieron guardar los avisos: ${String(error)}`);
     }
@@ -409,6 +460,8 @@ export class AttentionTray {
   private readonly nativeBox: HTMLInputElement;
   private readonly nativeHint: HTMLElement;
   private readonly readAll: HTMLButtonElement;
+  private readonly hideCountBox: HTMLInputElement;
+  private readonly silenceBox: HTMLInputElement;
 
   constructor(private readonly center: AttentionCenter, button: HTMLButtonElement) {
     this.button = button;
@@ -455,7 +508,22 @@ export class AttentionTray {
     this.nativeHint = document.createElement('span');
     this.nativeHint.id = 'attention-native-hint';
     this.nativeHint.className = 'attn-tray__hint';
-    foot.append(label, this.nativeHint);
+    // U18: «Ocultar número» deja solo el círculo; «Silenciar avisos» quita
+    // número y círculo. Los dos se guardan en el mismo localStorage que el
+    // resto de la bandeja y sobreviven a recargar la ventana.
+    const hideLabel = document.createElement('label');
+    this.hideCountBox = document.createElement('input');
+    this.hideCountBox.type = 'checkbox';
+    this.hideCountBox.id = 'attention-hide-count';
+    this.hideCountBox.addEventListener('change', () => this.center.setCountHidden(this.hideCountBox.checked));
+    hideLabel.append(this.hideCountBox, document.createTextNode(' Ocultar número'));
+    const silenceLabel = document.createElement('label');
+    this.silenceBox = document.createElement('input');
+    this.silenceBox.type = 'checkbox';
+    this.silenceBox.id = 'attention-silence';
+    this.silenceBox.addEventListener('change', () => this.center.setNotificationsSilenced(this.silenceBox.checked));
+    silenceLabel.append(this.silenceBox, document.createTextNode(' Silenciar avisos'));
+    foot.append(label, this.nativeHint, hideLabel, silenceLabel);
 
     this.panel.append(head, this.list, foot);
     document.body.appendChild(this.panel);
@@ -483,8 +551,17 @@ export class AttentionTray {
     const unread = this.center.unreadCount();
     const pending = this.center.list().filter(item => item.approvalId !== undefined).length;
     const unreadNotices = unread - pending;
-    this.badge.textContent = String(unread);
-    this.badge.hidden = unread === 0;
+    // U18: «Silenciar avisos» esconde número Y círculo; «Ocultar número» deja
+    // solo el círculo naranja. Las dos opciones persisten en localStorage.
+    this.hideCountBox.checked = this.center.countHidden();
+    this.silenceBox.checked = this.center.notificationsSilenced();
+    const hideCount = this.hideCountBox.checked;
+    const silenced = this.silenceBox.checked;
+    this.badge.classList.toggle('attn-badge--dot', unread > 0 && hideCount && !silenced);
+    this.badge.textContent = silenced || hideCount ? '' : String(unread);
+    // El número sigue disponible para lectores y pruebas aunque no se pinte.
+    this.badge.dataset.count = String(unread);
+    this.badge.hidden = unread === 0 || silenced;
     const label = (pending
       ? `Avisos: ${pending} aprobaciones pendientes${unreadNotices ? ` y ${unreadNotices} sin leer` : ''}`
       : unread ? `Avisos: ${unread} sin leer` : 'Avisos: nada sin leer') +

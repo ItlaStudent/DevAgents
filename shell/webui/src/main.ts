@@ -47,6 +47,8 @@ import { AttentionCenter, AttentionTray } from './components/attention';
 import { CliQuotaStatus } from './components/cli_quota';
 import { UpdateController, sharedUpdateController } from './components/update_view';
 import { raiseAlert, clearAlert } from './design/alerts';
+import { installDockZone } from './design/dock_zone';
+import { CustomizeMenu } from './components/customize_menu';
 import { showBootSplash, hideBootSplash } from './design/boot_splash';
 import { installKeybindings, registerBindableCommands } from './app/keybindings';
 
@@ -275,6 +277,12 @@ document.addEventListener('DOMContentLoaded', async () => {
     activeOrderId: () => missionControl?.getActiveOrderId() ?? 0,
     activeConversationId: () => missionControl?.getActiveConversationId() ?? '',
   });
+  // 23-nov: «Personalización» en el pie (franja y panel), encima de Ayuda y
+  // Configuración; abre su recuadro junto al botón, como la ayuda.
+  const customizeMenu = new CustomizeMenu((view) => router.show(view));
+  for (const id of ['act-custom', 'sb-foot-custom']) {
+    document.getElementById(id)?.addEventListener('click', (e) => customizeMenu.show(e.currentTarget as HTMLElement));
+  }
 
   // UI-ACTION: dispatcher de acciones cosméticas pedidas por agentes/órdenes.
   // Las acciones por-orden llegan vía drainNewEvents (hook onUiAction); este
@@ -335,6 +343,8 @@ document.addEventListener('DOMContentLoaded', async () => {
   // opcional. El controlador de visibilidad se instala tras pintar los iconos.
   let togglePanelLazy: () => void = () => undefined;
   const rightHost = document.getElementById('right-cards-host');
+  // 23-nov: los avisos viven en el hueco de esta columna (ver dock_zone.ts).
+  if (rightHost) installDockZone(rightHost);
   rightCards = rightHost
     ? new RightCardsPanel(rightHost, core, {
         onEnvironment: (project, root) => {
@@ -1373,6 +1383,11 @@ document.addEventListener('DOMContentLoaded', async () => {
       return true;
     },
     onError: (message) => notice(message, 'error'),
+    // U17: lo que el usuario está mirando no se avisa — ni toast ni badge.
+    viewing: () =>
+      missionControl
+        ? { orderId: missionControl.getActiveOrderId(), conversationId: missionControl.getActiveConversationId() }
+        : null,
   });
   const attentionButton = document.getElementById('btn-attention') as HTMLButtonElement | null;
   if (attentionButton) new AttentionTray(attention, attentionButton);

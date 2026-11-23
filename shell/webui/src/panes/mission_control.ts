@@ -1434,6 +1434,9 @@ export class MissionControlPanel {
     const before = { direct: this.directMode, delegate: this.delegateMode };
     this.directMode = enabled;
     this.delegateMode = wantDelegate;
+    // U16: al elegir un modo orquestado/colmena el aviso de auditor (si lo hay)
+    // se muestra en la siguiente lectura de configuración; en Directo no aplica.
+    if (!enabled) this.auditWarnArmed = true;
     this.updateModelChip();
     this.renderPinSummary();
     this.syncComposerPlaceholder();
@@ -1819,7 +1822,16 @@ export class MissionControlPanel {
   private static readonly cliRoleBlockedTitle = 'Este CLI no ofrece el protocolo de plan/veredicto; elige Codex o un modelo de nube para este rol';
 
   /** Resumen de pins dentro del panel (línea de estado, no interactiva). */
-  public showConfiguration(check: { budget?: {authorized:number;spent:number;remaining:number}; paid_roles?:boolean[]; allowed: boolean; issues: Array<{role:string;provider:string;model:string;reason:string;action:string;cause?:string;severity?:'block'|'warn';authorized?:number|null;spent?:number|null;remaining?:number|null}>; message:string }): void {
+  /**
+   * U16: el aviso «sin auditor independiente» solo se muestra cuando la persona
+   * lo necesita: al elegir un modo orquestado/colmena o al enviar la orden —
+   * nunca por el simple hecho de abrir la cabina (main.ts llama aquí cada pocos
+   * segundos). En Directo/DevAgents el motor ya no lo emite; esta guarda lo
+   * cubre aunque llegara en el JSON.
+   */
+  private auditWarnArmed = false;
+
+  public showConfiguration(check: { budget?: {authorized:number;spent:number;remaining:number}; paid_roles?:boolean[]; allowed: boolean; issues: Array<{role:string;provider:string;model:string;reason:string;action:string;cause?:string;severity?:'block'|'warn';authorized?:number|null;spent?:number|null;remaining?:number|null}>; message:string }, opts?: { auditWarn?: boolean }): void {
     let host = this.container.querySelector<HTMLElement>('#order-configuration');
     if (!host) {
       host = document.createElement('div'); host.id = 'order-configuration'; host.setAttribute('role','status');
@@ -1851,9 +1863,13 @@ export class MissionControlPanel {
     const roleName = (role: string): string => ({ planificador: 'Planificador', ejecutor: 'Ejecutor', auditor: 'Auditor' } as Record<string, string>)[role] ?? role;
     const authorize = { label: 'Autorizar más llamadas', run: () => document.dispatchEvent(new CustomEvent('devagents:settings-section', { detail: 'governance' })) };
     const openModel = { label: 'Elegir otro modelo', run: () => this.container.querySelector<HTMLElement>('#btn-model-picker')?.click() };
+    const showAuditWarn = !this.directMode && (opts?.auditWarn === true || this.auditWarnArmed);
+    this.auditWarnArmed = false;
     for (const i of check.issues) {
       const id = `preflight:${i.role}:${i.cause || 'issue'}`;
       raised.add(id);
+      const isAuditWarn = (i.cause === 'audit_unavailable' || i.cause === 'audit_unavailable_by_preferences') && i.severity === 'warn';
+      if (isAuditWarn && !showAuditWarn) continue;
       const exhausted = i.cause === 'paid_budget_exhausted';
       const warnOnly = i.severity === 'warn' || i.cause === 'provider_recent_failure';
       raiseAlert({
@@ -3759,7 +3775,9 @@ export class MissionControlPanel {
         this.setPhase('error');
         return;
       }
+      const previousConversation = this.conversationId;
       this.conversationId = newConversationId();
+      this.adoptConversationQueue(previousConversation, this.conversationId);
       this.turns = [{ role: 'assistant', text: `Resumen de lo anterior:\n\n${summary}` }];
       // el resumen sustituye la transcripción plana; los bloques
       // anteriores conservan su copia propia y siguen visibles.
@@ -4189,6 +4207,17 @@ export class MissionControlPanel {
   }
 
   /**
+   * U19(f): «Iniciar git aquí» se ofrece en UNA vuelta por conversación — el
+   * aviso «Sin punto de control» sigue siendo por vuelta, pero el botón que
+   * crea el repo no se repite. Se guarda la vuelta (`checkpointTurnSeq`) en la
+   * que se ofreció: los repintados de esa misma vuelta lo siguen mostrando
+   * (renderBody se llama varias veces por vuelta) y las siguientes ya no.
+   */
+  private gitInitOffered = new Map<string, number>();
+  /** Número de la vuelta con punto de control en curso; sube en cada envío. */
+  private checkpointTurnSeq = 0;
+
+  /**
    * B1d (11-nov): punto de control de la vuelta en curso de Directo, compacto
    * bajo la respuesta. Sin git solo se dice si la vuelta llegó a escribir.
    */
@@ -4202,11 +4231,14 @@ export class MissionControlPanel {
       const why = noGit
         ? 'La carpeta no es un repositorio git: los cambios de esta vuelta no se pueden revertir desde aquí.'
         : this.checkpointError || 'No se pudo tomar una foto del proyecto antes de esta vuelta.';
+      const offeredAt = this.gitInitOffered.get(this.conversationId);
+      const offerGit = noGit && (offeredAt === undefined || offeredAt === this.checkpointTurnSeq);
+      if (offerGit) this.gitInitOffered.set(this.conversationId, this.checkpointTurnSeq);
       return `<div class="turn-checkpoint row" role="note" style="gap:8px;align-items:center;flex-wrap:wrap;font-size:11.5px;margin:-2px 0 4px 2px">
         <span style="color:var(--warning);display:inline-flex">${icons.alert(12)}</span>
         <span style="font-weight:550">Sin punto de control</span>
         <span class="subtle">${esc(why)}</span>
-        ${noGit ? '<button class="btn btn--sm" id="btn-git-init" title="Crea un repositorio git local (git init) en la carpeta de trabajo; no sube nada">Iniciar git aquí</button>' : ''}
+        ${offerGit ? '<button class="btn btn--sm" id="btn-git-init" title="Crea un repositorio git local (git init) en la carpeta de trabajo; no sube nada">Iniciar git aquí</button>' : ''}
       </div>`;
     }
     return MissionControlPanel.turnCheckpointRow(
@@ -5880,6 +5912,12 @@ export class MissionControlPanel {
     const chip = estadoDistinto
       ? `<span class="badge" style="color:${MissionControlPanel.COLOR_ESTADO_TURNO[a.estado]}">${MissionControlPanel.ETIQUETA_ESTADO_TURNO[a.estado]}</span>`
       : '';
+    // U19(e): un comando que falló o se cortó se ve aunque el modelo diga que
+    // todo salió bien — chip propio, no escondido en el resumen.
+    const fallos = act.avisoComandosFallidos(a);
+    const fallosChip = fallos
+      ? `<span class="badge" data-command-failures style="color:var(--warning)" title="${escapeAttribute(fallos)}">${esc(fallos)}</span>`
+      : '';
     const orden = this.orderId ? `Orden #${this.orderId}` : '';
 
     const bloque = `<details id="turn-activity" ${abierto ? 'open' : ''} class="work-group" style="border:1px solid var(--border-subtle);border-radius:8px"${orden ? ` title="${escapeAttribute(orden)}"` : ''}>
@@ -5888,6 +5926,7 @@ export class MissionControlPanel {
         ${this.phase === 'running' ? '<span class="spinner"></span>' : icons.chevronDown(13)}
         <span class="work-group__summary" style="font-size:12.5px;font-weight:550;color:var(--fg-muted, var(--fg))">${esc(act.resumenTrabajo(a))}</span>
         ${chip}
+        ${fallosChip}
       </summary>
       <div class="col" style="gap:8px;padding:8px 10px 10px 10px">
         ${orden ? `<div class="subtle" style="font-size:11px">${esc(orden)}</div>` : ''}
@@ -6460,6 +6499,30 @@ export class MissionControlPanel {
   /** Mensajes escritos mientras el agente trabajaba; salen en orden al terminar. */
   private sendQueue: string[] = [];
   private sendChecking = false;
+  /**
+   * U15: la cola pertenece a SU conversación. Al cambiar de hilo se guarda en
+   * `sendQueues` bajo el id que tenía y se restaura el del destino; nunca viaja
+   * ni se envía en otra conversación. `queuePaused` marca la pausa visible que
+   * sigue a un turno fallido: nada sale hasta que la persona pulse «Reanudar».
+   */
+  private queueConversationId: string | null = null;
+  private sendQueues = new Map<string, { items: string[]; paused: boolean }>();
+  private queuePaused = false;
+
+  /**
+   * Guarda la cola del hilo `previousId` bajo su conversación y carga la del
+   * destino. Si es la misma conversación no toca nada: recargarla no pierde
+   * ni duplica la cola.
+   */
+  private adoptConversationQueue(previousId: string, conversationId: string): void {
+    if (previousId === conversationId) return;
+    this.sendQueues.set(previousId, { items: this.sendQueue, paused: this.queuePaused });
+    const saved = this.sendQueues.get(conversationId);
+    this.queueConversationId = conversationId;
+    this.sendQueue = saved ? saved.items : [];
+    this.queuePaused = saved ? saved.paused : false;
+    this.renderSendQueue();
+  }
 
   /** Pinta la cola encima del compositor (cada mensaje con su ×). */
   private renderSendQueue(): void {
@@ -6473,8 +6536,15 @@ export class MissionControlPanel {
       host.setAttribute('aria-live', 'polite');
       input.parentElement.insertBefore(host, input);
     }
+    const paused = this.queuePaused && this.sendQueue.length > 0;
     host.hidden = this.sendQueue.length === 0;
-    host.innerHTML = this.sendQueue.map((t, i) => `<div class="composer-queue__item">
+    host.innerHTML = (paused
+      ? `<div class="composer-queue__pause" role="status">
+          <span>La cola está en pausa porque el turno anterior falló.</span>
+          <button type="button" class="btn btn--sm" data-queue-resume>Reanudar</button>
+          <button type="button" class="btn btn--sm btn--ghost" data-queue-clear>Vaciar</button>
+        </div>`
+      : '') + this.sendQueue.map((t, i) => `<div class="composer-queue__item">
         <span class="composer-queue__tag">En cola</span>
         <span class="composer-queue__text" title="${escapeAttribute(t)}">${esc(t)}</span>
         <button class="composer-queue__x" data-queue-index="${i}" title="Quitar de la cola" aria-label="Quitar de la cola">×</button>
@@ -6483,17 +6553,28 @@ export class MissionControlPanel {
       this.sendQueue.splice(Number(b.dataset.queueIndex), 1);
       this.renderSendQueue();
     }));
+    host.querySelector<HTMLButtonElement>('[data-queue-resume]')?.addEventListener('click', () => {
+      this.queuePaused = false;
+      this.renderSendQueue();
+      this.drainSendQueue();
+    });
+    host.querySelector<HTMLButtonElement>('[data-queue-clear]')?.addEventListener('click', () => {
+      this.sendQueue = [];
+      this.queuePaused = false;
+      this.renderSendQueue();
+      notice('Cola vaciada: los mensajes en espera se descartaron.', 'info');
+    });
   }
 
   /** Al quedar libre el agente, sale el siguiente mensaje de la cola. */
   private draining = false;
   private drainSendQueue(): void {
-    if (this.sendQueue.length === 0 || this.sendChecking || this.draining) return;
+    if (this.sendQueue.length === 0 || this.sendChecking || this.draining || this.queuePaused) return;
     if (['planning', 'clarifying', 'running', 'best-of-n', 'awaiting-approval'].includes(this.phase)) return;
     this.draining = true;
     void this.waitEngineIdle().then(() => {
       this.draining = false;
-      if (this.sendQueue.length === 0 || this.sendChecking) return;
+      if (this.sendQueue.length === 0 || this.sendChecking || this.queuePaused) return;
       if (['planning', 'clarifying', 'running', 'best-of-n', 'awaiting-approval'].includes(this.phase)) return;
       this.submitQueued();
     });
@@ -6584,7 +6665,9 @@ export class MissionControlPanel {
     try {
       await this.restoreSavedOrderModel().catch(() => undefined);
       const check = await this.core.orderPreflight();
-      this.showConfiguration(check);
+      // U16: enviar es uno de los dos momentos en que el aviso de auditor
+      // independiente sí debe verse (el otro es elegir un modo orquestado).
+      this.showConfiguration(check, { auditWarn: true });
       if (!check.allowed) {
         notice(check.issues.map(i => `${i.role}: ${i.provider}/${i.model}. ${i.reason}. ${i.action}`).join('\n'), 'error');
         return false;
@@ -6654,6 +6737,7 @@ export class MissionControlPanel {
       // guarda y solo se muestra si la vuelta llega a escribir archivos.
       this.turnCheckpoint = !!checkpointTask;
       this.checkpointAttempted = !!checkpointTask;
+      if (checkpointTask) this.checkpointTurnSeq += 1;
       if (checkpointTask) {
         this.checkpoint = null;
         this.checkpointRoot = '';
@@ -7519,7 +7603,11 @@ export class MissionControlPanel {
       this.priorTurnCount = prior.length;
       // Las sesiones legacy sin id no tienen vínculo histórico en la base: el
       // fallback abre un hilo nuevo y estable para sus mensajes posteriores.
+      const previousConversation = this.conversationId;
       this.conversationId = conversationIdForSession({ id: orderId, conversation_id: conversationId });
+      // U15: al abrir otra sesión su cola vuelve con ella; la del hilo que se
+      // deja queda guardada bajo su conversación, no se pierde ni se envía aquí.
+      this.adoptConversationQueue(previousConversation, this.conversationId);
       if (status.status === 2) {
         const restoredPlan = (await this.core.getPlan(orderId)) as OrderPlan;
         if (epoch !== this.sessionLoadEpoch) return;
@@ -7666,7 +7754,11 @@ export class MissionControlPanel {
     }
     this.sessionLoadEpoch += 1;
     this.orderEpoch += 1;
+    const previousConversation = this.conversationId;
     this.conversationId = newConversationId();
+    // U15: la cola del hilo anterior se guarda bajo su conversación; la nueva
+    // arranca vacía. Nunca viaja ni se envía en otra conversación.
+    this.adoptConversationQueue(previousConversation, this.conversationId);
     this.turns = [];
     // un hilo nuevo empieza VACÍO, también de órdenes anteriores.
     this.priorOrders = [];
@@ -7790,7 +7882,13 @@ export class MissionControlPanel {
     this.hooks.onActivity?.('status', p);
     this.renderBody();
     // Terminada la orden, sale el siguiente mensaje que el usuario dejó en cola.
-    if (['done', 'chat', 'interrupted', 'error', 'audit-unavailable', 'idle'].includes(p) && this.sendQueue.length > 0) {
+    // U15: tras un fallo la cola NO se vacía sola — queda en pausa visible hasta
+    // que la persona pulse «Reanudar» o «Vaciar»; el compositor sigue usable.
+    if (p === 'error' && this.sendQueue.length > 0) {
+      this.queuePaused = true;
+      this.renderSendQueue();
+    }
+    if (['done', 'chat', 'interrupted', 'error', 'audit-unavailable', 'idle'].includes(p) && this.sendQueue.length > 0 && !this.queuePaused) {
       window.setTimeout(() => this.drainSendQueue(), 0);
     }
   }

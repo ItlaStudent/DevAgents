@@ -146,7 +146,7 @@ module.exports = async function attention() {
     });
 
     await step('contador y bandeja: orden, tipo y hora', async () => {
-      assert.equal(await evaluate("document.querySelector('#attention-count').textContent"), '4');
+      assert.equal(await evaluate("document.querySelector('#attention-count').dataset.count"), '4');
       assert.equal(await evaluate("document.querySelector('#attention-count').hidden"), false);
       assert.equal(await evaluate("document.querySelector('#btn-attention').getAttribute('aria-label')"), 'Avisos: 4 sin leer');
       assert.equal(await evaluate("document.querySelector('#attention-tray').hidden"), true);
@@ -163,7 +163,7 @@ module.exports = async function attention() {
     await step('clic en una fila abre la orden exacta y la marca leída', async () => {
       await click('#attention-list .attn-item[data-order="3"]');
       assert.deepEqual(await evaluate('window.opens'), [[3, null]]);
-      assert.equal(await evaluate("document.querySelector('#attention-count').textContent"), '3');
+      assert.equal(await evaluate("document.querySelector('#attention-count').dataset.count"), '3');
       assert.equal(await evaluate("document.querySelector('#attention-tray').hidden"), true, 'la bandeja se cierra al abrir');
       await click('#btn-attention');
       assert.equal(await evaluate("document.querySelector('#attention-list .attn-item[data-order=\"3\"]').dataset.read"), 'true');
@@ -179,7 +179,7 @@ module.exports = async function attention() {
       await click('#attention-list .attn-item[data-order="2"]');
       assert.deepEqual((await evaluate('window.opens')).at(-1), [2, null]);
       assert.equal(await evaluate("document.querySelector('#attention-list .attn-item[data-order=\"2\"]').dataset.read"), 'false');
-      assert.equal(await evaluate("document.querySelector('#attention-count').textContent"), '2');
+      assert.equal(await evaluate("document.querySelector('#attention-count').dataset.count"), '2');
       await evaluate('window.openOk=true');
     });
 
@@ -295,6 +295,55 @@ module.exports = async function attention() {
       assert.deepEqual(r.afterRead, [{ level: 'error', count: '2', items: 2 }, { level: 'warn', count: '', items: 1 }], 'Entendido quita solo esa alerta');
       assert.equal(r.dismissedStays, false, 'una alerta leída no vuelve con el mismo texto');
       assert.deepEqual(r.end, [], 'sin alertas no queda ningún botón');
+    });
+
+    await step('U17: el aviso de la conversación que el usuario mira no sale ni infla la campana', async () => {
+      const r = await evaluate(`(async()=>{
+        const mem={};
+        const c=new window.A.AttentionCenter({storage:()=>({getItem:k=>mem[k]??null,setItem:(k,v)=>{mem[k]=v;}}),
+          now:()=>Date.UTC(2026,9,19,14,5,0),isFocused:()=>true,notification:()=>null,openOrder:async()=>true,
+          viewing:()=>({orderId:0,conversationId:'conv-vista'})});
+        const before=document.querySelectorAll('#attention-toasts .attn-toast').length;
+        c.observe([{order_id:600,status_text:'running',conversation_id:'conv-vista'},{order_id:601,status_text:'running',conversation_id:'otra'}]);
+        c.observe([{order_id:600,status_text:'awaiting_approval',conversation_id:'conv-vista'},{order_id:601,status_text:'awaiting_approval',conversation_id:'otra'}]);
+        const added=[...document.querySelectorAll('#attention-toasts .attn-toast')].slice(before).map(t=>t.dataset.order);
+        document.querySelectorAll('#attention-toasts .attn-toast[data-order="601"]').forEach(t=>t.remove());
+        const vista=c.list().find(i=>i.orderId===600), otra=c.list().find(i=>i.orderId===601);
+        return {added, unread:c.unreadCount(), vistaRead:vista&&vista.read, otraRead:otra&&otra.read};
+      })()`);
+      assert.deepEqual(r.added, ['601'], 'solo avisa la conversación que NO se está mirando');
+      assert.equal(r.unread, 1, 'la mirada nace leída: la campana no crece');
+      assert.equal(r.vistaRead, true); assert.equal(r.otraRead, false);
+    });
+
+    await step('U18: Ocultar número deja solo el círculo; Silenciar quita ambos y persisten', async () => {
+      await evaluate("window.center.observe([{order_id:700,status_text:'running'}]);window.center.observe([{order_id:700,status_text:'failed'}])");
+      await evaluate('window.tray.toggle(true)');
+      assert.equal(await evaluate("document.querySelector('#attention-count').hidden"), false, 'hay no leídos: badge visible');
+      // 23-nov: por defecto «Ocultar número» viene activado (solo el círculo).
+      assert.equal(await evaluate("document.querySelector('#attention-hide-count').checked"), true, 'Ocultar número activado por defecto');
+      assert.equal(await evaluate("document.querySelector('#attention-count').classList.contains('attn-badge--dot')"), true, 'por defecto: solo el círculo');
+      assert.equal(await evaluate("document.querySelector('#attention-count').textContent"), '', 'por defecto: sin dígitos');
+      // La persona decide ver el número: se pinta y su elección persiste.
+      await click('#attention-hide-count');
+      const shown = await evaluate("document.querySelector('#attention-count').textContent");
+      assert.notEqual(shown, '', 'con el número activado se ven dígitos');
+      assert.equal(shown, await evaluate("document.querySelector('#attention-count').dataset.count"));
+      assert.equal(JSON.parse(await evaluate("window.mem['devagents.attention.v1']")).hideCount, false, 'mostrar el número se guarda');
+      assert.equal(await evaluate('window.make().countHidden()'), false, 'tras recargar sigue mostrando el número');
+      await click('#attention-hide-count');
+      assert.equal(await evaluate("document.querySelector('#attention-count').classList.contains('attn-badge--dot')"), true, 'Ocultar número: queda el círculo');
+      assert.equal(await evaluate("document.querySelector('#attention-count').textContent"), '', 'sin dígitos');
+      assert.equal(await evaluate("document.querySelector('#attention-count').hidden"), false, 'el círculo sigue');
+      await click('#attention-silence');
+      assert.equal(await evaluate("document.querySelector('#attention-count').hidden"), true, 'Silenciar: ni número ni círculo');
+      const saved = JSON.parse(await evaluate("window.mem['devagents.attention.v1']"));
+      assert.equal(saved.hideCount, true); assert.equal(saved.silenced, true, 'las dos opciones persisten en localStorage');
+      // Recarga: un centro nuevo lee los ajustes guardados.
+      const persisted = await evaluate(`(()=>{const c=window.make();return {hide:c.countHidden(),sil:c.notificationsSilenced()};})()`);
+      assert.deepEqual(persisted, { hide: true, sil: true }, 'tras recargar siguen activos');
+      await click('#attention-silence'); await click('#attention-hide-count');
+      assert.equal(await evaluate("document.querySelector('#attention-count').hidden"), false, 'se pueden revertir');
     });
 
     assert.deepEqual(browserErrors, [], 'sin excepciones en el navegador');

@@ -95,7 +95,8 @@ export function renderLayout(container: HTMLElement): void {
             (v) =>
               `<button class="activity-bar__item" data-view="${escapeAttribute(v.id)}" id="act-${escapeAttribute(v.id)}" title="${escapeAttribute(v.label)}">${v.icon}</button>`
           ).join('')}
-          <button class="activity-bar__item activity-bar__spacer" id="act-help" title="Ayuda y diagnóstico" aria-label="Ayuda y diagnóstico">${icons.book(18)}</button>
+          <button class="activity-bar__item activity-bar__spacer" id="act-custom" title="Personalización" aria-label="Personalización" aria-haspopup="menu" aria-expanded="false">${icons.layers(18)}</button>
+          <button class="activity-bar__item" id="act-help" title="Ayuda y diagnóstico" aria-label="Ayuda y diagnóstico">${icons.book(18)}</button>
           <button class="activity-bar__item" data-view="settings" id="act-settings" title="Configuración">${icons.settings(18)}</button>
           <button class="activity-bar__item" id="act-expand" title="Desplegar panel" aria-label="Desplegar panel" aria-controls="sidebar-primary">${icons.chevronRight(15)}</button>
         </nav>
@@ -114,6 +115,7 @@ export function renderLayout(container: HTMLElement): void {
           </div>
           <div class="sidebar__body scroll-y" id="sidebar-body"></div>
           <div class="sidebar__foot" id="sidebar-foot">
+            <button class="sidebar__foot-item" id="sb-foot-custom" title="Personalización" aria-haspopup="menu" aria-expanded="false">${icons.layers(14)}<span>Personalización</span></button>
             <button class="sidebar__foot-item" id="sb-foot-settings" title="Configuración">${icons.settings(14)}<span>Configuración</span></button>
             <button class="sidebar__foot-item" id="sb-foot-help" title="Ayuda y diagnóstico">${icons.book(14)}<span>Ayuda y diagnóstico</span></button>
           </div>

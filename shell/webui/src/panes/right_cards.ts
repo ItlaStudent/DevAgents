@@ -81,6 +81,11 @@ export interface RightCardsCore {
   listSessions?(mode?: 'active' | 'archived' | 'all'): Promise<RightCardsSession[]>;
   usageSummary?(orderId: number): Promise<RightCardsUsage>;
   listProviders?(): Promise<ProviderRows>;
+  /** U19(h): detener un proceso que el agente dejó en segundo plano. */
+  controlProcess?(action: 'stop' | 'logs', processId: string, generation: number, cursor?: string): Promise<{
+    state?: string;
+    log?: { text?: string; more?: boolean; next_cursor?: unknown; skipped?: number };
+  }>;
 }
 
 /** Vistas y controles existentes que alterna la fila de iconos. */
@@ -135,6 +140,8 @@ interface BackgroundTask {
   status: TaskStatus;
   /** Orden del motor (cualquier conversacion) frente a subtarea de una orden. */
   orderId: number;
+  /** U19(h): proceso que el agente dejó corriendo (run_command background). */
+  process?: { id: string; generation: number };
 }
 
 interface MeasuredContext {
@@ -433,8 +440,37 @@ export class RightCardsPanel {
     for (const ev of events || []) {
       const kind = String(ev?.kind ?? '');
       const payload = eventPayload(ev);
-      const id = String(payload.task_id ?? payload.task ?? payload.worker_id ?? '').trim();
       const ts = Number(ev?.ts) || Date.now();
+      // U19(h): un run_command en segundo plano deja un proceso vivo; se lista
+      // en «Tareas en segundo plano» con su «Detener» hasta que termina.
+      if (kind === 'native_tool_result_v1') {
+        const pid = String(payload.process_id ?? '').trim();
+        const gen = Number(payload.lease_generation);
+        if (pid && Number.isSafeInteger(gen)) {
+          const taskId = `proc-${pid}`;
+          const running = payload.state === 'running' || payload.background === true;
+          if (running && payload.state !== 'exited' && payload.state !== 'stopped' && payload.state !== 'failed') {
+            if (!this.finishedIds.has(taskId) && !this.runningTasks.has(taskId)) {
+              const exe = String(payload.exe ?? payload.file ?? payload.path ?? '').trim();
+              const label = exe ? `Proceso ${exe.split(/[\\/]/).pop()}` : `Proceso ${pid}`;
+              this.runningTasks.set(taskId, {
+                id: taskId,
+                label,
+                startedAt: ts,
+                finishedAt: 0,
+                status: 'running',
+                orderId: 0,
+                process: { id: pid, generation: gen },
+              });
+              changed = true;
+            }
+          } else if (this.runningTasks.has(taskId)) {
+            changed = this.finishTask(taskId, payload.ok === false ? 'failed' : 'done', ts) || changed;
+          }
+        }
+        continue;
+      }
+      const id = String(payload.task_id ?? payload.task ?? payload.worker_id ?? '').trim();
       if (id && kind === 'task_started') {
         if (this.finishedIds.has(id) || this.runningTasks.has(id)) continue;
         const label =
@@ -1025,12 +1061,16 @@ export class RightCardsPanel {
   }
 
   private taskRow(task: BackgroundTask): string {
+    // U19(h): un proceso en segundo plano se detiene él solo, no su orden.
+    const stop = task.process
+      ? `<button class="rc-task__stop" type="button" data-rc-stop-process="${escAttr(task.id)}" title="Detener este proceso" aria-label="Detener ${escAttr(task.label)}">${icons.stop(16)}</button>`
+      : `<button class="rc-task__stop" type="button" data-rc-cancel-task="${escAttr(task.id)}" title="Cancelar esta tarea (pide confirmación)" aria-label="Cancelar ${escAttr(task.label)}">${icons.stop(16)}</button>`;
     return `
       <div class="rc-task${task.orderId > 0 ? ' rc-task--order' : ''}" data-rc-task="${escAttr(task.id)}">
         <span class="rc-task__icon" aria-hidden="true">${icons.task(18)}</span>
         <span class="rc-task__name truncate" title="${escAttr(task.label)}">${esc(task.label)}</span>
         <span class="rc-task__time mono">${esc(this.taskElapsed(task.startedAt))}</span>
-        <button class="rc-task__stop" type="button" data-rc-cancel-task="${escAttr(task.id)}" title="Cancelar esta tarea (pide confirmación)" aria-label="Cancelar ${escAttr(task.label)}">${icons.stop(16)}</button>
+        ${stop}
       </div>`;
   }
 
@@ -1319,6 +1359,21 @@ export class RightCardsPanel {
     }
   }
 
+  /** U19(h): «Detener» de un proceso que el agente dejó en segundo plano. */
+  private async stopBackgroundProcess(taskId: string): Promise<void> {
+    const task = this.runningTasks.get(taskId);
+    if (!task?.process || !this.core.controlProcess) return;
+    try {
+      const result = await this.core.controlProcess('stop', task.process.id, task.process.generation);
+      const stopped = result?.state !== 'running';
+      if (stopped) this.finishTask(taskId, 'cancelled', Date.now());
+      notice(stopped ? `Detenido: ${task.label}` : `No se pudo detener: ${task.label}`, stopped ? 'ok' : 'error');
+    } catch (error) {
+      notice(`No se pudo detener ${task.label}: ${String(error instanceof Error ? error.message : error)}`, 'error');
+    }
+    this.paintTasks();
+  }
+
   private findRunning(taskId: string): BackgroundTask | undefined {
     return (
       this.runningTasks.get(taskId) ||
@@ -1438,6 +1493,11 @@ export class RightCardsPanel {
       this.terminalStartedAt = 0;
       document.dispatchEvent(new CustomEvent('devagents:terminal-stop'));
       this.paintTasks();
+      return;
+    }
+    const stopProcess = target.closest<HTMLElement>('[data-rc-stop-process]');
+    if (stopProcess) {
+      void this.stopBackgroundProcess(String(stopProcess.dataset.rcStopProcess || ''));
       return;
     }
     const cancelTask = target.closest<HTMLElement>('[data-rc-cancel-task]');

@@ -61,14 +61,17 @@ function container(): HTMLElement {
   el.setAttribute('aria-live', 'polite');
   el.style.cssText = [
     'position:fixed',
-    // A la izquierda de la columna del navegador integrado cuando está abierto.
-    'right:calc(var(--browser-w, 0px) + 16px)',
-    'bottom:76px', // por encima de la barra de estado y de los puntos de alerta (alerts.ts)
+    // 23-nov: a la derecha, dentro del hueco de la columna de actividad (y a la
+    // izquierda del navegador integrado si está abierto) — nunca sobre el chat
+    // ni el compositor. dock_zone.ts mide --da-dock-right y --da-dock-w.
+    'right:var(--da-dock-right, calc(var(--browser-w, 0px) + 16px))',
+    'bottom:112px', // por encima de la barra de estado, los puntos de alerta y los toasts de la campana
     'z-index:9000',
     'display:flex',
     'flex-direction:column',
     'gap:8px',
     'align-items:flex-end',
+    'width:min(var(--da-dock-w, 300px), 44vw)',
     'pointer-events:none',
   ].join(';');
   document.body.appendChild(el);
@@ -105,7 +108,7 @@ export function notice(message: string, kind: NoticeKind = 'info', durationMs = 
   const card = document.createElement('div');
   card.style.cssText = [
     'pointer-events:auto',
-    'max-width:420px',
+    'max-width:100%',
     'padding:10px 14px',
     'border-radius:8px',
     'border:1px solid var(--border)',

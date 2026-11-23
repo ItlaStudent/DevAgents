@@ -3,7 +3,7 @@ setlocal EnableDelayedExpansion
 title DevAgents Angel
 
 rem ===========================================================================
-rem  Lanzador de DevAgents Angel (version de trabajo; DevAgents esta congelado)
+rem  Lanzador de DevAgents para compilar desde el codigo fuente
 rem
 rem  Compila lo que falte y abre la cabina nativa. Pensado para pruebas: deja
 rem  el motor apuntando a este proyecto como workspace, de modo que el

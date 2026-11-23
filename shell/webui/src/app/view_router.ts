@@ -385,6 +385,7 @@ export class ViewRouter {
       </div>`);
     }
     host.innerHTML = parts.join('');
+    this.syncGroupVisibility();
     this.renderSectionTools();
     // (e): un solo control de la barra lateral, arriba a la izquierda.
     if (collapse) document.getElementById('titlebar-sidebar-slot')?.appendChild(collapse);
@@ -429,6 +430,22 @@ export class ViewRouter {
     if (monitor) {
       monitor.innerHTML = tool('sb-monitor-refresh', 'Actualizar', icons.refresh(13));
       monitor.querySelector('#sb-monitor-refresh')?.addEventListener('click', () => this.openSection('monitor'));
+    }
+  }
+
+  /**
+   * 23-nov (decisión de producto, corrige U1): «Personalización» ya no es un
+   * grupo bajo Archivos sino un botón del pie con su recuadro
+   * (components/customize_menu.ts). En B el grupo solo se ve mientras una de
+   * sus vistas es la actual, y solo esa sección: así Búsqueda sigue teniendo
+   * dónde pintarse sin que el grupo entero ocupe el panel.
+   */
+  private syncGroupVisibility(): void {
+    for (const g of ViewRouter.GROUPS) {
+      const el = document.querySelector<HTMLElement>(`.sb-group[data-group="${g.id}"]`);
+      if (!el) continue;
+      el.classList.toggle('has-current', g.views.includes(this.current));
+      el.querySelectorAll<HTMLElement>('.sb-sec').forEach((sec) => sec.classList.toggle('is-current', sec.dataset.view === this.current));
     }
   }
 
@@ -988,6 +1005,7 @@ export class ViewRouter {
     if (this.isUnified()) {
       this.renderSections();
       if (changed || this.openSet().has(view)) this.openSection(view, changed);
+      this.syncGroupVisibility();
       return;
     }
 

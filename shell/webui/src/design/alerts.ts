@@ -92,9 +92,10 @@ function dock(): HTMLElement {
   el.setAttribute('aria-label', 'Avisos y fallos');
   // row-reverse: el primero en el DOM (rojo) queda en la esquina.
   el.style.cssText = [
-    // Con el navegador integrado abierto, la esquina es la de la zona de
-    // trabajo: encima de la página nativa no se vería (y la taparía).
-    'position:fixed', 'right:calc(var(--browser-w, 0px) + 16px)', 'bottom:40px', 'z-index:9001',
+    // 23-nov: misma zona que los toasts — a la derecha, dentro del hueco de la
+    // columna de actividad y a la izquierda del navegador integrado si está
+    // abierto; nunca sobre el chat. dock_zone.ts mide --da-dock-right/-w.
+    'position:fixed', 'right:var(--da-dock-right, calc(var(--browser-w, 0px) + 16px))', 'bottom:30px', 'z-index:9001',
     'display:flex', 'flex-direction:row-reverse', 'align-items:flex-end', 'gap:8px',
     'pointer-events:none',
   ].join(';');
@@ -162,7 +163,7 @@ function buildGroup(level: AlertLevel): Group {
   card.className = 'da-alert-card';
   card.setAttribute('role', level === 'error' ? 'alert' : 'status');
   card.style.cssText = [
-    'position:absolute', 'right:0', 'bottom:34px', 'width:min(380px, calc(100vw - 32px))', 'box-sizing:border-box',
+    'position:absolute', 'right:0', 'bottom:34px', 'width:min(var(--da-dock-w, 300px), calc(100vw - 32px))', 'box-sizing:border-box',
     'max-height:min(60vh, 520px)', 'overflow-y:auto',
     'padding:10px 12px', 'border-radius:8px', 'border:1px solid var(--border)', `border-left:3px solid ${colorFor(level)}`,
     'background:var(--bg-elevated, var(--bg-panel))', 'color:var(--text)', 'font-size:12px', 'line-height:1.45',
