@@ -443,10 +443,34 @@ static bool test_alternate_writers_confined() {
                   beats::AddStudyRoot(t, L"", 3) == t,
               "AddStudyRoot ignores an invalid path");
       }
-      check(probe.find("\"state\":\"installed\"") == std::string::npos &&
-                probe.find("\"state\":\"installed-stopped\"") !=
-                    std::string::npos,
-            "components.probe never reports bare 'installed'");
+      // Cada componente lleva un estado cerrado. Antes se exigía además que
+      // ALGUNO saliera «installed-stopped»: eso depende de lo instalado en la
+      // máquina y en el ejecutor de GitHub (sin Docker/Ollama/WSL parados)
+      // fallaba siempre. La detección de «instalado y parado» la cubre
+      // WslStateFromListing arriba, sin depender del equipo.
+      {
+        size_t states = 0;
+        bool allValid = true;
+        const std::string key = "\"state\":\"";
+        for (size_t pos = probe.find(key); pos != std::string::npos;
+             pos = probe.find(key, pos + key.size())) {
+          const size_t start = pos + key.size();
+          const size_t end = probe.find('"', start);
+          if (end == std::string::npos) {
+            allValid = false;
+            break;
+          }
+          const std::string state = probe.substr(start, end - start);
+          ++states;
+          if (state != "running" && state != "installed-stopped" &&
+              state != "not-installed" && state != "not-implemented")
+            allValid = false;
+        }
+        check(states >= 4 && allValid &&
+                  probe.find("\"state\":\"installed\"") == std::string::npos,
+              "components.probe never reports bare 'installed' (every state "
+              "is running/installed-stopped/not-installed/not-implemented)");
+      }
       // components.install: rechazos antes de tocar procesos.
       check(bridge.HandleMessage(
                       "{\"id\":84,\"kind\":\"components.install\",\"payload\":"
