@@ -45,6 +45,8 @@ const SLOW_KINDS = new Set([
   'core.issues.prompt',
   'core.issues.comment',
   'core.order.fromIssue',
+  // F2: `ollama pull` de un modelo puede tardar minutos en conexiones lentas.
+  'components.install',
 ]);
 
 // E5.21 — difusión entre ventanas: el host emite mensajes SIN `id` con forma

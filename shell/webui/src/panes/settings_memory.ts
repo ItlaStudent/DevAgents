@@ -14,6 +14,7 @@ import {
   UsageWeek,
   ProjectRules,
   CliAccountsState,
+  ComponentInfo,
 } from '../bridge/core_api';
 import { icons } from '../design/icons';
 import { updatePermissionBadge, formatEngineVersion, LAYOUT_IDS } from '../layout/layout';
@@ -22,6 +23,15 @@ import { getLang, setLang } from '../i18n/i18n';
 import { UpdateController, sharedUpdateController } from '../components/update_view';
 import { raiseAlert, clearAlert } from '../design/alerts';
 import { confirmModal, promptModal } from '../design/modal';
+import { loadStudentSettings, parseModelChain, saveStudentSettings, STUDENT_MODEL_CHAIN_MAX, type StudentSettings } from '../student/student_settings';
+import { tutorModelOptions } from '../student/student_models';
+import {
+  componentStateLabel,
+  componentPillClass,
+  studentComponentsView,
+  STUDENT_COMPONENTS_LOADING_TEXT,
+  STUDENT_COMPONENTS_TIMEOUT_TEXT,
+} from '../components/component_state';
 
 /**
  * Panel de Configuración.
@@ -43,6 +53,8 @@ export type SettingsSection =
   | 'skills'
   | 'memory'
   | 'appearance'
+  | 'student'
+  | 'components'
   | 'agents'
   | 'rules'
   | 'accounts'
@@ -59,6 +71,9 @@ export interface SpecialistEntry {
  * USUARIO-NUEVO A5 (10-nov): la pasarela HTTP de OpenCode Zen rechaza sus
  * modelos gratuitos (403 FreeTierError); solo funcionan desde su CLI.
  */
+/** Modelos gratuitos que se sondean al guardar una clave (cabe en el plazo de 5 min del puente). */
+const KEY_PROBE_MODELS = 8;
+
 const OPENCODE_FREE_NOTE =
   'Los modelos gratuitos de OpenCode solo funcionan desde su CLI: están en Agentes › OpenCode. Con esta clave, por HTTP, solo se usan sus modelos de pago.';
 
@@ -110,6 +125,8 @@ interface ConnectOffer {
  */
 export const SETTINGS_SECTIONS: ReadonlyArray<{ id: SettingsSection; label: string; group: string }> = [
   { id: 'appearance', label: 'Apariencia', group: 'General' },
+  { id: 'student', label: 'Modo Student', group: 'General' },
+  { id: 'components', label: 'Componentes', group: 'General' },
   { id: 'providers', label: 'Proveedores', group: 'Modelos' },
   { id: 'models', label: 'Modelos', group: 'Modelos' },
   { id: 'governance', label: 'Gobernanza y presupuesto', group: 'Modelos' },
@@ -136,6 +153,8 @@ const SECTION_DESCRIPTIONS: Record<SettingsSection, string> = {
   plugins: 'Administra las extensiones nativas y su confianza explícita.',
   memory: 'Consulta el contexto y las lecciones que conserva el agente.',
   appearance: 'Disposición, tema y ventana. Los cambios se aplican al instante.',
+  student: 'Para entender un tema, un sistema o tu propio proyecto sin leer todo el código. Lo que el tutor afirma lleva su fuente.',
+  components: 'Piezas externas que usa la cabina (Ollama, Open Design, WSL/Docker). Estado real sondeado; nada se presenta instalado sin confirmación.',
   agents: 'Claude Code, Codex, Gemini CLI y OpenCode, cada uno con sus propias directrices.',
   accounts: 'Varias cuentas de Codex o Claude Code, cada una en su carpeta; si una agota su cuota, la orden sigue con la siguiente.',
   rules: 'Las reglas de programación o de seguridad que siguen todos los modos y agentes en este proyecto.',
@@ -560,6 +579,12 @@ export class UnifiedSettingsPanel {
       case 'appearance':
         this.renderAppearanceSection();
         break;
+      case 'student':
+        this.renderStudentSection();
+        break;
+      case 'components':
+        await this.renderComponentsSection();
+        break;
       case 'about':
         await this.renderAboutSection();
         break;
@@ -680,6 +705,40 @@ export class UnifiedSettingsPanel {
   }
 
   // -------------------------------------------------------------- Proveedores
+
+  /**
+   * Prueba del usuario 24-nov: modelos marcados «gratis» y «disponibles» que no
+   * respondían. Al guardar una clave se actualiza el catálogo y se sondea en
+   * segundo plano un puñado de modelos gratuitos (primero los de proveedores
+   * con clave): una petición mínima a cada uno, sin coste. Los que fallan
+   * quedan con su salud medida y el router los evita; los que ya no existen
+   * se marcan no disponibles. El resultado se dice bajo el formulario.
+   */
+  private async checkKeyModels(label: string, provider: string): Promise<void> {
+    if (!this.core) return;
+    const say = (text: string, type: 'ok' | 'error' = 'ok') => {
+      this.keyFormMsg = { type, text };
+      if (this.section !== 'providers') return;
+      const body = this.container.querySelector<HTMLElement>('#settings-body');
+      if (!body) return;
+      this.setSectionMarkup(body, this.providersMarkup());
+      this.bindProvidersEvents(body);
+    };
+    say(`Clave "${label}" guardada para ${provider}. Comprobando qué modelos gratuitos responden…`);
+    try {
+      await this.core.discoverModels();
+      const r = (await this.core.probeHealth(KEY_PROBE_MODELS)) as unknown as Record<string, number> | null;
+      const probed = Number(r?.probed ?? 0);
+      const ok = Number(r?.ok ?? 0);
+      const gone = Number(r?.disabled_not_found ?? 0);
+      this.providersLoaded = false;
+      say(probed
+        ? `Clave "${label}" guardada. De ${probed} modelos gratuitos probados, ${ok} responden${probed - ok ? ` y ${probed - ok} no (el reparto automático los evita)` : ''}${gone ? `; ${gone} ya no existen y quedan como no disponibles` : ''}. Más detalle en Salud.`
+        : `Clave "${label}" guardada. No había modelos gratuitos que probar con esta clave.`);
+    } catch (e) {
+      say(`Clave "${label}" guardada, pero no pude comprobar sus modelos: ${errText(e)}`, 'error');
+    }
+  }
 
   private async renderProvidersSection(): Promise<void> {
     const body = this.container.querySelector<HTMLElement>('#settings-body');
@@ -911,6 +970,7 @@ export class UnifiedSettingsPanel {
         this.connectOffer = null;
         this.providersLoaded = false;
         await this.renderProvidersSection();
+        void this.checkKeyModels(label, provider);
       } catch (e) {
         this.keyFormMsg = { type: 'error', text: errText(e) };
         this.setSectionMarkup(body, this.providersMarkup());
@@ -2529,6 +2589,287 @@ export class UnifiedSettingsPanel {
         if (id) {
           tm.applyTheme(id);
           this.renderAppearanceSection();
+        }
+      });
+    });
+  }
+
+  /**
+   * Modo Student (maqueta v2 aprobada, página 1; D2 del encargo): sección
+   * nueva del grupo General, debajo de Apariencia. Activa el tercer botón
+   * de la barra de modos; desactivarlo no borra los estudios (`.student/`).
+   */
+  private renderStudentSection(): void {
+    const body = this.container.querySelector<HTMLElement>('#settings-body');
+    if (!body) return;
+    const s = loadStudentSettings();
+
+    const field = (title: string, hint: string, control: string): string =>
+      `<div class="field"><div><span class="field__label">${esc(title)}</span><div class="field__hint">${hint}</div></div><div>${control}</div></div>`;
+
+    const seg = <K extends keyof StudentSettings>(key: K, options: Array<[StudentSettings[K], string]>): string =>
+      `<div class="switch-group" role="radiogroup" aria-label="${esc(key)}">${options
+        .map(([v, label]) => `<button class="switch-group__item${s[key] === v ? ' is-active' : ''}" type="button" role="radio" aria-checked="${s[key] === v}" data-st-set="${esc(key)}" data-st-val="${esc(String(v))}">${esc(label)}</button>`)
+        .join('')}</div>`;
+
+    this.setSectionMarkup(body, `
+      <div class="col" style="gap:12px;max-width:940px">
+        <section class="card">
+          <div class="card__title">Modo Student</div>
+          <div class="card__subtitle">Para entender un tema, un sistema o tu propio proyecto sin tener que leer todo el código. Lo que el tutor afirma lleva su fuente.</div>
+          ${field('Activar el modo Student', 'Añade «Student» a la barra superior. Desactivarlo no borra tus estudios.', seg('enabled', [[true, 'Activado'], [false, 'Desactivado']]))}
+          ${field('Función al abrir', 'Puedes cambiarla en cada estudio.', seg('fn', [['learning', 'Aprendizaje'], ['empresa', 'Empresa Tech']]))}
+          ${field('Modelos del tutor', 'Gratis y locales primero; los de pago solo si los autorizas en Gobernanza. El modelo concreto se elige en el panel del tutor y donde se genera, con «Automático» por defecto.', seg('tutorModels', [['free-local', 'Gratis / local'], ['hybrid', 'Híbrido'], ['paid-first', 'Prioriza pago']]))}
+          ${field(`Tus modelos, en orden (hasta ${STUDENT_MODEL_CHAIN_MAX})`, 'Con estos genera el contenido y responde el tutor. Si uno falla, pasa al siguiente y, al final, al automático. El primero sale elegido en el tutor; los demás, arriba de su lista. Los de pago solo se usan si Gobernanza los permite.', `<div id="student-model-chain" class="col" style="gap:6px;min-width:280px"><span class="card__subtitle" role="status">Cargando modelos…</span></div>`)}
+          ${field('Cómo prepara el modelo la ruta', 'Por defecto, una lección cada vez, al abrirla. «Ir adelantando» prepara en segundo plano las lecciones abiertas y la siguiente, la práctica y el laboratorio; «Toda la ruta» lo hace todo al crearla y gasta más llamadas al modelo. Lo preparado se guarda en el estudio.', seg('routeGen', [['one', 'Una por una'], ['ahead', 'Ir adelantando'], ['all', 'Toda la ruta']]))}
+          ${field('Apariencia de Student', 'Por defecto, la de la cabina. «Claro» (papel) solo cambia Student; también con el botón sol/luna junto a la búsqueda.', seg('theme', [['cabin', 'Como la cabina'], ['papel', 'Claro']]))}
+          ${field('Investigación en internet', 'Lo consultado se guarda con fuente y fecha en <code>.student/research/</code>.', seg('research', [['ask', 'Preguntar'], ['always', 'Siempre'], ['never', 'Nunca']]))}
+          ${field('Racha y XP', 'Visibles y discretos. Empresa Tech no los usa.', seg('gamification', [['show', 'Mostrar'], ['hide', 'Ocultar']]))}
+        </section>
+        <section class="card">
+          <div class="card__title">Lo que Student usa de Componentes</div>
+          <div class="card__subtitle">Ollama (modelos locales), Open Design y WSL/Docker se instalan y verifican en Configuración › Componentes, que es de toda la cabina.</div>
+          <div id="student-components" style="display:flex;flex-wrap:wrap;gap:8px;margin-top:8px"><span class="card__subtitle" role="status">${esc(STUDENT_COMPONENTS_LOADING_TEXT)}</span></div>
+          <div style="margin-top:10px"><button class="btn btn--sm" type="button" id="student-open-components">Abrir Componentes</button></div>
+        </section>
+      </div>`);
+
+    body.querySelector('#student-open-components')?.addEventListener('click', () => {
+      this.showSection('components');
+    });
+
+    body.querySelectorAll<HTMLElement>('[data-st-set]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const key = btn.dataset.stSet as keyof StudentSettings;
+        const raw = btn.dataset.stVal ?? '';
+        const value = key === 'enabled' ? raw === 'true' : raw;
+        saveStudentSettings({ [key]: value } as Partial<StudentSettings>);
+        this.renderStudentSection();
+      });
+    });
+
+    // «Lo que Student usa de Componentes» (maqueta v2, pág. 1): píldoras con
+    // el estado REAL sondeado por el host. El panel pasa por tres estados
+    // visibles —cargando (con tope de 15 s), resultado y error con su motivo y
+    // «Reintentar»—. Si la sonda falla se dice, nunca se inventa un estado.
+    this.loadStudentComponents();
+    void this.loadStudentModelChain();
+  }
+
+  /**
+   * Orden 7 (24-nov): hasta 5 modelos en orden. Cada puesto es un selector con
+   * los modelos de texto disponibles (proveedor con clave activa o local); un
+   * modelo guardado que ya no está se sigue viendo, marcado, para poder quitarlo.
+   */
+  private async loadStudentModelChain(): Promise<void> {
+    const host = this.container.querySelector<HTMLElement>('#student-model-chain');
+    if (!host) return;
+    if (!this.core) {
+      host.innerHTML = '<span class="card__subtitle" role="alert">El puente no está disponible para leer los modelos.</span>';
+      return;
+    }
+    let options: Array<{ id: string; label: string }>;
+    try {
+      options = tutorModelOptions(await this.core.listProviders());
+    } catch (e) {
+      if (this.section !== 'student') return;
+      host.innerHTML = `<span class="card__subtitle" role="alert">No pude leer los modelos disponibles: ${esc(errText(e))}</span>`;
+      return;
+    }
+    if (this.section !== 'student') return;
+    const current = this.container.querySelector<HTMLElement>('#student-model-chain');
+    if (!current) return;
+    const chain = loadStudentSettings().modelChain;
+    const slots = Array.from({ length: STUDENT_MODEL_CHAIN_MAX }, (_, i) => chain[i] ?? '');
+    const optionHtml = (id: string) => {
+      const known = options.some((o) => o.id === id);
+      const extra = id && !known ? `<option value="${escapeAttribute(id)}" selected>${esc(id)} (no disponible ahora)</option>` : '';
+      return `<option value="" ${id ? '' : 'selected'}>—</option>${extra}${options
+        .map((o) => `<option value="${escapeAttribute(o.id)}" ${o.id === id ? 'selected' : ''}>${esc(o.label)}</option>`)
+        .join('')}`;
+    };
+    current.innerHTML = slots
+      .map((id, i) => `<label style="display:flex;gap:8px;align-items:center"><span class="field__hint" style="width:1.5em;text-align:right">${i + 1}.</span><select class="input" data-st-chain="${i}" aria-label="Modelo ${i + 1} de Student">${optionHtml(id)}</select></label>`)
+      .join('') + (options.length ? '' : '<span class="field__hint">No hay modelos de texto con clave activa ni locales: añádelos en Proveedores o en Componentes.</span>');
+    current.querySelectorAll<HTMLSelectElement>('[data-st-chain]').forEach((sel) => {
+      sel.addEventListener('change', () => {
+        const picked = Array.from(current.querySelectorAll<HTMLSelectElement>('[data-st-chain]')).map((x) => x.value);
+        const next = parseModelChain(picked);
+        // El primero sale elegido en el tutor (orden 7).
+        saveStudentSettings({ modelChain: next, tutorModel: next[0] ?? '' });
+        void this.loadStudentModelChain();
+      });
+    });
+  }
+
+  /**
+   * Carga (y recarga si se pulsa «Reintentar») el panel de componentes de
+   * Student. Reutiliza `components.probe`; no hay una segunda sonda. La
+   * respuesta se traduce con `studentComponentsView` para que texto, orden y
+   * regla «no instalado» sean los mismos que en Configuración › Componentes.
+   */
+  private loadStudentComponents(): void {
+    const host = this.container.querySelector<HTMLElement>('#student-components');
+    if (!host) return;
+    if (!this.core) {
+      this.showStudentComponentsError('El puente no está disponible para sondear los componentes.');
+      return;
+    }
+    const core = this.core;
+    let settled = false;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const finish = (): boolean => {
+      if (settled) return false;
+      settled = true;
+      if (timer !== undefined) clearTimeout(timer);
+      return true;
+    };
+    host.innerHTML = `<span class="card__subtitle" role="status">${esc(STUDENT_COMPONENTS_LOADING_TEXT)}</span>`;
+    timer = setTimeout(() => {
+      if (!finish() || this.section !== 'student') return;
+      this.showStudentComponentsError(STUDENT_COMPONENTS_TIMEOUT_TEXT);
+    }, 15000);
+    core.componentsProbe().then((res) => {
+      if (!finish() || this.section !== 'student') return;
+      const current = this.container.querySelector<HTMLElement>('#student-components');
+      if (!current) return;
+      const view = studentComponentsView(res);
+      if (view.kind === 'error') {
+        current.innerHTML = this.studentComponentsErrorMarkup(view.reason);
+        this.bindStudentComponentsRetry(current);
+        return;
+      }
+      current.innerHTML = view.components
+        .map((c) => `<span class="pill ${componentPillClass(c.state)}"><span class="pill__dot"></span>${esc(c.name)} · ${esc(componentStateLabel(c.state))}</span>`)
+        .join(' ');
+    }).catch((e) => {
+      if (!finish() || this.section !== 'student') return;
+      this.showStudentComponentsError(errText(e));
+    });
+  }
+
+  private showStudentComponentsError(reason: string): void {
+    const host = this.container.querySelector<HTMLElement>('#student-components');
+    if (!host) return;
+    host.innerHTML = this.studentComponentsErrorMarkup(reason);
+    this.bindStudentComponentsRetry(host);
+  }
+
+  private studentComponentsErrorMarkup(reason: string): string {
+    return `<span class="card__subtitle" role="alert" style="color:var(--danger,#c0392b)">No se pudieron sondear los componentes${reason ? `: ${esc(reason)}` : '.'}</span> <button class="btn btn--sm" type="button" data-comp-retry>Reintentar</button>`;
+  }
+
+  private bindStudentComponentsRetry(host: HTMLElement): void {
+    host.querySelector<HTMLButtonElement>('[data-comp-retry]')?.addEventListener('click', () => {
+      this.loadStudentComponents();
+    });
+  }
+
+  /**
+   * F2 (D4, maqueta v2 pág. 10): «Componentes» — sección de TODA la cabina,
+   * no solo de Student. Cada fila muestra el estado real que devuelve
+   * `components.probe` (wsl/docker/ollama/opendesign): versión, tamaño,
+   * origen, modos que lo usan y el detalle de la sonda. La única pieza
+   * instalable desde aquí hoy es un modelo de Ollama (`ollama pull` +
+   * verificación en `ollama list`); el resto enlaza a su origen o dice qué
+   * falta. Un componente no instalado NUNCA se presenta como instalado.
+   */
+  private async renderComponentsSection(): Promise<void> {
+    const body = this.container.querySelector<HTMLElement>('#settings-body');
+    if (!body || !this.core) return;
+    this.setSectionMarkup(body, this.loadingBlock('Sondeando componentes…'));
+    const core = this.core;
+    let components: ComponentInfo[] = [];
+    let probeError = '';
+    try {
+      const res = await core.componentsProbe();
+      components = res?.components ?? [];
+    } catch (e) {
+      probeError = errText(e);
+    }
+    if (this.section !== 'components') return;
+
+    const pill = (state: string): string =>
+      `<span class="pill ${componentPillClass(state)}"><span class="pill__dot"></span>${esc(componentStateLabel(state))}</span>`;
+
+    const meta = (c: ComponentInfo): string =>
+      [c.version, c.size, c.origin, c.modes ? `Modos: ${c.modes}` : '']
+        .filter(Boolean)
+        .map((s) => `<span class="card__subtitle">${esc(s)}</span>`)
+        .join(' · ');
+
+    const row = (c: ComponentInfo): string => {
+      let action = '';
+      if (c.id === 'opendesign' && (c.state === 'installed-stopped' || c.state === 'running')) {
+        action = `<button class="btn btn--sm" type="button" data-od-launch>Arrancar</button>`;
+      }
+      if (c.installable === 'ollama-model') {
+        action += `<span class="components-install" style="display:inline-flex;align-items:center;gap:6px;flex-wrap:wrap">
+          <input class="select" type="text" data-model-input placeholder="nombre:tag (p. ej. llama3.2:1b)" aria-label="Modelo de Ollama" style="width:170px" />
+          <button class="btn btn--sm" type="button" data-model-install>Instalar modelo</button>
+          <span class="card__subtitle" data-model-status></span>
+        </span>`;
+      }
+      return `<div class="settings-row" data-component="${esc(c.id)}">
+        <div class="settings-row__k"><b>${esc(c.name)}</b><small>${esc(c.detail)}</small>${meta(c)}</div>
+        <div class="settings-row__v">${pill(c.state)}${action}</div>
+      </div>`;
+    };
+
+    this.setSectionMarkup(body, `
+      <div class="col" style="gap:12px;max-width:940px">
+        <section class="card">
+          <div class="card__title">Componentes</div>
+          <div class="card__subtitle">Piezas externas que usa la cabina en cualquier modo. El estado se sondea en vivo: si una pieza falta o la sonda falla, aquí se dice — nunca se muestra como instalada.</div>
+          ${probeError ? `<div class="card settings-error" role="alert">No se pudieron sondear los componentes: ${esc(probeError)}</div>` : ''}
+          ${components.length ? components.map(row).join('') : (probeError ? '' : '<div class="empty-state"><span>Sin datos de la sonda.</span></div>')}
+        </section>
+        <p class="card__subtitle">Cada instalación se verifica antes de declararse: el modelo debe aparecer en <code>ollama list</code> y el registro queda en el directorio de datos de la cabina. Reintentar es seguro: <code>ollama pull</code> reanuda la descarga.</p>
+      </div>`);
+
+    // Arrancar Open Design (misma sonda que la barra de estado).
+    body.querySelectorAll<HTMLButtonElement>('[data-od-launch]').forEach((btn) => {
+      btn.addEventListener('click', async () => {
+        btn.disabled = true;
+        btn.textContent = 'Arrancando…';
+        try {
+          const res = await core.openDesignLaunch();
+          if (res?.state === 'running' && res.url) {
+            await core.openPath(res.url);
+          }
+          await this.renderComponentsSection();
+        } catch {
+          btn.disabled = false;
+          btn.textContent = 'Arrancar';
+        }
+      });
+    });
+
+    // Instalar modelo de Ollama: nombre validado en el host; el resultado
+    // solo se celebra si el host devolvió state:"installed" tras verificar.
+    body.querySelectorAll<HTMLButtonElement>('[data-model-install]').forEach((btn) => {
+      btn.addEventListener('click', async () => {
+        const rowEl = btn.closest<HTMLElement>('[data-component]');
+        const input = rowEl?.querySelector<HTMLInputElement>('[data-model-input]');
+        const status = rowEl?.querySelector<HTMLElement>('[data-model-status]');
+        const model = (input?.value ?? '').trim();
+        if (!model) {
+          if (status) status.textContent = 'Escribe el nombre del modelo.';
+          return;
+        }
+        btn.disabled = true;
+        if (status) status.textContent = `Descargando ${model}…`;
+        try {
+          const res = await core.componentsInstall('ollama-model', model);
+          if (status) status.textContent = res?.detail ?? (res?.state === 'installed' ? 'Instalado y verificado.' : 'Falló.');
+          if (res?.state === 'installed') {
+            input!.value = '';
+            await this.renderComponentsSection();
+          }
+        } catch (e) {
+          if (status) status.textContent = errText(e);
+        } finally {
+          btn.disabled = false;
         }
       });
     });

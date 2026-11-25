@@ -140,12 +140,18 @@ export function indicadorContextoHtml(uso: UsoContexto, op: OpcionesIndicador): 
           ? `<button class="btn btn--sm ctx-meter__compact" type="button" id="${ID_COMPACTAR_COMPOSITOR}" title="Resume el historial de la conversación para liberar contexto del modelo">Compactar ahora</button>`
           : '');
   }
+  // Prueba del usuario 24-nov: un anillo que se va llenando, como en las demás
+  // IDE; el número y «Estimado» solo al pasar el ratón o con el foco (la
+  // tarjeta «Contexto» de la derecha ya los muestra siempre).
   return (
-    `<span class="ctx-meter__gauge" role="meter" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${pct}" ` +
-    `aria-label="${escAttr(etiquetaContexto(pct))}" title="${escAttr(detalle)}">` +
-    `<span class="ctx-meter__track" aria-hidden="true"><span class="ctx-meter__fill" style="width:${pct}%;background:${COLOR_NIVEL[nivel]}"></span></span>` +
-    `<span class="ctx-meter__pct" data-ctx-pct>${pct} %</span>` +
-    `<span class="ctx-meter__label">Estimado</span>` +
+    `<span class="ctx-meter__gauge" role="meter" tabindex="0" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${pct}" ` +
+    `aria-label="${escAttr(etiquetaContexto(pct))}">` +
+    `<svg class="ctx-meter__ring" viewBox="0 0 20 20" width="18" height="18" aria-hidden="true">` +
+    `<circle class="ctx-meter__track" cx="10" cy="10" r="8"/>` +
+    `<circle class="ctx-meter__fill" cx="10" cy="10" r="8" pathLength="100" style="stroke-dasharray:${pct} 100;stroke:${COLOR_NIVEL[nivel]}"/>` +
+    `</svg>` +
+    `<span class="ctx-meter__tip" aria-hidden="true"><span class="ctx-meter__pct" data-ctx-pct>${pct} %</span>` +
+    `<span class="ctx-meter__label">Estimado</span><span class="ctx-meter__detail">${escAttr(detalle)}</span></span>` +
     `</span>` +
     accion
   );

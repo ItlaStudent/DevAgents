@@ -126,6 +126,19 @@ zig build secrets-check
 zig build bench-scheduler
 ```
 
+## Student mode
+
+Student mode is off by default. Turn it on in **Settings › Student mode**; a **Student** button then appears next to Agent and Dev. Turning it off hides the button and returns to Agent; it never deletes studies.
+
+- **Home** shows where you left off, how to start a study (*Choose folder* asks Windows for permission to that folder; *Open project* uses the current working folder) and your week. Choosing the folder of an existing study opens that study instead of creating a duplicate.
+- **Learn** is where content is generated and followed: the optional placement exam, the route and each lesson. Without the exam, *Start the route* begins at the first topic with every topic marked as new; the exam can be taken later and then adjusts the route without losing finished lessons.
+- **Route**: finishing the current lesson animates the path to the next stop. Finished lessons can be reviewed; reviewing does not undo progress.
+- **Models**: content and the tutor use the same model. Choose it in the tutor panel, next to an error, or set an ordered list of up to five models in **Settings › Student mode**; if one fails, the next is tried, then the automatic router, then an installed CLI with free models or a subscription. Governance still applies (for example, *Free only*).
+- **While generating**, the studies bar stays available, you can switch tabs, and a counter shows how long it has been running; *Cancel* frees Student at once and a late answer is discarded.
+- **Errors** are shown in one line with actions; the technical detail is folded under *Show detail*.
+- **Folder permission**: folders granted with the Windows dialog are remembered across restarts. A folder granted with an older version may ask once again with *Give access to the folder*.
+- **Components** in the status bar lists Ollama, WSL, Docker and Open Design as installed (green) or not installed (grey), using the same read-only probe as Settings › Components.
+
 ## Blocked / Deuda Declarada
 
 The table preserves the initial migration snapshot (2026-07-30). Read “Today” for the current status; source of truth is `la documentación interna` and the cited CK IDs.

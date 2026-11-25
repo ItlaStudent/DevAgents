@@ -730,6 +730,14 @@ pub const Router = struct {
         // `local_only` el JOIN con api_keys desaparece (los proveedores locales
         // no tienen clave) y el filtro es p.is_local.
         const mode = request.governance_mode orelse self.getGovernanceMode();
+        // Prueba del usuario 24-nov: en Híbrido, «Automático» elegía
+        // google/gemini-4-neon (de pago) para planificar con CERO llamadas de pago
+        // autorizadas; el gate de spend_budget lo rechazaba (BudgetDenied) y la
+        // orden moría sin probar ningún gratuito. Sin autorización, un candidato
+        // de pago no puede salir nunca: en Híbrido no entra al ranking.
+        // «Prioriza pago» no se toca: ahí la persona pidió pago y el aviso de
+        // cupo le dice dónde autorizarlo.
+        const paid_unusable = mode == .hybrid and @import("spend_budget.zig").estado(self.catalog).restantes() == 0;
         // F9 (§8): parámetros ENLAZADOS, no interpolación (antes allocPrint {d}/{s}).
         const stmt = try self.catalog.prepare(if (mode == .local_only)
             \\SELECT p.id, p.name, m.id, m.model_name, 0, m.is_free, m.is_favorite, s.score,
@@ -775,10 +783,13 @@ pub const Router = struct {
                 .paid_tier_first => {
                     if (is_free) continue;
                 },
+                .hybrid => {
+                    if (paid_unusable and !is_free) continue;
+                },
                 // En local_only el SQL ya filtró por p.is_local: el JOIN con
                 // api_keys no existe en esa consulta (los locales no tienen
                 // clave), así que aquí no queda nada que descartar.
-                .hybrid, .local_only => {},
+                .local_only => {},
             }
             // FIRE-2026-07-10: los modelos que no generan texto NO entran al ranking.
             // Penalizarlos en el prior no bastaba por dos vías reales: (a) model_scores
@@ -1250,6 +1261,9 @@ fn countLedgerEscalations(conn: db.Connection) !i32 {
 }
 
 fn seedDemoCatalog(conn: db.Connection) !void {
+    // 24-nov: con pago disponible (llamadas autorizadas). Sin ellas, Híbrido no
+    // ofrece el modelo de pago: lo prueba «GOBERNANZA-HIBRIDO 24-nov».
+    try @import("spend_budget.zig").autorizar(conn, 100);
     try conn.exec("INSERT INTO providers (id, name, base_url, api_style, is_free_tier) VALUES (1, 'OpenCode', 'local://opencode', 'opencode', 1)");
     try conn.exec("INSERT INTO providers (id, name, base_url, api_style, is_free_tier) VALUES (2, 'OpenRouterPaid', 'https://openrouter.ai/api/v1', 'openai', 0)");
     try conn.exec("INSERT INTO api_keys (id, provider_id, label, key_ciphertext, quota_limit, quota_used, status) VALUES (1, 1, 'free-a', x'00', 10, 0, 'active')");
@@ -1348,6 +1362,55 @@ test "GOBERNANZA-HIBRIDO: planificar y auditar van a PAGO sin exigir justificaci
     defer ledger.finalize(stmt);
     try std.testing.expect(db.c.sqlite3_step(stmt) == db.c.SQLITE_ROW);
     try std.testing.expectEqual(@as(i32, 2), db.c.sqlite3_column_int(stmt, 0));
+}
+
+test "GOBERNANZA-HIBRIDO 24-nov: sin llamadas de pago autorizadas, planificar va a un gratuito" {
+    const allocator = std.testing.allocator;
+    var catalog = try db.Connection.open(allocator, ":memory:");
+    defer catalog.close();
+    var migrator = db.Migrator.init(allocator);
+    try migrator.migrate(catalog, &db.catalog_schema);
+    try seedDemoCatalog(catalog); // 2 free + 1 paid
+    try @import("spend_budget.zig").autorizar(catalog, 0); // como recién instalado: 0 de pago
+    var router = Router.init(allocator, catalog, null, 1);
+    defer router.deinitHealthCache();
+    try router.setGovernanceMode(.hybrid);
+    try router.seedInitialScores();
+    for ([_]TaskType{ .planificar, .auditar, .programar }) |tt| {
+        var c = try router.route(.{ .task_type = tt, .required_context = 8000 });
+        defer c.deinit(allocator);
+        try std.testing.expect(c.is_free);
+    }
+    var all = try router.rankCandidates(.{ .task_type = .planificar, .required_context = 8000 });
+    defer {
+        for (all.items) |c| c.deinit(allocator);
+        all.deinit(allocator);
+    }
+    for (all.items) |c| try std.testing.expect(c.is_free);
+    // En cuanto se autoriza una llamada de pago, vuelve a ser candidato.
+    try @import("spend_budget.zig").autorizar(catalog, 1);
+    var paid = try router.route(.{ .task_type = .planificar, .required_context = 8000 });
+    defer paid.deinit(allocator);
+    try std.testing.expect(!paid.is_free);
+}
+
+test "Auditoría 24-nov #2: un modelo marcado gratis de un proveedor sin capa gratuita cuenta como de pago" {
+    const allocator = std.testing.allocator;
+    var catalog = try db.Connection.open(allocator, ":memory:");
+    defer catalog.close();
+    var migrator = db.Migrator.init(allocator);
+    try migrator.migrate(catalog, &db.catalog_schema);
+    try catalog.exec("INSERT INTO providers (id, name, base_url, api_style, is_free_tier) VALUES (1, 'DeepSeek', 'https://api.deepseek.com/v1', 'openai', 0)");
+    try catalog.exec("INSERT INTO providers (id, name, base_url, api_style, is_free_tier) VALUES (2, 'Groq', 'https://api.groq.com/openai/v1', 'openai', 1)");
+    // is_free=1 heredado de cuando DeepSeek estaba marcado «free tier».
+    try catalog.exec("INSERT INTO models (id, provider_id, model_name, is_free, available) VALUES (1, 1, 'deepseek-chat', 1, 1)");
+    try catalog.exec("INSERT INTO models (id, provider_id, model_name, is_free, available) VALUES (2, 2, 'llama-x', 1, 1)");
+    try std.testing.expect(!catalogModelIsFree(catalog, "DeepSeek", "deepseek-chat"));
+    try std.testing.expect(catalogModelIsFree(catalog, "Groq", "llama-x"));
+    try std.testing.expectEqual(@import("spend_budget.zig").Decision.denegado, @import("spend_budget.zig").decidir(catalog, catalogModelIsFree(catalog, "DeepSeek", "deepseek-chat")));
+    for (@import("providers").providers.ALL_PROVIDERS) |p| {
+        if (std.mem.eql(u8, p.name, "DeepSeek")) try std.testing.expect(!p.is_free_tier);
+    }
 }
 
 test "GOBERNANZA-HIBRIDO: una etapa de pago cae al free si no hay ningun candidato de pago" {
@@ -2126,6 +2189,9 @@ test "LOCAL-ONLY: rankCandidates devuelve solo modelos locales, sin exigir clave
 
     // En modo normal el proveedor local no entra al ranking (sin clave activa):
     // es la misma asimetría que antes, solo que ahora local_only sí lo ve.
+    // (24-nov: el único de nube es de pago; Híbrido solo lo ofrece con llamadas
+    // de pago autorizadas.)
+    try @import("spend_budget.zig").autorizar(catalog, 1);
     var cloud = try router.rankCandidates(.{ .task_type = .programar, .required_context = 8000, .governance_mode = .hybrid });
     defer {
         for (cloud.items) |c| c.deinit(allocator);
@@ -2172,11 +2238,15 @@ test "T4: Fictional model registered in catalog.db works in router without touch
 
 /// Free policy uses catalog metadata; unknown models are never classified free.
 pub fn catalogModelIsFree(catalog: db.Connection, provider: []const u8, model: []const u8) bool {
-    const stmt = catalog.prepare("SELECT m.is_free FROM models m JOIN providers p ON m.provider_id = p.id WHERE p.name = ? AND m.model_name = ? LIMIT 1") catch return false;
+    // Auditoría de Devin 24-nov (#2): un modelo de un proveedor que no es
+    // «free tier» nunca es gratuito, aunque un descubrimiento anterior lo dejara
+    // marcado (DeepSeek lo estaba): el presupuesto de pago decide con esto.
+    const stmt = catalog.prepare("SELECT m.is_free, p.is_free_tier FROM models m JOIN providers p ON m.provider_id = p.id WHERE p.name = ? AND m.model_name = ? LIMIT 1") catch return false;
     defer catalog.finalize(stmt);
     db.bindText(stmt, 1, provider) catch return false;
     db.bindText(stmt, 2, model) catch return false;
     if (db.c.sqlite3_step(stmt) != db.c.SQLITE_ROW or db.c.sqlite3_column_int(stmt, 0) != 1) return false;
+    if (db.c.sqlite3_column_int(stmt, 1) != 1) return false;
     if (std.ascii.eqlIgnoreCase(provider, "OpenCode")) return model_roster.isOpenCodeKnownFree(model);
     return true;
 }

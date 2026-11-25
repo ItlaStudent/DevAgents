@@ -289,6 +289,26 @@ pub fn localCallTimeoutMs(base_ms: u64, prompt_bytes: usize, tool_session: bool)
     return @min(LOCAL_CALL_TIMEOUT_MAX_MS, @max(base_ms, base_ms +| reading_ms));
 }
 
+/// Plazo de un intento en la nube dentro de una llamada con presupuesto. Con
+/// varios candidatos, 20 s cada uno para poder pasar al siguiente. Con UNO solo
+/// (el modelo que eligió la persona, o el último que queda) no hay siguiente:
+/// recortarle a 20 s solo garantizaba el fallo. Prueba del usuario 24-nov: la
+/// orden en Colmena con Nemotron elegido murió a los 20,0 s mientras el modelo
+/// seguía razonando (31 trozos de razonamiento recibidos).
+pub fn cloudAttemptMs(remaining_ms: u64, remaining_candidates: u64, last_model: bool) u64 {
+    if (last_model) return @max(1, remaining_ms);
+    return @max(1, @min(20_000, remaining_ms / @max(1, remaining_candidates)));
+}
+
+test "24-nov: un único candidato en la nube usa todo el presupuesto; con varios, 20 s cada uno" {
+    try std.testing.expectEqual(@as(u64, 180_000), cloudAttemptMs(180_000, 1, true));
+    try std.testing.expectEqual(@as(u64, 20_000), cloudAttemptMs(180_000, 3, false));
+    try std.testing.expectEqual(@as(u64, 10_000), cloudAttemptMs(30_000, 3, false));
+    // Sin contar alternativas (determinista o herramientas) pero habiéndolas: sigue el tope de 20 s.
+    try std.testing.expectEqual(@as(u64, 20_000), cloudAttemptMs(180_000, 1, false));
+    try std.testing.expectEqual(@as(u64, 1), cloudAttemptMs(0, 1, true));
+}
+
 pub fn getModelCallTimeoutMs() u64 {
     var buf: [64]u8 = undefined;
     var len = GetEnvironmentVariableA("DEVAGENTS_MODEL_CALL_TIMEOUT_MS", &buf, @intCast(buf.len));
@@ -2760,6 +2780,15 @@ pub const LiveLlm = struct {
                         previous_candidate = candidate;
                     }
                 }
+                // ¿Queda de verdad otro modelo distinto después de este?
+                // (`remaining_candidates` vale 1 también cuando no se cuentan.)
+                var other_models = false;
+                for (self.lives[live_index + 1 ..]) |candidate| {
+                    if (empty_providers.isBurnt(candidate.cfg.name)) continue;
+                    if (std.mem.eql(u8, live.cfg.name, candidate.cfg.name) and std.mem.eql(u8, live.model, candidate.model)) continue;
+                    other_models = true;
+                    break;
+                }
                 if (retry_prompt) |retry| {
                     if (handoff_prompt != null or self.prepared_handoff) {
                         const catalog = if (self.cm) |cm| cm.db else {
@@ -2789,7 +2818,7 @@ pub const LiveLlm = struct {
                 const attempt_ms = if (live.cfg.is_local)
                     @max(1, @min(self.callTimeoutFor(live, system_prompt.len + attempt_prompt.len), remaining_ms))
                 else
-                    @max(1, @min(20_000, remaining_ms / remaining_candidates));
+                    cloudAttemptMs(remaining_ms, remaining_candidates, !other_models);
                 self.buffer.clearRetainingCapacity();
                 const attempt_started_ms = GetTickCount64();
                 const call_result = if (self.object_call_budget_ms != null)
@@ -8163,9 +8192,14 @@ test "E5.24 vision public probe rejects locals unknown paid and absent models be
     try catalog.exec("INSERT INTO models (provider_id, model_name, is_free, available) SELECT id, 'models/gemini-pro-latest', 0, 1 FROM providers WHERE name='Gemini'");
     try std.testing.expect(probeModelVision(a, path, runtime, "Gemini", "models/gemini-pro-latest") == null);
     try std.testing.expect(probeModelVision(a, path, runtime, "Gemini", "missing") == null);
+    // 24-nov (auditoría #2): bajo un proveedor sin capa gratuita nada es gratis;
+    // el modelo gratuito sin clave va en uno con capa gratuita.
     try catalog.exec("INSERT INTO models (provider_id, model_name, is_free, available) SELECT id, 'gemini-free-fixture', 1, 1 FROM providers WHERE name='Gemini'");
-    try std.testing.expect(model_router.catalogModelIsFree(catalog, "Gemini", "gemini-free-fixture"));
-    try std.testing.expect(probeModelVision(a, path, runtime, "Gemini", "gemini-free-fixture") == null);
+    try std.testing.expect(!model_router.catalogModelIsFree(catalog, "Gemini", "gemini-free-fixture"));
+    try catalog.exec("INSERT INTO providers (name, base_url, api_style, is_free_tier) VALUES ('Google AI Studio', 'https://generativelanguage.googleapis.com/v1beta', 'google_gemini', 1)");
+    try catalog.exec("INSERT INTO models (provider_id, model_name, is_free, available) SELECT id, 'gemini-free-fixture', 1, 1 FROM providers WHERE name='Google AI Studio'");
+    try std.testing.expect(model_router.catalogModelIsFree(catalog, "Google AI Studio", "gemini-free-fixture"));
+    try std.testing.expect(probeModelVision(a, path, runtime, "Google AI Studio", "gemini-free-fixture") == null);
 }
 
 test "E5.24 timed image clone owns all bytes and enforces count" {

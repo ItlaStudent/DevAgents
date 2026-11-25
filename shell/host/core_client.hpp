@@ -117,6 +117,8 @@ struct CoreApi {
   int (*external_limits_json)(void *, char **) = nullptr;
   int (*external_limits_set)(void *, const char *) = nullptr;
   int (*repo_search)(void *, const char *, char **) = nullptr;
+  // Student F4: generador de lecciones por pasos (motor, esquema validado).
+  int (*student_lesson_json)(void *, const char *, char **) = nullptr;
   int (*embeddings_config_json)(void *, char **) = nullptr;
   int (*embeddings_config_set)(void *, const char *) = nullptr;
   // E5.15: índice vectorial persistente + probe vivo de embeddings.
@@ -292,6 +294,10 @@ struct CoreApi {
   int (*plugins_dir)(void *, char **) = nullptr;
   // Una llamada al modelo sin planificador ni orden (decision D4).
   int (*complete_text)(void *, const char *, const char *, char **) = nullptr;
+  // Modo Student: modelo preferido primero, router y, como último recurso,
+  // una CLI con modelos gratuitos o suscripción (solo lectura).
+  int (*complete_text_pref)(void *, const char *, const char *, const char *,
+                            const char *, char **) = nullptr;
   // E5.18 (D-C5): Best-of-N — opción de la orden, tarjeta comparativa y
   // elección del ganador (aplica el worktree de la candidata sobre la padre).
   int (*order_set_best_of_n)(void *, void *, int, const char *) = nullptr;

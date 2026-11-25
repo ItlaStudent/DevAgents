@@ -52,7 +52,7 @@ function panel({ turnChars = [], attachments = [] } = {}) {
   return { p, meter, chips };
 }
 const lastDetail = () => published.at(-1).detail;
-const fillColor = html => (html.match(/class="ctx-meter__fill" style="width:(\d+)%;background:(#[0-9A-F]{6})"/) || [])[2];
+const fillColor = html => (html.match(/class="ctx-meter__fill"[^>]*style="stroke-dasharray:(\d+) 100;stroke:(#[0-9A-F]{6})"/) || [])[2];
 
 async function main() {
   // Costuras globales solo durante esta prueba: las demás del encadenado no las ven.
@@ -299,7 +299,8 @@ async function coherenciaConTarjeta(scenarios) {
           cardNow: document.querySelector('#rc .rc-context__track').getAttribute('aria-valuenow'),
           meterVisible: !host.hidden && getComputedStyle(host).display !== 'none',
           meterPct: meterPct && meterPct.textContent,
-          meterColor: meterFill && getComputedStyle(meterFill).backgroundColor,
+          meterColor: meterFill && getComputedStyle(meterFill).stroke,
+          tipHidden: (() => { const t = host.querySelector('.ctx-meter__tip'); return !!t && getComputedStyle(t).opacity === '0'; })(),
           meterNow: gauge && gauge.getAttribute('aria-valuenow'),
           label: gauge && gauge.getAttribute('aria-label'),
           cardLabel: document.querySelector('#rc .rc-context__label').textContent,
@@ -317,6 +318,7 @@ async function coherenciaConTarjeta(scenarios) {
       assert.equal(r.meterNow, r.cardNow, `${s.nombre}: mismo aria-valuenow`);
       assert.equal(r.label, `Contexto usado: ${s.detail.pct} % (estimado)`, `${s.nombre}: aria-label con el valor`);
       assert.equal(r.cardLabel, 'Estimado');
+      assert.equal(r.tipHidden, true, `${s.nombre}: el número y «Estimado» solo aparecen al pasar el ratón`);
     }
   } finally {
     child.kill();

@@ -93,7 +93,21 @@ const EXTERNAL_PROMPT =
     "Trabajas dentro de DevAgents en modo Directo: el usuario te habla desde la cabina como lo haría en tu terminal.\n" ++
     "- Si conversa o pregunta, responde con normalidad, en su idioma.\n" ++
     "- Si pide trabajo sobre el proyecto, hazlo de verdad en la carpeta indicada y, al terminar, di en pocas líneas qué hiciste y qué falta, sin inventar resultados.\n" ++
-    PROCESSES_NOTE;
+    // Prueba del usuario 24-nov (Sol por Codex): aquí iba PROCESSES_NOTE, que
+    // manda usar run_command, process_logs y process_stop, herramientas de
+    // DevAgents que un agente externo no tiene; Codex lo señaló como
+    // «herramientas anunciadas que faltan en la sesión».
+    EXTERNAL_TOOLS_NOTE;
+
+/// Lo que un agente externo necesita saber de las herramientas: usa las suyas.
+pub const EXTERNAL_TOOLS_NOTE =
+    "- Usa tus propias herramientas para leer, editar y ejecutar. Si la cabina no te deja ejecutar comandos (sus permisos están en Manual o Aceptar ediciones), dilo en una línea y pide al usuario que elija «Auto» en Permisos; no digas que lo ejecutaste.\n";
+
+test "Prueba del usuario 24-nov: el prompt de un agente externo no le anuncia herramientas de DevAgents" {
+    for ([_][]const u8{ "run_command", "process_logs", "process_stop", "background=true" }) |tool|
+        try std.testing.expect(std.mem.indexOf(u8, EXTERNAL_PROMPT, tool) == null);
+    try std.testing.expect(std.mem.indexOf(u8, EXTERNAL_PROMPT, "tus propias herramientas") != null);
+}
 
 /// Lo que Directo necesita para lanzar un agente externo; lo rellena el motor.
 pub const ExternalSetup = struct {
@@ -530,8 +544,16 @@ pub const DirectPlanner = struct {
             try allocator.dupe(u8, "");
         defer allocator.free(quoted);
         if (std.mem.eql(u8, error_name, "RateLimited")) {
-            if (diag.rate.daily)
+            if (diag.rate.daily) {
+                // Prueba del usuario 24-nov: en OpenRouter el límite diario de los
+                // modelos gratuitos es de la CUENTA («free-models-per-day»), no del
+                // modelo: tras este aviso el usuario probó otros tres gratuitos de
+                // OpenRouter y los tres dieron el mismo 429. Decir «otro modelo
+                // gratuito» le hacía gastar intentos.
+                if (std.ascii.eqlIgnoreCase(provider, "OpenRouter") or std.mem.indexOf(u8, said, "free-models-per-day") != null)
+                    return std.fmt.allocPrint(allocator, "Directo: {s}{s}{s} rechazó la petición: se agotó la cuota gratuita de hoy de tu cuenta de OpenRouter, que comparten todos sus modelos gratuitos.{s} No se reintentó para no gastar más llamadas. Otro modelo gratuito de OpenRouter tampoco responderá hasta que se renueve: prueba con otro proveedor, con una CLI o vuelve mañana.", .{ who, if (provider.len > 0) " de " else "", provider, quoted });
                 return std.fmt.allocPrint(allocator, "Directo: {s}{s}{s} rechazó la petición: se agotó la cuota gratuita de hoy para ese modelo.{s} No se reintentó para no gastar más llamadas. Prueba con otro modelo gratuito o vuelve mañana.", .{ who, if (provider.len > 0) " de " else "", provider, quoted });
+            }
             return std.fmt.allocPrint(allocator, "Directo: {s}{s}{s} limitó las peticiones (demasiadas en poco tiempo).{s} Espera un momento y reintenta, o prueba con otro modelo gratuito.", .{ who, if (provider.len > 0) " de " else "", provider, quoted });
         }
         if (std.mem.eql(u8, error_name, "QuotaExceeded"))
@@ -935,10 +957,21 @@ pub const SubscriptionPlanning = struct {
     label_len: usize = 0,
     /// Avisos de rotación de la última planificación (texto para la consola).
     notes: std.ArrayList(u8) = .empty,
+    /// Instrucción final añadida al prompt. Planificar pide JSON; el tutor de
+    /// Student (da_complete_text_pref) pide una respuesta de texto, igualmente
+    /// de solo lectura.
+    prompt_suffix: []const u8 = PLAN_SUFFIX,
+    /// Agentes (`agent:codex`…) que no se eligen: el tutor de Student los va
+    /// añadiendo cuando uno falla, para probar el siguiente.
+    exclude: []const []const u8 = &.{},
+    /// Proveedor (`agent:…`) elegido en la última llamada; vacío si ninguno.
+    last_provider_buf: [48]u8 = undefined,
+    last_provider_len: usize = 0,
 
     /// Tope de reloj de una planificación por CLI.
     pub const TIMEOUT_MS: u64 = 10 * 60 * 1000;
     const PLAN_SUFFIX = "\n\nDevuelve solo el JSON solicitado en tu respuesta final, sin texto alrededor. No escribas archivos ni ejecutes comandos: solo puedes leer el proyecto.";
+    pub const ANSWER_SUFFIX = "\n\nResponde en tu mensaje final con exactamente lo que se pide arriba. No escribas archivos ni ejecutes comandos: solo puedes leer el proyecto.";
 
     pub fn init(allocator: std.mem.Allocator) SubscriptionPlanning {
         return .{ .allocator = allocator, .external = .{ .timeout_ms = TIMEOUT_MS, .max_turns = 40 } };
@@ -980,7 +1013,7 @@ pub const SubscriptionPlanning = struct {
             self.external.catalog_json = self.loaded_catalog;
         }
         const catalog = self.external.catalog_json orelse return null;
-        return pickAutomaticAgent(a, catalog, self.external.catalog_conn) catch |e| {
+        return pickAutomaticAgentExcluding(a, catalog, self.external.catalog_conn, self.exclude) catch |e| {
             std.log.warn("planificación por suscripción: catálogo de agentes ilegible ({s})", .{@errorName(e)});
             return null;
         };
@@ -989,6 +1022,7 @@ pub const SubscriptionPlanning = struct {
     fn planFn(ctx: *anyopaque, a: std.mem.Allocator, system_prompt: []const u8, user_prompt: []const u8) error{OutOfMemory}!llm_planner.SubscriptionReply {
         const self: *SubscriptionPlanning = @ptrCast(@alignCast(ctx));
         self.label_len = 0;
+        self.last_provider_len = 0;
         self.notes.clearRetainingCapacity();
         // Una orden por MCP no lanza agentes externos (como Directo y el
         // despacho orquestado); sin CLI detectada tampoco hay a quién pedir.
@@ -999,6 +1033,9 @@ pub const SubscriptionPlanning = struct {
         if (@import("builtin").is_test and self.external.run_fn == null) return .{ .unavailable = true };
         const choice = self.pick(a) orelse return .{ .unavailable = true };
         defer choice.deinit(a);
+        const keep = @min(choice.provider.len, self.last_provider_buf.len);
+        @memcpy(self.last_provider_buf[0..keep], choice.provider[0..keep]);
+        self.last_provider_len = keep;
         const meta = external_agents.metaForProvider(choice.provider) orelse
             return .{ .failure = try std.fmt.allocPrint(a, "agente externo desconocido: {s}", .{choice.provider}) };
         const shown = std.fmt.bufPrint(&self.label_buf, "{s} ({s})", .{ meta.display, choice.model }) catch self.label_buf[0..];
@@ -1079,7 +1116,7 @@ pub const SubscriptionPlanning = struct {
         };
         var sb = try sandbox.Sandbox.init(call_alloc, root);
         defer sb.deinit();
-        const prompt = try std.mem.concat(a, u8, &.{ system_prompt, "\n\n", user_prompt, PLAN_SUFFIX });
+        const prompt = try std.mem.concat(a, u8, &.{ system_prompt, "\n\n", user_prompt, self.prompt_suffix });
         defer a.free(prompt);
         const task = planner.PlannedTask{
             .id = "planner",
@@ -1156,11 +1193,20 @@ fn jsonStr(v: std.json.Value, key: []const u8) []const u8 {
 /// modelo gratis de OpenCode. Nunca uno que cobraría por API (`api_key` fuera
 /// de los gratis de OpenCode) ni un modelo que el usuario quitó del router.
 pub fn pickAutomaticAgent(a: std.mem.Allocator, catalog_json: []const u8, conn: ?db.Connection) !?AutoAgent {
+    return pickAutomaticAgentExcluding(a, catalog_json, conn, &.{});
+}
+
+/// Como pickAutomaticAgent, saltando los agentes de `exclude`.
+pub fn pickAutomaticAgentExcluding(a: std.mem.Allocator, catalog_json: []const u8, conn: ?db.Connection, exclude: []const []const u8) !?AutoAgent {
     var parsed = std.json.parseFromSlice(std.json.Value, a, catalog_json, .{}) catch return null;
     defer parsed.deinit();
     if (parsed.value != .array) return null;
     const order = [_][]const u8{ "agent:claude-code", "agent:codex", "agent:gemini-cli", "agent:opencode" };
     for (order) |wanted| {
+        const skipped = for (exclude) |x| {
+            if (std.mem.eql(u8, x, wanted)) break true;
+        } else false;
+        if (skipped) continue;
         for (parsed.value.array.items) |agent| {
             if (!std.mem.eql(u8, jsonStr(agent, "provider"), wanted)) continue;
             if (jsonStr(agent, "exe").len == 0) continue;
@@ -1188,6 +1234,19 @@ pub fn pickAutomaticAgent(a: std.mem.Allocator, catalog_json: []const u8, conn: 
         }
     }
     return null;
+}
+
+test "Student: con Codex excluido, el respaldo pasa a OpenCode gratis" {
+    const a = std.testing.allocator;
+    const both = "[{\"provider\":\"agent:opencode\",\"cli\":\"opencode\",\"exe\":\"C:/o.exe\",\"session\":\"api_key\",\"models\":[{\"slug\":\"opencode/glm-free\",\"zero_cost\":true}]}," ++
+        "{\"provider\":\"agent:codex\",\"cli\":\"codex\",\"exe\":\"C:/c.exe\",\"session\":\"suscripcion\",\"models\":[{\"slug\":\"gpt-6-sol\"}]}]";
+    const first = (try pickAutomaticAgentExcluding(a, both, null, &.{})).?;
+    defer first.deinit(a);
+    try std.testing.expectEqualStrings("agent:codex", first.provider);
+    const next = (try pickAutomaticAgentExcluding(a, both, null, &.{"agent:codex"})).?;
+    defer next.deinit(a);
+    try std.testing.expectEqualStrings("agent:opencode", next.provider);
+    try std.testing.expect((try pickAutomaticAgentExcluding(a, both, null, &.{ "agent:codex", "agent:opencode" })) == null);
 }
 
 test "QA primerizo: Automático elige suscripción antes que OpenCode gratis y nunca pago por API" {
@@ -1694,7 +1753,15 @@ test "USUARIO-NUEVO A6: el 429 por cuota diaria se explica con el motivo del pro
     diag.capture(429, "{\"error\":{\"message\":\"Rate limit exceeded: free-models-per-day.\",\"code\":429}}", null);
     const daily = try DirectPlanner.failureText(a, "RateLimited", diag, "OpenRouter", "google/gemma-4-26b-a4b-it:free");
     defer a.free(daily);
-    try std.testing.expectEqualStrings("Directo: google/gemma-4-26b-a4b-it:free de OpenRouter rechazó la petición: se agotó la cuota gratuita de hoy para ese modelo. El proveedor dijo: «Rate limit exceeded: free-models-per-day.». No se reintentó para no gastar más llamadas. Prueba con otro modelo gratuito o vuelve mañana.", daily);
+    try std.testing.expectEqualStrings("Directo: google/gemma-4-26b-a4b-it:free de OpenRouter rechazó la petición: se agotó la cuota gratuita de hoy de tu cuenta de OpenRouter, que comparten todos sus modelos gratuitos. El proveedor dijo: «Rate limit exceeded: free-models-per-day.». No se reintentó para no gastar más llamadas. Otro modelo gratuito de OpenRouter tampoco responderá hasta que se renueve: prueba con otro proveedor, con una CLI o vuelve mañana.", daily);
+    // Otro proveedor con cuota diaria por modelo sigue con el consejo de antes.
+    var other = providers.external_error.Diagnostic{};
+    other.capture(429, "{\"error\":{\"message\":\"Daily limit reached for this model\",\"code\":429}}", null);
+    if (other.rate.daily) {
+        const per_model = try DirectPlanner.failureText(a, "RateLimited", other, "Groq", "llama-x");
+        defer a.free(per_model);
+        try std.testing.expect(std.mem.indexOf(u8, per_model, "para ese modelo") != null);
+    }
     var empty = providers.external_error.Diagnostic{};
     empty.capture(429, "", null);
     const burst = try DirectPlanner.failureText(a, "RateLimited", empty, "OpenRouter", "x:free");

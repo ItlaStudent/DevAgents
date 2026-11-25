@@ -129,6 +129,9 @@ export function renderLayout(container: HTMLElement): void {
             <div class="switch-group" id="app-mode-switch" style="margin-left:10px;flex:0 0 auto">
               <button class="switch-group__item is-active" id="mode-agent" title="Modo Agente: el superagente planifica y ejecuta la orden">${icons.agentMode(13)} Agente</button>
               <button class="switch-group__item" id="mode-dev" title="Modo Dev: editor de código y explorador de archivos">${icons.code(13)} Dev</button>
+              <!-- Modo Student (maqueta v2, D1/D2): mismo nombre en español e
+                   inglés; solo visible cuando está activado en Configuración. -->
+              <button class="switch-group__item" id="mode-student" title="Modo Student: aprende un tema o un sistema con tutor y ruta a tu medida" style="display:none">${icons.book ? icons.book(13) : ''} Student</button>
             </div>
           </div>
           <div class="editor-area" id="editor-area">
@@ -142,6 +145,7 @@ export function renderLayout(container: HTMLElement): void {
             <div id="pane-issues-container" class="grow scroll-y" style="display:none"></div>
             <div id="pane-monitor-container" class="grow scroll-y" style="display:none"></div>
             <div id="pane-diff-container" class="grow scroll-y" style="display:none"></div>
+            <div id="pane-student-container" class="grow" style="display:none"></div>
           </div>
         </main>
 
@@ -188,7 +192,7 @@ export function renderLayout(container: HTMLElement): void {
         </div>
         <div class="status-bar__group">
           <span class="status-bar__item status-bar__item--action" id="status-monitor" title="Abrir el Monitor del agente">Monitor</span>
-          <span class="status-bar__item status-bar__item--action" id="status-open-design" title="Abrir Open Design">Open Design</span>
+          <button class="status-bar__item status-bar__item--action" id="status-components" type="button" style="border:0;background:transparent;color:inherit;font:inherit" title="Componentes del equipo: instalados y no instalados">Componentes</button>
           <span class="status-bar__item status-bar__item--action" id="status-model" title="Elegir modelo de planificación">Modelo: —</span>
           <span class="status-bar__item status-bar__item--action" id="status-key-label" title="Gestionar claves API">Claves: —</span>
           <span class="status-bar__item" id="status-ver">—</span>

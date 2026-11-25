@@ -25,6 +25,8 @@ export interface WindowQuery {
   /** `editor`: ruta del archivo; `conversacion`: id de la orden. */
   path: string;
   order: number;
+  /** Código WebErrorStatus de la primera navegación rechazada (0 = ninguna). */
+  navError: number;
 }
 
 /**
@@ -45,11 +47,13 @@ export function parseWindowQuery(search: string): WindowQuery | null {
   if (!(SECONDARY_VIEWS as readonly string[]).includes(vista)) return null;
   const ventana = Number(params.get('ventana') || '0');
   const order = Number(params.get('order') || params.get('order_id') || '0');
+  const navError = Number(params.get('nav_error') || '0');
   return {
     ventana: Number.isFinite(ventana) && ventana > 0 ? ventana : 0,
     vista: vista as SecondaryView,
     path: params.get('path') || '',
     order: Number.isFinite(order) && order > 0 ? order : 0,
+    navError: Number.isFinite(navError) && navError > 0 ? navError : 0,
   };
 }
 
@@ -133,6 +137,36 @@ function applyHiddenWindowControls(root: HTMLElement): void {
 /** Vista pedida pero sin panel montable: se muestra el motivo, no un hueco. */
 export function mountSecondaryFallback(vista: string): void {
   mountSecondaryViewPlaceholder(vista);
+}
+
+/**
+ * La primera navegación de la ventana fue rechazada por el host (p.ej. una
+ * ruta que la política de origen no admite). Sin esta página la secundaria
+ * quedaba en negro y muda: se explica el fallo con su código y la salida.
+ */
+export function mountSecondaryNavError(code: number): void {
+  const app = document.getElementById('beats-app');
+  const host = document.createElement('div');
+  host.className = 'ventana-unica ventana-unica--vacia';
+  host.id = 'ventana-unica';
+  const titlebar = app?.querySelector<HTMLElement>('.titlebar');
+  if (titlebar) host.appendChild(titlebar);
+  const el = document.createElement('div');
+  el.className = 'empty-state';
+  const title = document.createElement('span');
+  title.className = 'empty-state__title';
+  title.textContent = 'No se pudo abrir esta ventana';
+  const sub = document.createElement('span');
+  sub.textContent =
+    `El contenido no llegó a cargar (código ${code}). Cierra esta ventana y ` +
+    'vuelve a abrirla desde la principal; si el archivo o la ruta tienen ' +
+    'caracteres poco comunes, prueba con una ruta más simple.';
+  el.appendChild(title);
+  el.appendChild(sub);
+  host.appendChild(el);
+  document.body.appendChild(host);
+  document.body.classList.add('ventana-secundaria');
+  if (app) app.style.display = 'none';
 }
 
 function mountSecondaryViewPlaceholder(vista: string): void {

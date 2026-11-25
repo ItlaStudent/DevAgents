@@ -24,6 +24,8 @@ browser.tab.select
 cdp.dump
 checkpoint.create
 checkpoint.restore
+components.install
+components.probe
 core.agentic.getIterations
 core.agentic.setIterations
 core.approvals.pending
@@ -191,6 +193,7 @@ core.process.control
 core.workspace.set
 core.worktree.config
 dialog.pickFolder
+dialog.pickStudyFolder
 dialog.pickWorkspace
 dialog.saveAs
 doc.open
@@ -217,6 +220,7 @@ search.embedStatus
 search.query
 search.replace
 shell.open
+student.lesson
 system.keep_awake
 window.close
 window.command
@@ -295,6 +299,7 @@ export const kindComparisonAllowlist = {
   'bridge.cpp|search.embedIndex': 'HandleMessage guard: exact granted rootDir in every mode',
   'bridge.cpp|search.embedStatus': 'HandleMessage guard: exact granted rootDir in every mode',
   'main.cpp|dialog.pickWorkspace': 'inside the registered handler itself: distinguishes write grant from read grant',
+  'main.cpp|dialog.pickStudyFolder': 'inside the registered handler itself: Student study folder gets a write root without becoming the agent workspace (host title, no activation)',
   'main.cpp|core.governance.set': 'routing only: broadcasts engine.changed after the registered handler ran, no side effect on the request',
   'main.cpp|core.budget.set': 'routing only: broadcasts engine.changed after the registered handler ran, no side effect on the request',
   'main.cpp|core.theme.set': 'routing only: broadcast trigger, there is no handler and the request is not acted upon',

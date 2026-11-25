@@ -85,6 +85,7 @@ async function setup() {
   imports['./monaco_color'] = load('editor/monaco_color.ts');
   imports['./monaco_language'] = load('editor/monaco_language.ts');
   imports['./file_actions'] = load('editor/file_actions.ts');
+  imports['../file_runtime'] = load('file_runtime.ts');
   imports['../editor/diff_viewer'] = load('editor/diff_viewer.ts');
   const { MonacoEditor } = load('editor/monaco_editor.ts');
   const { DiffViewer } = imports['../editor/diff_viewer'];

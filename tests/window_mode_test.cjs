@@ -157,7 +157,7 @@ const stripTs = (source) => stripTypeScriptTypes(source, { mode: 'transform' });
 const withoutExports = (js) => js.replace(/^export\s+(?=(?:const|function|class|let|var)\b)/gm, '');
 
 const BUNDLE_ENV = 'WM_BUNDLE_PATH';
-const EXPECTED_EXPORTS = ['parseWindowQuery', 'SECONDARY_VIEWS', 'secondaryMountPlan', 'mountSecondaryView', 'mountSecondaryFallback'];
+const EXPECTED_EXPORTS = ['parseWindowQuery', 'SECONDARY_VIEWS', 'secondaryMountPlan', 'mountSecondaryView', 'mountSecondaryFallback', 'mountSecondaryNavError'];
 
 const bundlePath = () => {
   const raw = process.env[BUNDLE_ENV] || path.join('shell', 'webui', 'dist', 'window_mode.test.cjs');
@@ -273,6 +273,13 @@ check('valores corruptos no rompen el parser', () => {
 
 check('query ilegible devuelve null', () => {
   assert.strictEqual(wm.parseWindowQuery(null), null);
+});
+
+check('nav_error se parsea como código de error de navegación', () => {
+  const q = wm.parseWindowQuery('?ventana=2&vista=editor&nav_error=14');
+  assert.strictEqual(q.navError, 14);
+  assert.strictEqual(wm.parseWindowQuery('?ventana=2&vista=terminal').navError, 0);
+  assert.strictEqual(wm.parseWindowQuery('?ventana=2&vista=monitor&nav_error=abc').navError, 0);
 });
 
 // ── DOM mínimo para probar el montaje ─────────────────────────────────────
@@ -421,6 +428,7 @@ const runActivation = (source, query) => {
       return state.pane;
     },
     mountSecondaryFallback: (vista) => calls.push('fallback:' + vista),
+    mountSecondaryNavError: (code) => calls.push('naverror:' + code),
     window: { dispatchEvent: (event) => calls.push('event:' + event.type) },
     Event: class Event {
       constructor(type) {
@@ -725,6 +733,19 @@ if (DISCRIMINATION_ID) {
   });
   checkFail('P2-2: conversación real con order=0 no abre sesión', () => {
     expectConversation(runActivation(realActivation, { vista: 'conversacion', ventana: 2, order: 0, path: '' }), 0);
+  });
+
+  checkFail('P2-2: nav_error muestra la página de error y no monta la vista', () => {
+    const result = runActivation(realActivation, { vista: 'editor', ventana: 2, order: 0, path: '', navError: 14 });
+    assert.ok(result.calls.includes('naverror:14'), 'debió llamar a mountSecondaryNavError(14)');
+    assert.ok(!result.calls.some((c) => c.startsWith('mount:')), 'no debe montar ningún panel');
+    assert.ok(!result.calls.some((c) => c.startsWith('side:')), 'no debe montar panel lateral');
+  });
+
+  checkFail('P2-2: sin nav_error la vista se monta con normalidad', () => {
+    const result = runActivation(realActivation, { vista: 'editor', ventana: 2, order: 0, path: 'C:\\a.py', navError: 0 });
+    assert.ok(result.calls.includes('mount:monaco-editor-container'), 'debió montar el editor');
+    assert.ok(!result.calls.some((c) => c.startsWith('naverror:')), 'no debe mostrar error de navegación');
   });
 
   console.log('\n  -- ROJO DE DISCRIMINACIÓN (mutaciones solo en memoria) --');

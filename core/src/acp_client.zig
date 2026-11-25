@@ -212,8 +212,14 @@ pub const AcpClient = struct {
     /// espera del pump — los deadlines reales los ponen cada llamada
     /// (initialize/session_new con timeout_ms; prompt con su propio plazo).
     pub fn connect(allocator: std.mem.Allocator, argv: []const []const u8, cwd: ?[]const u8, timeout_ms: u64) AcpError!AcpClient {
+        return connectWithEnv(allocator, argv, cwd, timeout_ms, null);
+    }
+
+    /// `env` = entorno saneado del agente (el mismo que usa la ruta headless);
+    /// null solo en pruebas y en clientes que no son agentes externos.
+    pub fn connectWithEnv(allocator: std.mem.Allocator, argv: []const []const u8, cwd: ?[]const u8, timeout_ms: u64, env: ?*const std.process.Environ.Map) AcpError!AcpClient {
         const tick = @min(timeout_ms, 500);
-        const tr = mcp_client.StdioTransport.connectInCwd(allocator, argv, cwd, tick, null) catch |e| return transportErr(e);
+        const tr = mcp_client.StdioTransport.connectInCwdEnv(allocator, argv, cwd, tick, null, env) catch |e| return transportErr(e);
         return init(allocator, tr, timeout_ms);
     }
 

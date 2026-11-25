@@ -2042,7 +2042,7 @@ fn runAcpInner(
         warns.deinit(allocator);
     }
 
-    var client = acp_client.AcpClient.connect(allocator, argv, req.worktree, 60 * 1000) catch |e| {
+    var client = acp_client.AcpClient.connectWithEnv(allocator, argv, req.worktree, 60 * 1000, req.environ_map) catch |e| {
         return switch (e) {
             error.OutOfMemory => error.OutOfMemory,
             error.UnsafeBatchArgument => error.UnsafeBatchArgument,

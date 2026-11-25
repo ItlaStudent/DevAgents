@@ -55,7 +55,11 @@ pub const ALL_PROVIDERS = [_]ProviderConfig{
     .{ .name = "Google AI Studio", .base_url = "https://generativelanguage.googleapis.com/v1beta", .api_style = .google_gemini, .is_free_tier = true },
     .{ .name = "Gemini", .base_url = "https://generativelanguage.googleapis.com/v1beta", .api_style = .google_gemini, .is_free_tier = false },
     .{ .name = "Mistral", .base_url = "https://api.mistral.ai/v1", .api_style = .openai, .is_free_tier = true },
-    .{ .name = "DeepSeek", .base_url = "https://api.deepseek.com/v1", .api_style = .openai, .is_free_tier = true },
+    // Auditoría de Devin 24-nov (#2): la API de DeepSeek es de prepago, sin
+    // capa gratuita. Marcada «free tier», sus modelos salían gratis (su /models
+    // no trae precios) y una llamada gastaba saldo sin pasar por el presupuesto
+    // de pago. Sus modelos gratuitos llegan por OpenRouter u OpenCode.
+    .{ .name = "DeepSeek", .base_url = "https://api.deepseek.com/v1", .api_style = .openai, .is_free_tier = false },
     .{ .name = "MiniMax", .base_url = "https://api.minimax.io/v1", .api_style = .openai, .is_free_tier = false },
     .{ .name = "Grok", .base_url = "https://api.x.ai/v1", .api_style = .openai, .is_free_tier = false },
     .{ .name = "nGrok", .base_url = "https://gateway.ngrok.ai/v1", .api_style = .openai, .is_free_tier = false },

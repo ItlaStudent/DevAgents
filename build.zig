@@ -1254,6 +1254,34 @@ pub fn build(b: *std.Build) void {
     }
     const webui_test_step = b.step("test-webui", "Run the WebUI (Node) tests only");
     for (webui_test_steps) |s| webui_test_step.dependOn(s);
+    // S19 (23-nov-2026): las pruebas del modo Student y de Componentes
+    // existían y NADIE las corría (no estaban aquí): su «verde» no era puerta.
+    // Se transpilan solas con `typescript`; no necesitan módulo previo.
+    const student_tests = [_][]const u8{
+        "tests/student_store.test.cjs",
+        "tests/student_settings.test.cjs",
+        "tests/student_exam.test.cjs",
+        "tests/student_lesson.test.cjs",
+        "tests/student_practice.test.cjs",
+        "tests/student_srs.test.cjs",
+        "tests/student_lab.test.cjs",
+        "tests/student_tutor.test.cjs",
+        "tests/student_empresa.test.cjs",
+        "tests/student_gen.test.cjs",
+        "tests/student_models.test.cjs",
+        "tests/student_views.test.cjs",
+        "tests/student_route.test.cjs",
+        "tests/student_panel_ui.test.cjs",
+        "tests/components_state.test.cjs",
+        "tests/defaults_r3.test.cjs",
+        "tests/prueba_dueno_24nov.test.cjs",
+    };
+    for (student_tests) |st| {
+        const correr = b.addSystemCommand(&.{ "node", st });
+        correr.setCwd(b.path("shell/webui"));
+        correr.has_side_effects = true;
+        webui_test_step.dependOn(&correr.step);
+    }
     // (c): `npm run test:security` (escape de la salida del modelo e
     // inventario de manejadores del puente) estaba fuera de la puerta y llegó a
     // quedarse en rojo 3 de 20 sin que nadie lo viera. Misma orden que package.json.

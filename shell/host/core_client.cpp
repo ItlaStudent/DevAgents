@@ -149,6 +149,7 @@ void CoreClient::ResolveApi() {
   Resolve(m, "da_external_limits_json", m_api.external_limits_json);
   Resolve(m, "da_external_limits_set", m_api.external_limits_set);
   Resolve(m, "da_repo_search", m_api.repo_search);
+  Resolve(m, "da_student_lesson_json", m_api.student_lesson_json);
   Resolve(m, "da_embeddings_config_json", m_api.embeddings_config_json);
   Resolve(m, "da_embeddings_config_set", m_api.embeddings_config_set);
   Resolve(m, "da_repo_embed_index", m_api.repo_embed_index);
@@ -274,6 +275,7 @@ void CoreClient::ResolveApi() {
   Resolve(m, "da_plugin_untrust", m_api.plugin_untrust);
   Resolve(m, "da_plugins_dir", m_api.plugins_dir);
   Resolve(m, "da_complete_text", m_api.complete_text);
+  Resolve(m, "da_complete_text_pref", m_api.complete_text_pref);
   // E5.18: Best-of-N.
   Resolve(m, "da_order_set_best_of_n", m_api.order_set_best_of_n);
   Resolve(m, "da_best_of_n_candidates_json", m_api.best_of_n_candidates_json);

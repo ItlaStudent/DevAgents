@@ -128,6 +128,8 @@ pub const external_agents = @import("external_agents.zig");
 /// por (raíz, HEAD, config) en runtime.db.
 pub const repo_map = @import("repo_map.zig");
 pub const repo_search = @import("repo_search.zig");
+/// Student F4: generador de lecciones por pasos (datos, no vídeo) + esquema.
+pub const student_lesson = @import("student_lesson.zig");
 pub const repo_embed = @import("repo_embed.zig");
 pub const embedder_ctx = @import("embedder_ctx.zig");
 pub const plan_fanout = @import("plan_fanout.zig");
@@ -332,6 +334,7 @@ test {
     _ = @import("cli_quota.zig");
     _ = @import("repo_map.zig");
     _ = @import("repo_search.zig");
+    _ = @import("student_lesson.zig");
     _ = @import("repo_embed.zig");
     _ = @import("embedder_ctx.zig");
     _ = @import("plan_fanout.zig");

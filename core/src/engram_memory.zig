@@ -4,6 +4,8 @@ const mcp_client = @import("mcp_client.zig");
 const superagent = @import("superagent.zig");
 const local_memory = @import("local_memory.zig");
 const db = @import("db.zig");
+const sync = @import("sync.zig");
+const workspace = @import("workspace.zig");
 
 const GetEnvironmentVariableA = @import("platform.zig").env;
 
@@ -59,6 +61,16 @@ pub const EngramMemory = struct {
     allocator: std.mem.Allocator,
     client: mcp_client.McpClient,
     project: []const u8,
+    /// Prueba de usuario (24-nov): Engram ata la memoria a la carpeta
+    /// desde la que arranca su proceso (su git_root). Arrancado una sola vez
+    /// desde la carpeta de DevAgents, leía y escribía la memoria del propio
+    /// repositorio de DevAgents en cualquier proyecto del usuario. Con `exe`
+    /// (lanzado de verdad) cada llamada usa un proceso arrancado en la raíz del
+    /// proyecto activo y lo relanza si el proyecto cambia. Vacío en las pruebas
+    /// con transporte simulado: no se relanza nada.
+    exe: []const u8 = "",
+    root: []u8 = &.{},
+    mutex: sync.Mutex = sync.Mutex.init(),
 
     pub fn init(allocator: std.mem.Allocator, client: mcp_client.McpClient, project: []const u8) EngramMemory {
         return .{ .allocator = allocator, .client = client, .project = project };
@@ -66,6 +78,8 @@ pub const EngramMemory = struct {
 
     pub fn deinit(self: *EngramMemory) void {
         self.allocator.free(self.project);
+        if (self.exe.len > 0) self.allocator.free(self.exe);
+        if (self.root.len > 0) self.allocator.free(self.root);
         self.client.deinit();
     }
 
@@ -87,10 +101,37 @@ pub const EngramMemory = struct {
         const argv = [_][]const u8{ engram_path, "mcp" };
         const transport = try mcp_client.StdioTransport.connect(allocator, &argv, mcp_client.DEFAULT_TIMEOUT_MS);
         const client = try mcp_client.McpClient.init(allocator, transport, mcp_client.DEFAULT_TIMEOUT_MS);
-        return EngramMemory.init(allocator, client, try allocator.dupe(u8, project));
+        var em = EngramMemory.init(allocator, client, try allocator.dupe(u8, project));
+        em.exe = try allocator.dupe(u8, engram_path);
+        return em;
+    }
+
+    /// Deja el cliente apuntando al proyecto activo. Sin proyecto activo, o si
+    /// Engram no arranca allí, no hay memoria: nunca se usa la de otra carpeta.
+    fn bindActiveProject(self: *EngramMemory) bool {
+        if (self.exe.len == 0) return true;
+        var buf: [4096]u8 = undefined;
+        const root = workspace.projectOrEffectiveRoot(&buf);
+        if (root.len == 0) return false;
+        if (self.root.len > 0 and std.ascii.eqlIgnoreCase(self.root, root)) return true;
+        const argv = [_][]const u8{ self.exe, "mcp" };
+        const transport = mcp_client.StdioTransport.connectInCwd(self.allocator, &argv, root, mcp_client.DEFAULT_TIMEOUT_MS, null) catch return false;
+        var client = mcp_client.McpClient.init(self.allocator, transport, mcp_client.DEFAULT_TIMEOUT_MS) catch return false;
+        const owned = self.allocator.dupe(u8, root) catch {
+            client.deinit();
+            return false;
+        };
+        self.client.deinit();
+        self.client = client;
+        if (self.root.len > 0) self.allocator.free(self.root);
+        self.root = owned;
+        return true;
     }
 
     fn callOrNull(self: *EngramMemory, tool: []const u8, args: []const u8) ?mcp_client.ToolResult {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        if (!self.bindActiveProject()) return null;
         return self.client.callTool(tool, args) catch return null;
     }
 
@@ -107,7 +148,7 @@ pub const EngramMemory = struct {
         const result = self.callOrNull("mem_context", "{}") orelse return null;
         defer result.deinit(self.allocator);
         if (result.is_error or result.content.len == 0) return null;
-        return allocator.dupe(u8, result.content) catch null;
+        return scopedContext(allocator, result.content, if (self.exe.len > 0) self.root else null) catch null;
     }
 
     fn saveFinding(ptr: *anyopaque, finding: []const u8) void {
@@ -173,12 +214,77 @@ pub const EngramMemory = struct {
     }
 
     fn loadLessons(ptr: *anyopaque, allocator: std.mem.Allocator, project: []const u8, limit: usize) ?[]const u8 {
-        _ = limit;
-        // Engram no tiene un filtro por type=lesson; cargar contexto general
-        // que incluye las lecciones persistidas como mem_save.
-        return loadContext(ptr, allocator, project);
+        _ = .{ ptr, allocator, project, limit };
+        // Engram no tiene un filtro por type=lesson: las lecciones guardadas
+        // con mem_save ya llegan en `loadContext`. Devolverlo otra vez aquí
+        // metía el mismo bloque dos veces en el prompt.
+        return null;
     }
 };
+
+/// Lo que de `mem_context` llega al prompt: solo el texto de la memoria
+/// (`result`), nunca el sobre JSON ni la línea «Memory stats», que enumera
+/// todos los proyectos del equipo. Si Engram dice de qué carpeta es esa memoria
+/// y no es la del proyecto activo, no se usa.
+pub fn scopedContext(allocator: std.mem.Allocator, content: []const u8, active_root: ?[]const u8) !?[]u8 {
+    var text: []const u8 = content;
+    var parsed: ?std.json.Parsed(std.json.Value) = std.json.parseFromSlice(std.json.Value, allocator, content, .{}) catch null;
+    defer if (parsed) |*p| p.deinit();
+    if (parsed) |p| if (p.value == .object) {
+        const obj = p.value.object;
+        if (active_root) |want| if (obj.get("project_path")) |pp| if (pp == .string) {
+            if (!samePath(pp.string, want)) return null;
+        };
+        if (obj.get("result")) |r| {
+            if (r != .string) return null;
+            text = r.string;
+        }
+    };
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(allocator);
+    var lines = std.mem.splitScalar(u8, text, '\n');
+    while (lines.next()) |line| {
+        if (std.mem.startsWith(u8, std.mem.trimStart(u8, line, " \t"), "Memory stats:")) continue;
+        try out.appendSlice(allocator, line);
+        try out.append(allocator, '\n');
+    }
+    const trimmed = std.mem.trim(u8, out.items, " \t\r\n-");
+    if (trimmed.len == 0) {
+        out.deinit(allocator);
+        return null;
+    }
+    return try out.toOwnedSlice(allocator);
+}
+
+fn samePath(a: []const u8, b: []const u8) bool {
+    const x = std.mem.trimEnd(u8, a, "/\\");
+    const y = std.mem.trimEnd(u8, b, "/\\");
+    if (x.len != y.len) return false;
+    for (x, y) |c, d| {
+        const cn = if (c == '\\') '/' else std.ascii.toLower(c);
+        const dn = if (d == '\\') '/' else std.ascii.toLower(d);
+        if (cn != dn) return false;
+    }
+    return true;
+}
+
+test "E-384: la memoria de Engram de otra carpeta no entra, ni la lista de proyectos" {
+    const a = std.testing.allocator;
+    const other =
+        \\{"project":"devagents-angel","project_path":"C:/Users/x/DevAgents","project_source":"git_remote","result":"## Memory from Previous Sessions\n- [discovery] reporte\n---\nMemory stats: 112 sessions across projects: beta, proyecto-b"}
+    ;
+    try std.testing.expect((try scopedContext(a, other, "C:\\Users\\x\\Experimentos")) == null);
+    const same = (try scopedContext(a, other, "c:\\users\\x\\devagents\\")).?;
+    defer a.free(same);
+    try std.testing.expect(std.mem.indexOf(u8, same, "reporte") != null);
+    try std.testing.expect(std.mem.indexOf(u8, same, "Memory stats") == null);
+    try std.testing.expect(std.mem.indexOf(u8, same, "proyecto-b") == null);
+    try std.testing.expect(std.mem.indexOf(u8, same, "project_path") == null);
+    const plain = (try scopedContext(a, "nota suelta\nMemory stats: 3 sessions", null)).?;
+    defer a.free(plain);
+    try std.testing.expectEqualStrings("nota suelta\n", plain);
+    try std.testing.expect((try scopedContext(a, "Memory stats: 0 sessions", null)) == null);
+}
 
 /// Deriva un título corto (≤60 bytes, primera línea) para mem_save (campo requerido).
 fn deriveTitle(finding: []const u8) []const u8 {

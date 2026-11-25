@@ -566,6 +566,28 @@ pub fn recordBaseCommit(allocator: std.mem.Allocator, capture: CaptureFn, worktr
     return try allocator.dupe(u8, sha);
 }
 
+/// Como `recordBaseCommit`, pero un repositorio recién creado (`git init` sin
+/// ningún commit: HEAD apunta a una rama que aún no existe) devuelve null en vez
+/// de fallar. Sin commit no hay base git que comparar y la línea base es solo el
+/// árbol, igual que en una carpeta sin git (prueba del usuario 24-nov: Codex y
+/// OpenCode no arrancaban en «Experimentos» con «GitFailed»).
+pub fn recordBaseCommitOrUnborn(allocator: std.mem.Allocator, capture: CaptureFn, worktree: []const u8) AdapterError!?[]u8 {
+    if (!try gitRootMatches(allocator, capture, worktree)) return error.GitFailed;
+    var cap = capture(allocator, &.{ "git", "rev-parse", "HEAD" }, worktree) catch return error.GitFailed;
+    defer cap.deinit(allocator);
+    if (cap.exit_code != 0) {
+        // Solo se acepta como «sin commits» si HEAD es una referencia simbólica
+        // válida; cualquier otro fallo de git sigue siendo GitFailed.
+        var sym = capture(allocator, &.{ "git", "symbolic-ref", "-q", "HEAD" }, worktree) catch return error.GitFailed;
+        defer sym.deinit(allocator);
+        if (sym.exit_code != 0) return error.GitFailed;
+        return null;
+    }
+    const sha = std.mem.trim(u8, cap.stdout, " \t\r\n");
+    if (sha.len == 0) return error.GitFailed;
+    return try allocator.dupe(u8, sha);
+}
+
 /// Cota por artefacto leído del worktree.
 pub const ARTIFACT_CONTENT_CAP: usize = 1024 * 1024;
 const SNAPSHOT_ENTRY_CAP: usize = 10_000;
@@ -985,10 +1007,10 @@ pub fn captureArtifactBaselineContext(a: std.mem.Allocator, io: std.Io, capture:
         ctx.report("git", ".", e, false);
         return e;
     }) {
-        const commit = if (requested_base) |s| try a.dupe(u8, s) else recordBaseCommit(a, capture, root) catch |e| {
+        const commit = if (requested_base) |s| try a.dupe(u8, s) else (recordBaseCommitOrUnborn(a, capture, root) catch |e| {
             ctx.report("git", ".", e, false);
             return e;
-        };
+        }) orelse return .{ .canonical_root = safe.canonical, .retained_root = safe, .entries = entries };
         return .{ .canonical_root = safe.canonical, .retained_root = safe, .git_commit = commit, .entries = entries };
     }
     return .{ .canonical_root = safe.canonical, .retained_root = safe, .entries = entries };
@@ -3286,6 +3308,36 @@ test "E5.20 E-127: fallo de captura y sustitución de raíz abortan sin artefact
         }
         return error.TestUnexpectedResult;
     } else |e| try testing.expectEqual(error.SandboxDenied, e);
+}
+
+test "E-384: repositorio git sin commits no impide arrancar y recoge los cambios por el árbol" {
+    const a = testing.allocator;
+    var threaded = std.Io.Threaded.init(a, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    var tmp = try tempTree(a, io, "unborn");
+    defer tmp.deinit(a, io);
+    var init = defaultCapture(a, &.{ "git", "init", "--quiet" }, tmp.path) catch return error.SkipZigTest;
+    defer init.deinit(a);
+    if (init.exit_code != 0) return error.SkipZigTest;
+    try writeFile(io, tmp.dir, "previo.txt", "ya estaba");
+    var add = try defaultCapture(a, &.{ "git", "add", "previo.txt" }, tmp.path);
+    defer add.deinit(a);
+    try testing.expectEqual(@as(?[]u8, null), try recordBaseCommitOrUnborn(a, defaultCapture, tmp.path));
+    try testing.expectError(error.GitFailed, recordBaseCommit(a, defaultCapture, tmp.path));
+    var baseline = try captureArtifactBaseline(a, io, defaultCapture, tmp.path, null);
+    defer baseline.deinit(a);
+    try testing.expect(baseline.git_commit == null);
+    try writeFile(io, tmp.dir, "nuevo.txt", "escrito por el agente");
+    var sb = try sandbox.Sandbox.init(a, tmp.path);
+    defer sb.deinit();
+    const arts = try collectArtifactChanges(a, io, defaultCapture, tmp.path, baseline, sb);
+    defer {
+        for (arts) |*art| art.deinit(a);
+        a.free(arts);
+    }
+    try testing.expectEqual(@as(usize, 1), arts.len);
+    try testing.expectEqualStrings("nuevo.txt", arts[0].path);
 }
 
 test "E5.20 E-127 RELOJ: proceso headless real sobre carpeta sin git recoge la edición" {

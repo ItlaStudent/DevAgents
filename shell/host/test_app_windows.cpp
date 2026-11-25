@@ -16,6 +16,7 @@
 #undef BEATS_WEBVIEW_INITIALIZATION_ONLY
 #include "core_dispatch.hpp"
 #include "notification_policy.hpp"
+#include "origin_policy.hpp"
 #include "preview_policy.hpp"
 #include "preview_selector.hpp"
 #include "remote_controller.hpp"
@@ -1101,14 +1102,36 @@ int main() {
     Expect(!r.valid, "path con comillas rechazado");
   }
   {
+    // '%' y '#' literales en la ruta ya no se rechazan: UrlEncodeComponent los
+    // escapa (%25, %23) y la decodificacion devuelve la ruta exacta. Antes se
+    // vetaban aqui porque el encoder dejaba '\' crudo y la query quedaba
+    // ambigua; con RFC 3986 completo el veto sobraba y rompia carpetas reales
+    // con '#' o '%' en el nombre (23-nov).
     auto r =
         beats::ParseOpenWindow("{\"vista\":\"editor\",\"path\":\"a%20b.txt\"}");
-    Expect(!r.valid, "path con % (inyeccion de query) rechazado");
+    Expect(r.valid && r.path == "a%20b.txt",
+           "path con % literal aceptado (se codifica al navegar)");
   }
   {
     auto r =
         beats::ParseOpenWindow("{\"vista\":\"editor\",\"path\":\"a#b.txt\"}");
-    Expect(!r.valid, "path con # rechazado");
+    Expect(r.valid && r.path == "a#b.txt",
+           "path con # literal aceptado (se codifica al navegar)");
+  }
+  {
+    // La misma ruta hostil del encargo, esta vez por la frontera completa:
+    // ParseOpenWindow la acepta y la query resultante pasa IsAppOrigin.
+    auto r = beats::ParseOpenWindow(
+        "{\"vista\":\"editor\",\"path\":\"C:\\\\Users\\\\x\\\\Mis "
+        "Experimentos\\\\a\xC3\xB1o #1\\\\reloj.py\"}");
+    Expect(r.valid, "path del encargo (espacios, ñ, #, \\\\) aceptado");
+    if (r.valid) {
+      const std::wstring url =
+          L"https://devagents.local/index.html?ventana=2&vista=editor&path=" +
+          beats::WindowSupervisor::UrlEncodeComponent(r.path);
+      Expect(beats::security::IsAppOrigin(url),
+             "path del encargo: URL compuesta pasa IsAppOrigin");
+    }
   }
   {
     // JSON \b -> backspace 0x08: visto en vivo al escapar mal la ruta —
@@ -1133,13 +1156,53 @@ int main() {
   {
     const std::string path = "C:\\tmp dir\\a.txt";
     const std::wstring enc = beats::WindowSupervisor::UrlEncodeComponent(path);
-    // '\' y ':' pasan tal cual; el espacio se codifica.
+    // RFC 3986 unreserved: ni '\' ni ':' ni '/' viajan sin codificar — una
+    // barra invertida literal hacia que IsAppOrigin rechazara la URL entera
+    // y la ventana secundaria quedara negra (23-nov).
     Expect(enc.find(L' ') == std::wstring::npos &&
                enc.find(L"%20") != std::wstring::npos,
            "UrlEncode codifica espacios");
-    Expect(enc.find(L'\\') != std::wstring::npos,
-           "UrlEncode conserva backslash (ruta intacta en query)");
+    Expect(enc.find(L'\\') == std::wstring::npos &&
+               enc.find(L'%') != std::wstring::npos,
+           "UrlEncode codifica backslash (nunca llega crudo a la URL)");
     Expect(enc.find(L'"') == std::wstring::npos, "UrlEncode nunca emite '\"'");
+  }
+  {
+    // Ruta real de Windows con espacios, tilde, «ñ», '#' y '\\': la query
+    // compuesta por el supervisor debe pasar la politica de origen y,
+    // decodificada, devolver la ruta exacta.
+    const std::string utf8 =
+        "C:\\Users\\x\\Mis Experimentos\\a\xC3\xB1o #1\\reloj.py";
+    const std::wstring enc = beats::WindowSupervisor::UrlEncodeComponent(utf8);
+    const std::wstring url =
+        L"https://devagents.local/index.html?ventana=2&vista=editor&path=" +
+        enc;
+    Expect(beats::security::IsAppOrigin(url),
+           "UrlEncode: la URL compuesta con ruta hostil pasa IsAppOrigin");
+    // Decodificacion %XX -> UTF-8: el valor de `path` debe ser identico.
+    std::string decoded;
+    const std::wstring wpath = enc;
+    for (size_t i = 0; i < wpath.size(); ++i) {
+      if (wpath[i] == L'%' && i + 2 < wpath.size()) {
+        auto hexv = [](wchar_t c) -> int {
+          if (c >= L'0' && c <= L'9')
+            return c - L'0';
+          if (c >= L'A' && c <= L'F')
+            return c - L'A' + 10;
+          if (c >= L'a' && c <= L'f')
+            return c - L'a' + 10;
+          return -1;
+        };
+        const int hi = hexv(wpath[i + 1]), lo = hexv(wpath[i + 2]);
+        Expect(hi >= 0 && lo >= 0, "UrlEncode: %XX siempre hex valido");
+        decoded += static_cast<char>((hi << 4) | lo);
+        i += 2;
+      } else {
+        decoded += static_cast<char>(wpath[i]);
+      }
+    }
+    Expect(decoded == utf8,
+           "UrlEncode: path decodificado devuelve la ruta UTF-8 exacta");
   }
 
   // -- Supervisor vacio -------------------------------------------------------

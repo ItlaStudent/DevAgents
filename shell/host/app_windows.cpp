@@ -62,9 +62,12 @@ OpenWindowRequest ParseOpenWindow(const std::string &payloadJson) {
     return r;
   }
   // Los caracteres que romperian el ?query de la URL se rechazan; la ruta
-  // (con backslashes y espacios) se %codifica al componer la navegacion.
-  // '|' ademas romperia el formato de windows.ini — se excluye tambien.
-  if (r.path.find_first_of("\"'<>#%|") != std::string::npos) {
+  // (con backslashes, espacios, '#' y '%' incluidos) se %codifica al componer
+  // la navegacion con RFC 3986, asi que ya no hace falta vetarlos aqui:
+  // '%23' y '%25' decodifican a '#' y '%' exactos. '"' '\'' '<' '>' harian
+  // el payload incomodo de leer y '|' romperia el formato de windows.ini —
+  // se excluyen tambien.
+  if (r.path.find_first_of("\"'<>|") != std::string::npos) {
     r.error = "path con caracteres no admitidos";
     return r;
   }
@@ -352,13 +355,17 @@ WindowSupervisor::LoadSecondaryViews(const std::wstring &configDir) const {
 }
 
 std::wstring WindowSupervisor::UrlEncodeComponent(const std::string &utf8) {
+  // RFC 3986 unreserved: todo lo demas viaja como %XX. Dejar '\\' o ':' sin
+  // codificar hacia que la query contuviera una barra invertida literal y
+  // security::IsAppOrigin rechazara la navegacion entera (ventana negra,
+  // 23-nov). El origen NO se relaja: la defensa sigue prohibiendo '\\'.
   static const char *hex = "0123456789ABCDEF";
   std::wstring out;
   out.reserve(utf8.size());
   for (unsigned char c : utf8) {
     const bool safe = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
                       (c >= '0' && c <= '9') || c == '-' || c == '_' ||
-                      c == '.' || c == '~' || c == '/' || c == '\\' || c == ':';
+                      c == '.' || c == '~';
     if (safe) {
       out += static_cast<wchar_t>(c);
     } else {

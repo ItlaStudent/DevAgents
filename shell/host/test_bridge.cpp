@@ -31,6 +31,10 @@
 namespace beats {
 // Internal implementation helper, not part of the bridge protocol.
 bool FilterSaveTemporaryMatches(std::string &json);
+// S21: composicion pura de la linea de comandos (sin lanzar procesos).
+std::wstring BuildProcessCommandLine(const std::wstring &executable,
+                                     const std::vector<std::wstring> &args,
+                                     bool quoteArgs);
 } // namespace beats
 
 static void test_seg011_h6_ranking() {
@@ -367,6 +371,114 @@ static bool test_alternate_writers_confined() {
     DA_CHECK(_putenv_s("DEVAGENTS_OPENDESIGN_WSL_DISTRO", oldDistro.c_str()) ==
              0);
     DA_CHECK(_putenv_s("DEVAGENTS_OPENDESIGN_DIR", oldDir.c_str()) == 0);
+
+    // F2 (D4): components.probe es una sonda real de solo lectura. La
+    // respuesta debe listar las piezas de la maqueta y cada una con un
+    // estado cerrado; NINGUNA puede salir como "installed" — los estados
+    // validos son running/installed-stopped/not-installed/not-implemented.
+    {
+      // Solo lectura de verdad: con Ollama parado, la sonda no lo arranca
+      // (`ollama list` abria la aplicacion de Ollama y la suite no podia
+      // borrar su registro en la carpeta temporal).
+      auto ollamaAlive = [] {
+        bool ok = false;
+        for (const auto &p : beats::update::SnapshotProcesses(ok))
+          if (_wcsicmp(p.exeName.c_str(), L"ollama.exe") == 0 ||
+              _wcsicmp(p.exeName.c_str(), L"ollama app.exe") == 0)
+            return true;
+        return false;
+      };
+      const bool ollamaBefore = ollamaAlive();
+      const std::string probe = bridge.HandleMessage(
+          "{\"id\":83,\"kind\":\"components.probe\",\"payload\":{}}");
+      if (!ollamaBefore) {
+        Sleep(1500);
+        check(!ollamaAlive(),
+              "components.probe does not start Ollama when it is stopped");
+      }
+      check(probe.find("\"components\":[") != std::string::npos &&
+                probe.find("\"id\":\"ollama\"") != std::string::npos &&
+                probe.find("\"id\":\"opendesign\"") != std::string::npos &&
+                probe.find("\"id\":\"wsl\"") != std::string::npos &&
+                probe.find("\"id\":\"docker\"") != std::string::npos,
+            "components.probe lists wsl/docker/ollama/opendesign");
+      // Orden 5 (24-nov): WSL sin distribuciones no es «instalado».
+      check(beats::WslStateFromListing(
+                "NAME STATE VERSION * docker-desktop Stopped 2") ==
+                    "installed-stopped" &&
+                beats::WslStateFromListing(
+                    "NAME STATE VERSION * Ubuntu Running 2 docker-desktop "
+                    "Stopped 2") == "running" &&
+                beats::WslStateFromListing("Windows Subsystem for Linux has no "
+                                           "installed distributions.") ==
+                    "not-installed" &&
+                beats::WslStateFromListing(
+                    "El Subsistema de Windows para Linux no tiene "
+                    "distribuciones instaladas.") == "not-installed" &&
+                beats::WslStateFromListing("") == "not-installed" &&
+                beats::WslStateFromListing(
+                    "NAME STATE * StoppedOS Running2 2") == "not-installed",
+            "WslStateFromListing: only a listed distro counts as installed");
+      // H3 (24-nov): las carpetas de estudio concedidas sobreviven al reinicio.
+      {
+        const auto roots = beats::ParseStudyRoots(
+            L"C:\\Estudios\\A\r\n\nC:\\estudios\\a\nC:\\B\x01x\nD:\\C");
+        check(roots.size() == 2 && roots[0] == L"C:\\Estudios\\A" &&
+                  roots[1] == L"D:\\C",
+              "ParseStudyRoots drops empty, control chars and duplicates");
+        const auto withBom = beats::ParseStudyRoots(
+            std::wstring(1, wchar_t(0xFEFF)) + L"C:\\tmp\\st");
+        check(withBom.size() == 1 && withBom[0] == L"C:\\tmp\\st",
+              "ParseStudyRoots ignores a leading byte order mark");
+        std::wstring t = beats::AddStudyRoot(L"", L"C:\\A", 3);
+        t = beats::AddStudyRoot(t, L"C:\\B", 3);
+        t = beats::AddStudyRoot(t, L"c:\\a", 3);
+        check(t == L"C:\\B\nc:\\a",
+              "AddStudyRoot moves a repeated root to the end");
+        t = beats::AddStudyRoot(t, L"C:\\C", 3);
+        t = beats::AddStudyRoot(t, L"C:\\D", 3);
+        check(t == L"c:\\a\nC:\\C\nC:\\D",
+              "AddStudyRoot keeps the newest `cap`");
+        check(beats::AddStudyRoot(t, L"C:\\E\nC:\\F", 3) == t &&
+                  beats::AddStudyRoot(t, L"", 3) == t,
+              "AddStudyRoot ignores an invalid path");
+      }
+      check(probe.find("\"state\":\"installed\"") == std::string::npos &&
+                probe.find("\"state\":\"installed-stopped\"") !=
+                    std::string::npos,
+            "components.probe never reports bare 'installed'");
+      // components.install: rechazos antes de tocar procesos.
+      check(bridge.HandleMessage(
+                      "{\"id\":84,\"kind\":\"components.install\",\"payload\":"
+                      "{\"component\":\"opendesign\",\"model\":\"x\"}}")
+                    .find("E_COMPONENT_UNKNOWN") != std::string::npos,
+            "components.install rejects non-installable component");
+      for (const auto *bad : {"bad name", "a;b", "$(x)", "x\"y", ""}) {
+        check(
+            bridge.HandleMessage(
+                      std::string("{\"id\":85,\"kind\":\"components.install\","
+                                  "\"payload\":{\"component\":\"ollama-model\","
+                                  "\"model\":\"") +
+                      beats::JsonEscapePublic(bad) + "\"}}")
+                    .find("E_MODEL_NAME") != std::string::npos,
+            "components.install rejects hostile model name");
+      }
+    }
+
+    // F4 (D6/D7): student.lesson delega en el motor. Sin motor o sin
+    // args válidos nunca devuelve una lección: error honesto.
+    {
+      const std::string noArgs = bridge.HandleMessage(
+          "{\"id\":86,\"kind\":\"student.lesson\",\"payload\":{}}");
+      check(noArgs.find("\"error\"") != std::string::npos,
+            "student.lesson without args returns error");
+      const std::string badArgs = bridge.HandleMessage(
+          "{\"id\":87,\"kind\":\"student.lesson\",\"payload\":"
+          "{\"topic\":{\"title\":\"T\"},\"files\":[]}}");
+      check(badArgs.find("\"error\"") != std::string::npos,
+            "student.lesson with empty files returns error");
+    }
+
     for (const auto *name : {"../evil", "stream:payload", "alias.", "alias ",
                              "evil\nfile", "NUL"}) {
       for (const auto *kind : {"fs.mkdir", "fs.createFile"}) {
@@ -1028,6 +1140,19 @@ void test_all_13_kinds() {
       escapedPath + "\"}}");
   DA_CHECK(readOnlyDoc.find("\"readOnly\":true") != std::string::npos);
   DA_CHECK(SetFileAttributesW(docPath.c_str(), FILE_ATTRIBUTE_NORMAL));
+  // S2 (23-nov): la misma ruta con '/' (como la une la WebUI de Student) no
+  // puede salir readOnly: antes \\?\ + '/' daba INVALID_FILE_ATTRIBUTES.
+  {
+    std::string slashPath = pathUtf8;
+    const auto lastSep = slashPath.find_last_of('\\');
+    DA_CHECK(lastSep != std::string::npos);
+    slashPath[lastSep] = '/';
+    const auto slashOpen = bridge.HandleMessage(
+        "{\"id\":301,\"kind\":\"doc.open\",\"payload\":{\"path\":\"" +
+        beats::JsonEscapePublic(slashPath) + "\"}}");
+    DA_CHECK(slashOpen.find("hello world") != std::string::npos);
+    DA_CHECK(slashOpen.find("\"readOnly\":false") != std::string::npos);
+  }
 
   // 4. fs.watch
   std::string respWatch = bridge.HandleMessage(
@@ -1659,6 +1784,57 @@ static void test_run_capture_does_not_wait_for_inherited_pipe_copies() {
   DA_CHECK(ms < 4000);
   std::cout << "[PASS] D5 RunCapture no espera copias heredadas de su tuberia ("
             << ms << " ms con un nieto vivo ~6 s)\n";
+}
+
+// S21: Open Design lanza wsl.exe. wsl.exe rompe si se entrecomillan sus
+// banderas (`wsl.exe "-d" ...` -> `/bin/sh: -d: not found`) pero necesita
+// entrecomillar un valor con espacios (`--cd "/home/ana/Mis Proyectos"`). Se
+// comprueba la composicion pura, sin lanzar ningun proceso.
+static void test_wsl_command_line_quoting() {
+  const std::wstring wslExe = L"C:\\Windows\\System32\\wsl.exe";
+  const std::vector<std::wstring> args = {
+      L"-d",    L"Ubuntu",       L"--cd", L"/home/ana/Mis Proyectos",
+      L"--",    L"/usr/bin/env", L"pnpm", L"tools-dev",
+      L"status"};
+
+  // Via wsl.exe (quoteArgs=false): banderas desnudas, ruta con espacios
+  // entrecomillada como un solo argumento.
+  const std::wstring wslLine =
+      beats::BuildProcessCommandLine(wslExe, args, false);
+  DA_CHECK(wslLine.find(L"\"-d\"") == std::wstring::npos);
+  DA_CHECK(wslLine.find(L"\"--cd\"") == std::wstring::npos);
+  DA_CHECK(wslLine.find(L" -d Ubuntu --cd ") != std::wstring::npos);
+  DA_CHECK(wslLine.find(L"--cd \"/home/ana/Mis Proyectos\"") !=
+           std::wstring::npos);
+  DA_CHECK(wslLine.find(L" /usr/bin/env pnpm tools-dev status") !=
+           std::wstring::npos);
+
+  // Via CRT (quoteArgs=true), como git/docker/ollama: todo entrecomillado.
+  const std::wstring crtLine =
+      beats::BuildProcessCommandLine(wslExe, args, true);
+  DA_CHECK(crtLine.find(L"\"-d\" \"Ubuntu\"") != std::wstring::npos);
+  DA_CHECK(crtLine.find(L"\"/home/ana/Mis Proyectos\"") != std::wstring::npos);
+
+  // Un argumento de Windows con espacios se conserva como un solo token
+  // cuando se entrecomilla (CRT) y como un solo token entre comillas si va
+  // por la via de wsl.exe.
+  const std::wstring spaced = L"C:\\Users\\x\\Mis Proyectos\\a b";
+  for (bool quoteArgs : {false, true}) {
+    const std::wstring line =
+        beats::BuildProcessCommandLine(L"prog.exe", {spaced}, quoteArgs);
+    DA_CHECK(line.find(L"\"C:\\Users\\x\\Mis Proyectos\\a b\"") !=
+             std::wstring::npos);
+  }
+  int count = 0;
+  const std::wstring crtSpaced =
+      beats::BuildProcessCommandLine(L"prog.exe", {spaced}, true);
+  auto parsed = CommandLineToArgvW(crtSpaced.c_str(), &count);
+  DA_CHECK(parsed && count == 2 && parsed[1] == spaced);
+  if (parsed)
+    LocalFree(parsed);
+
+  std::cout << "[PASS] S21 wsl.exe: banderas desnudas y valor con espacios "
+               "entrecomillado\n";
 }
 
 // Remate D7: lo que pide autorizacion nativa va a su propio carril (main.cpp);
@@ -2698,6 +2874,7 @@ int main(int argc, char **argv) {
   test_permission_consent_like_other_ides();
   test_checkpoint_lane_and_stale_index_cleanup();
   test_run_capture_does_not_wait_for_inherited_pipe_copies();
+  test_wsl_command_line_quoting();
   test_git_status_and_local_commit();
   if (!test_checkpoint_restores_exact_state())
     return 1;

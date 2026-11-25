@@ -78,6 +78,42 @@ export const themes: Record<string, ThemeTokens> = {
     },
   },
   /**
+   * Modo Student (maqueta v2, 23-nov; D14): «Papel», claro y cálido para
+   * leer mucho rato. Paleta de `body.papel` de
+   * docs/referencias-visuales/maquetas-estudiante-20261123.html.
+   */
+  papel: {
+    id: 'papel',
+    name: 'Papel (Student)',
+    base: 'light',
+    colors: {
+      bgApp: '#f4efe6',
+      bgTitlebar: '#efe9dd',
+      bgActivityBar: '#efe9dd',
+      bgSidebar: '#efe9dd',
+      bgMain: '#f4efe6',
+      bgPanel: '#fbf8f2',
+      bgStatusBar: '#efe9dd',
+      surface1: '#fbf8f2',
+      surface2: '#f1ebe0',
+      surface3: '#e7dfd1',
+      border: 'rgba(60,45,25,0.10)',
+      borderStrong: 'rgba(60,45,25,0.18)',
+      accent: '#2b2620',
+      accentHover: '#1f1b16',
+      accentSoft: 'rgba(43,38,32,0.07)',
+      accentContrast: '#f4efe6',
+      fg: '#2b2620',
+      fgMuted: '#6f655a',
+      fgSubtle: '#7d7266',
+      success: '#5b7f4a',
+      warning: '#8a5f20',
+      danger: '#a9442f',
+      info: '#46708f',
+      highlight: '#b9772f',
+    },
+  },
+  /**
  * Tema por defecto desde el 22-09: monocromo cálido de Ad el auditor, pensado
    * para horas de pantalla. Fondo tinta (#0A0A0A, el de la marca) y no negro
    * puro: el negro absoluto con texto claro produce halo y fatiga en sesiones
@@ -344,12 +380,32 @@ export const DEFAULT_THEME_ID = 'maqueta';
 // pidió aplicada); lo que se elija después se conserva.
 const MIGRATION_KEY = 'devagents.theme.default-maqueta';
 
+/**
+ * 24-nov (prueba del usuario, orden 1): «por defecto, Unificada y DevAgents
+ * Ámbar». Los valores por defecto ya lo eran, pero el perfil podía guardar
+ * otro tema: hasta el 23-nov Student aplicaba su tema con applyTheme, que lo
+ * persiste, y al cerrar dentro de Student se quedaba guardado. Se restablecen
+ * tema y disposición UNA vez; lo que se elija después se conserva.
+ * La clave de la disposición es `LAYOUT_KEY` de layout/layout.ts (no se
+ * importa para no arrastrar el DOM; la prueba comprueba que coinciden).
+ */
+export const DEFAULTS_R3_KEY = 'devagents.defaults.r3-unificada-ambar';
+export const LAYOUT_STORAGE_KEY = 'devagents.layout.v1';
+export function resetDefaultsOnce(storage: Pick<Storage, 'getItem' | 'setItem'>): boolean {
+  if (storage.getItem(DEFAULTS_R3_KEY)) return false;
+  storage.setItem(STORAGE_KEY, DEFAULT_THEME_ID);
+  storage.setItem(LAYOUT_STORAGE_KEY, 'B');
+  storage.setItem(DEFAULTS_R3_KEY, '1');
+  return true;
+}
+
 export class ThemeManager {
   private currentThemeId = DEFAULT_THEME_ID;
   private listeners: Array<(id: string) => void> = [];
 
   constructor() {
     try {
+      resetDefaultsOnce(localStorage);
       let saved = localStorage.getItem(STORAGE_KEY);
       if (!localStorage.getItem(MIGRATION_KEY)) {
         saved = DEFAULT_THEME_ID;

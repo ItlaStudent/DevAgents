@@ -9,6 +9,10 @@ import { pareceBinario } from './binario';
 import { aHex } from './monaco_color';
 import { monacoLanguageFor, registerProjectLanguages } from './monaco_language';
 import { fileActionsMarkup, fileActionButtons, syncFileActions } from './file_actions';
+import { runnerFor } from '../file_runtime';
+
+/** E2: ventana en la que un segundo «Ejecutar» del mismo archivo se ignora. */
+const RUN_COOLDOWN_MS = 1500;
 
 export interface EditorOptions {
   readOnly?: boolean;
@@ -301,6 +305,14 @@ export class MonacoEditor {
           e.stopPropagation();
           this.onCtrlEnter?.();
         }
+        // F5 = Ejecutar, el atajo clásico del editor. No choca con ningún
+        // binding de la cabina; Monaco no lo usa por defecto.
+        if (e.key === 'F5') {
+          e.preventDefault();
+          e.stopPropagation();
+          // E2: mantener F5 pulsado repite keydown; solo cuenta la primera.
+          if (!e.repeat) void this.runCurrentFile();
+        }
       }, true);
       // La paleta de Monaco sigue a la cabina: ThemeManager reescribe las
       // vars de :root, así que basta observar `style` y redefinir el tema.
@@ -406,6 +418,9 @@ export class MonacoEditor {
     // Canvas/Diff nacen en gris; se ajustan a la ruta real (vacía o no).
     this.fileActionEls = fileActionButtons(this.container);
     syncFileActions(this.fileActionEls, this.filePath);
+    this.container.querySelector('#editor-act-run')?.addEventListener('click', () => {
+      void this.runCurrentFile();
+    });
     this.container.querySelector('#editor-act-canvas')?.addEventListener('click', () => {
       if (this.filePath) this.onOpenCanvas?.();
     });
@@ -464,6 +479,11 @@ export class MonacoEditor {
         e.preventDefault();
         e.stopPropagation();
         this.openFindBar();
+      }
+      if (e.key === 'F5') {
+        e.preventDefault();
+        e.stopPropagation();
+        if (!e.repeat) void this.runCurrentFile();
       }
       if (e.key === 'Tab') {
         e.preventDefault();
@@ -1090,6 +1110,70 @@ export class MonacoEditor {
       notice(`No se pudo guardar ${path.split(/[\\/]/).pop()}: ${String(err)}`, 'error');
     }
   }
+
+  /**
+   * «Ejecutar»: guarda lo pendiente (con el modal de conflicto si lo hay) y
+   * despacha `devagents:run-file` con el runner de `file_runtime`. El motor
+   * vuelve a validar ruta autorizada y caracteres; aquí solo se decide si el
+   * tipo de archivo tiene runtime. Funciona igual en ventana secundaria:
+   * el evento sube por `document` y lo escucha `main.ts` de esa ventana.
+   */
+  public async runCurrentFile(): Promise<void> {
+    const path = this.filePath;
+    if (!path) {
+      notice('Abre un archivo para ejecutarlo.', 'info');
+      return;
+    }
+    if (this.binaryPath === path) {
+      notice('Este archivo es binario; no se ejecuta desde el editor.', 'info');
+      return;
+    }
+    const name = path.split(/[\\/]/).pop() || path;
+    const runner = runnerFor(name);
+    if (runner === null) {
+      notice(`Este tipo de archivo no se ejecuta desde aquí.`, 'info');
+      return;
+    }
+    // E2 (23-nov): un gesto = una ejecución. Mientras se guarda y se despacha,
+    // y durante RUN_COOLDOWN_MS después, un segundo clic/F5 sobre el mismo
+    // archivo no vuelve a lanzar el programa (se vieron dos python.exe con
+    // 8 s de diferencia: el primer clic no mostraba nada y se repetía).
+    const now = Date.now();
+    if (this.runGuard && this.runGuard.path === path && (this.runGuard.busy || now - this.runGuard.at < RUN_COOLDOWN_MS)) {
+      notice(`${name} ya se está ejecutando en la terminal.`, 'info');
+      return;
+    }
+    this.runGuard = { path, at: now, busy: true };
+    try {
+      if (this.isDirty(path)) {
+        await this.saveCurrentFile();
+        // Si el guardado terminó en «recargar del disco» o en conflicto sin
+        // resolver, el buffer ya no es el que el usuario quería ejecutar.
+        if (this.filePath !== path || this.content === undefined) {
+          this.runGuard = null;
+          return;
+        }
+      }
+      document.dispatchEvent(
+        new CustomEvent('devagents:run-file', {
+          detail: {
+            path,
+            runner,
+            // E1 (23-nov): main.ts llama report('') para limpiar estados en
+            // línea antes de ejecutar; aquí un error vacío no es un error.
+            report: (error: string) => {
+              if (!error) return;
+              notice(`No se pudo ejecutar ${name}: ${error.replace(/^No se pudo ejecutar el archivo[.]\s*/, '')}`, 'error');
+            },
+          },
+        })
+      );
+    } finally {
+      if (this.runGuard?.path === path) this.runGuard = { path, at: Date.now(), busy: false };
+    }
+  }
+
+  private runGuard: { path: string; at: number; busy: boolean } | null = null;
 
   public setValue(text: string) {
     this.content = text;

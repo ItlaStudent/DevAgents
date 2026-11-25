@@ -82,7 +82,14 @@ public:
   void NoteNavigationSucceeded() {
     m_crashReloads = 0;
     m_recoveryAttempts = 0;
+    m_navLanded = true;
   }
+  // Si la PRIMERA navegación de una ventana secundaria es rechazada por la
+  // política de origen (p.ej. una ruta con '\\' sin codificar), la ventana
+  // queda negra para siempre: se redirige UNA vez a una página de error
+  // dentro del origen que la WebUI pinta con el motivo. Devuelve true si la
+  // redirección se lanzó (el caller no debe seguir el camino normal).
+  bool NoteSecondaryNavRejected(ICoreWebView2 *sender, long errorStatus);
   // 22-09 — salir de la pantalla blanca en vez de rendirse: recarga diferida
   // con espera creciente, o recreacion completa si murio el navegador.
   void ScheduleRecovery(bool recreate);
@@ -104,6 +111,8 @@ private:
   bool m_initDevTools = false;
   std::wstring m_initExtraArgs;
   std::wstring m_navQuery;
+  bool m_navLanded = false;
+  bool m_navErrorShown = false;
   std::chrono::steady_clock::time_point m_firstCrash{};
 };
 

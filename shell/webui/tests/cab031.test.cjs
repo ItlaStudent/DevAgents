@@ -236,13 +236,13 @@ async function run() {
       assert.equal(await evaluate("document.querySelector('.rc-remote__state').textContent"),'Desconocido','error no conserva un estado viejo');
       await evaluate('window.fixtureRemoteError=false;window.rightCards.refreshEnvironment()');await pause();
     });
-    await section('4 indices de catorce secciones iguales, un oyente y una seleccion',async()=>{
+    await section('4 indices de dieciseis secciones iguales, un oyente y una seleccion',async()=>{
       // El índice lateral de Configuración es de A · IDE clásica; en B el índice son las pestañas.
       await evaluate("document.dispatchEvent(new CustomEvent('devagents:set-layout',{detail:'A'}))");await pause();
       await click('#act-settings');
       assert.equal(await evaluate('window.settingsSubscriptions'),1);
       const lists=await evaluate(`({side:[...document.querySelectorAll('#sidebar-body [data-settings-section]')].map(e=>e.dataset.settingsSection),tabs:[...document.querySelectorAll('#settings-tabs [data-section]')].map(e=>e.dataset.section)})`);
-      assert.equal(lists.side.length,14);assert(lists.side.includes('rules')&&lists.side.includes('accounts'),'T7: Reglas del proyecto y Cuentas de CLI en el índice');assert.deepEqual(lists.side,lists.tabs);
+      assert.equal(lists.side.length,16);assert(lists.side.includes('rules')&&lists.side.includes('accounts')&&lists.side.includes('student')&&lists.side.includes('components'),'T7: Reglas del proyecto, Cuentas de CLI, Modo Student y Componentes en el índice');assert.deepEqual(lists.side,lists.tabs);
       await evaluate('window.sectionRenders=0;const orig=window.settingsPanel.showSection.bind(window.settingsPanel);window.settingsPanel.showSection=s=>{window.sectionRenders++;return orig(s)}');
       await click('#sidebar-body [data-settings-section="remote"]');
       assert.equal(await evaluate('window.sectionRenders'),1);

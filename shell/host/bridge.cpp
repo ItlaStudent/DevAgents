@@ -16,6 +16,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <ctime>
 #include <iostream>
 #include <mutex>
 #include <shellapi.h>
@@ -26,6 +27,8 @@
 #include <unordered_map>
 #include <vector>
 #include <windows.h>
+// Despues de windows.h: la sonda de Ollama lista procesos (kernel32).
+#include <tlhelp32.h>
 
 namespace beats {
 
@@ -183,6 +186,41 @@ std::string RunCapture(const std::string &cwd, const std::wstring &executable,
   return RunCaptureEnv(cwd, executable, args, {}, err, timeoutMs);
 }
 
+// Composicion de la linea de comandos que recibe CreateProcessW. Es pura (no
+// lanza procesos) para poder probarla en test_bridge sin depender de wsl.exe.
+//
+// quoteArgs=true: entrecomilla TODOS los argumentos con las reglas CRT (git,
+// docker, ollama, cmd.exe...).
+//
+// quoteArgs=false: via de wsl.exe, que NO interpreta las comillas como el CRT.
+// Una bandera entrecomillada se ejecuta como comando (`wsl.exe "-d" ...` acaba
+// en `/bin/sh: -d: not found`), asi que las banderas van desnudas; pero un
+// VALOR entrecomillado SI se acepta (`--cd "/ruta con espacios"`). Por eso se
+// entrecomilla solo el argumento que contiene espacios: sin esto, una ruta con
+// espacios se partia en dos argumentos y el `--cd` fallaba.
+std::wstring BuildProcessCommandLine(const std::wstring &executable,
+                                     const std::vector<std::wstring> &args,
+                                     bool quoteArgs) {
+  std::wstring command = security::QuoteArgument(executable);
+  for (const auto &arg : args) {
+    if (!quoteArgs && arg.find_first_of(L" \t") == std::wstring::npos)
+      command += L" " + arg;
+    else
+      command += L" " + security::QuoteArgument(arg);
+  }
+  return command;
+}
+
+// Todas las llamadas a wsl.exe pasan por aqui: quoteArgs=false con
+// entrecomillado selectivo (ver BuildProcessCommandLine). wsl.exe rompe si se
+// entrecomillan sus banderas.
+static std::string RunCaptureWsl(const std::string &cwd,
+                                 const std::wstring &executable,
+                                 const std::vector<std::wstring> &args,
+                                 std::string &err, unsigned long timeoutMs) {
+  return RunCaptureEnv(cwd, executable, args, {}, err, timeoutMs, false);
+}
+
 // B1 (10-nov): el punto de control necesita lanzar git con GIT_INDEX_FILE
 // apuntando a su propio indice. El bloque de entorno es el del host con las
 // variables pedidas sustituidas (nombre sin distinguir mayusculas, como hace
@@ -222,7 +260,7 @@ std::string RunCaptureEnv(
     const std::string &cwd, const std::wstring &executable,
     const std::vector<std::wstring> &args,
     const std::vector<std::pair<std::wstring, std::wstring>> &extraEnv,
-    std::string &err, unsigned long timeoutMs) {
+    std::string &err, unsigned long timeoutMs, bool quoteArgs) {
   err.clear();
   SECURITY_ATTRIBUTES sa{};
   sa.nLength = sizeof(sa);
@@ -289,9 +327,7 @@ std::string RunCaptureEnv(
   si.StartupInfo.hStdError = writeErr;
   si.StartupInfo.hStdInput = nulIn;
 
-  std::wstring command = security::QuoteArgument(executable);
-  for (const auto &arg : args)
-    command += L" " + security::QuoteArgument(arg);
+  std::wstring command = BuildProcessCommandLine(executable, args, quoteArgs);
   std::vector<wchar_t> cmdBuf(command.begin(), command.end());
   cmdBuf.push_back(0);
 
@@ -812,6 +848,75 @@ static std::string UnescapeJsonString(const std::string &raw) {
   return res;
 }
 
+std::vector<std::wstring> ParseStudyRoots(const std::wstring &text) {
+  std::vector<std::wstring> out;
+  // Un archivo guardado con marca de orden de bytes (U+FEFF) no la mete en
+  // la primera ruta.
+  size_t start = (!text.empty() && text[0] == 0xFEFF) ? 1 : 0;
+  while (start <= text.size()) {
+    size_t end = text.find(L'\n', start);
+    if (end == std::wstring::npos)
+      end = text.size();
+    std::wstring line = text.substr(start, end - start);
+    if (!line.empty() && line.back() == L'\r')
+      line.pop_back();
+    bool ok = !line.empty() && line.size() <= 32000;
+    for (wchar_t c : line)
+      if (c < 32)
+        ok = false;
+    for (const auto &seen : out)
+      if (_wcsicmp(seen.c_str(), line.c_str()) == 0)
+        ok = false;
+    if (ok)
+      out.push_back(line);
+    start = end + 1;
+  }
+  return out;
+}
+
+std::wstring AddStudyRoot(const std::wstring &text, const std::wstring &path,
+                          size_t cap) {
+  std::vector<std::wstring> roots = ParseStudyRoots(text);
+  roots.erase(std::remove_if(roots.begin(), roots.end(),
+                             [&](const std::wstring &r) {
+                               return _wcsicmp(r.c_str(), path.c_str()) == 0;
+                             }),
+              roots.end());
+  if (!ParseStudyRoots(path).empty() && path.find(L'\n') == std::wstring::npos)
+    roots.push_back(path);
+  while (cap > 0 && roots.size() > cap)
+    roots.erase(roots.begin());
+  std::wstring outText;
+  for (const auto &r : roots) {
+    if (!outText.empty())
+      outText += L'\n';
+    outText += r;
+  }
+  return outText;
+}
+
+std::string WslStateFromListing(const std::string &listing) {
+  // Los valores de la columna STATE no se traducen (la cabecera si).
+  auto has = [&](const char *word) {
+    const std::string w(word);
+    for (size_t pos = listing.find(w); pos != std::string::npos;
+         pos = listing.find(w, pos + 1)) {
+      const bool startOk = pos == 0 || listing[pos - 1] == ' ';
+      const size_t end = pos + w.size();
+      const bool endOk = end == listing.size() || listing[end] == ' ';
+      if (startOk && endOk)
+        return true;
+    }
+    return false;
+  };
+  if (has("Running"))
+    return "running";
+  if (has("Stopped") || has("Installing") || has("Converting") ||
+      has("Uninstalling"))
+    return "installed-stopped";
+  return "not-installed";
+}
+
 std::string GetStringProp(const std::string &json, const std::string &key) {
   size_t quoteStart = FindTopLevelValuePos(json, key);
   if (quoteStart == std::string::npos || json[quoteStart] != '"')
@@ -821,6 +926,37 @@ std::string GetStringProp(const std::string &json, const std::string &key) {
     return "";
   return UnescapeJsonString(
       json.substr(quoteStart + 1, quoteEndEx - quoteStart - 2));
+}
+
+// Devuelve el valor JSON CRUDO de una propiedad de nivel superior
+// (objeto, array, string, número o literal), sin desescapar. "" si no
+// existe o si el valor empieza en una posición inválida.
+static std::string GetRawJsonProp(const std::string &json,
+                                  const std::string &key) {
+  const size_t start = FindTopLevelValuePos(json, key);
+  if (start == std::string::npos || start >= json.size())
+    return "";
+  const char c = json[start];
+  if (c == '"') {
+    const size_t close = MatchStringEnd(json, start); // exclusivo
+    if (close == std::string::npos)
+      return "";
+    return json.substr(start, close - start);
+  }
+  if (c == '{' || c == '[') {
+    const size_t close = MatchContainerEnd(json, start); // exclusivo
+    if (close == std::string::npos)
+      return "";
+    return json.substr(start, close - start);
+  }
+  // número / true / false / null: hasta la siguiente coma o cierre.
+  size_t end = start;
+  while (end < json.size() && json[end] != ',' && json[end] != '}' &&
+         json[end] != ']')
+    ++end;
+  while (end > start && isspace(static_cast<unsigned char>(json[end - 1])))
+    --end;
+  return json.substr(start, end - start);
 }
 
 // Array JSON de cadenas al nivel superior (p. ej. `files` de core.git.commit).
@@ -1075,8 +1211,15 @@ void Bridge::BindServices(DocumentManager *docMgr, FileWatcher *fileWatcher,
              ",\"error\":\"Missing 'path' parameter\"}";
     DocumentState doc;
     if (docMgr->OpenDocument(Utf8ToWide(pathStr), doc)) {
+      // S2 (23-nov): `Extended` antepone \\?\ y con ese prefijo Windows NO
+      // convierte '/' en '\'. Una ruta «C:\raiz/.student/x.json» (la WebUI
+      // une con '/') daba INVALID_FILE_ATTRIBUTES y salía readOnly, aunque
+      // doc.save a esa misma ruta funcionaba. Se canonicaliza antes.
+      std::wstring canonicalDoc;
       const DWORD attributes =
-          GetFileAttributesW(confined::Extended(doc.path).c_str());
+          confined::Absolute(doc.path, canonicalDoc)
+              ? GetFileAttributesW(confined::Extended(canonicalDoc).c_str())
+              : INVALID_FILE_ATTRIBUTES;
       const bool readOnly = attributes == INVALID_FILE_ATTRIBUTES ||
                             (attributes & FILE_ATTRIBUTE_READONLY) ||
                             !docMgr->IsWritableWorkspacePath(doc.path);
@@ -1301,6 +1444,43 @@ void Bridge::BindServices(DocumentManager *docMgr, FileWatcher *fileWatcher,
     matchesJson += "]";
     return "{\"id\":" + std::to_string(msg.id) +
            ",\"status\":\"ok\",\"payload\":{\"matches\":" + matchesJson + "}}";
+  });
+
+  // 5c. student.lesson — F4 (D6/D7): la lección por pasos la genera el
+  // MOTOR (da_student_lesson_json) y valida su esquema antes de servirla.
+  // El host solo reenvía {topic, files}; si el motor no responde o la
+  // salida no es student-lesson/1, la WebUI no la pinta.
+  RegisterHandler("student.lesson", [coreClient](const BridgeMessage &msg) {
+    if (!coreClient || !coreClient->EngineReady())
+      return "{\"id\":" + std::to_string(msg.id) +
+             ",\"error\":\"El motor no esta disponible\"}";
+    if (!coreClient->Api().student_lesson_json)
+      return "{\"id\":" + std::to_string(msg.id) +
+             ",\"error\":\"Motor sin generador de lecciones "
+             "(da_student_lesson_json)\"}";
+    // Reconstruye el JSON de argumentos desde el payload recibido:
+    // {topic:{...},files:[{path,content}]} viaja crudo (sin re-serializar,
+    // así el contenido de los archivos no se escapa dos veces).
+    const std::string topicRaw = GetRawJsonProp(msg.payloadJson, "topic");
+    const std::string filesRaw = GetRawJsonProp(msg.payloadJson, "files");
+    if (topicRaw.empty() || topicRaw[0] != '{' || filesRaw.empty() ||
+        filesRaw[0] != '[')
+      return "{\"id\":" + std::to_string(msg.id) +
+             ",\"error\":\"Missing topic or files\"}";
+    std::string arg = "{\"topic\":" + topicRaw + ",\"files\":" + filesRaw + "}";
+    CoreResult res =
+        coreClient->CallJson(coreClient->Api().student_lesson_json, arg);
+    if (!res.ok()) {
+      std::string e =
+          res.error.empty()
+              ? ("El motor devolvio el codigo " + std::to_string(res.rc))
+              : res.error;
+      return "{\"id\":" + std::to_string(msg.id) + ",\"error\":\"" +
+             JsonEscape(e) + "\"}";
+    }
+    return "{\"id\":" + std::to_string(msg.id) +
+           ",\"status\":\"ok\",\"payload\":" +
+           (res.json.empty() ? "{}" : res.json) + "}";
   });
 
   // 5b. search.embedIndex — E5.15: construye/actualiza el índice vectorial
@@ -4210,8 +4390,22 @@ void Bridge::BindCoreHandlers(CoreClient *coreClient) {
                       return failure(msg.id, "Falta prompt");
                     char *out = nullptr;
                     CoreResult r;
-                    r.rc = coreClient->Api().complete_text(
-                        coreClient->Handle(), sys.c_str(), usr.c_str(), &out);
+                    // Modo Student (23-nov): con `student:true` se usa la
+                    // variante con modelo preferido y respaldo por CLI. El
+                    // editor (Ctrl+Enter) sigue por la vía de siempre.
+                    const bool student =
+                        GetBoolProp(msg.payloadJson, "student", false);
+                    if (student && coreClient->Api().complete_text_pref) {
+                      const std::string provider =
+                          GetStringProp(msg.payloadJson, "provider");
+                      const std::string model =
+                          GetStringProp(msg.payloadJson, "model");
+                      r.rc = coreClient->Api().complete_text_pref(
+                          coreClient->Handle(), sys.c_str(), usr.c_str(),
+                          provider.c_str(), model.c_str(), &out);
+                    } else
+                      r.rc = coreClient->Api().complete_text(
+                          coreClient->Handle(), sys.c_str(), usr.c_str(), &out);
                     r.json = coreClient->TakeString(out);
                     if (r.rc != 0)
                       r.error = coreClient->LastEngineError();
@@ -4687,10 +4881,10 @@ void Bridge::BindFsHandlers(DocumentManager *docMgr) {
           // using a shell or assuming that the user is root.
           std::string homeError;
           const auto home =
-              TrimAscii(RunCapture(cwd, wsl,
-                                   {L"-d", Utf8ToWide(distro), L"--cd", L"/",
-                                    L"--", L"/usr/bin/printenv", L"HOME"},
-                                   homeError, 30000));
+              TrimAscii(RunCaptureWsl(cwd, wsl,
+                                      {L"-d", Utf8ToWide(distro), L"--cd", L"/",
+                                       L"--", L"/usr/bin/printenv", L"HOME"},
+                                      homeError, 30000));
           if (!homeError.empty() || home.empty())
             return reply("not-installed", "",
                          "Cannot resolve native WSL home: " + homeError);
@@ -4737,7 +4931,7 @@ void Bridge::BindFsHandlers(DocumentManager *docMgr) {
         };
 
         std::string err;
-        std::string out = RunCapture(cwd, wsl, statusArgs, err, 60000);
+        std::string out = RunCaptureWsl(cwd, wsl, statusArgs, err, 60000);
         if (out.find("tools-dev status") == std::string::npos && !err.empty()) {
           return reply("not-installed", "",
                        "No se pudo consultar Open Design en WSL (" + distro +
@@ -4750,7 +4944,7 @@ void Bridge::BindFsHandlers(DocumentManager *docMgr) {
 
         // No esta escuchando: arrancar el servicio web y volver a preguntar.
         err.clear();
-        RunCapture(cwd, wsl, startArgs, err, 180000);
+        RunCaptureWsl(cwd, wsl, startArgs, err, 180000);
         if (!err.empty())
           return reply("error", "", "Open Design start failed: " + err);
 
@@ -4759,7 +4953,7 @@ void Bridge::BindFsHandlers(DocumentManager *docMgr) {
         for (int intento = 0; intento < 10 && url.empty(); ++intento) {
           Sleep(1500);
           std::string e2;
-          url = extractUrl(RunCapture(cwd, wsl, statusArgs, e2, 60000));
+          url = extractUrl(RunCaptureWsl(cwd, wsl, statusArgs, e2, 60000));
         }
 
         if (url.empty()) {
@@ -4769,6 +4963,389 @@ void Bridge::BindFsHandlers(DocumentManager *docMgr) {
         }
         return reply("running", url,
                      "Arrancado en WSL con pnpm tools-dev start web.");
+      });
+
+  // Componentes de la cabina (D4, maqueta v2 pagina 10): sonda de SOLO
+  // LECTURA. Lanza `--version`/`list`/`info` con tiempo limite corto y
+  // traduce el resultado a un estado cerrado. La WebUI solo puede pintar
+  // "instalado" cuando la sonda lo confirma: un fallo de sonda, una pieza
+  // ausente o una respuesta irreconocible jamas se presenta como instalado.
+  auto compExe = [](const wchar_t *name) -> std::wstring {
+    wchar_t buf[MAX_PATH];
+    const DWORD n = SearchPathW(nullptr, name, L".exe", MAX_PATH, buf, nullptr);
+    return n && n < MAX_PATH ? std::wstring(buf, n) : std::wstring();
+  };
+  auto compRun = [](const std::string &cwd, const std::wstring &exe,
+                    const std::vector<std::wstring> &args,
+                    unsigned long timeoutMs) -> std::string {
+    std::string err;
+    return RunCapture(cwd, exe, args, err, timeoutMs);
+  };
+  // wsl.exe NO interpreta las comillas de la linea de comandos como el CRT: un
+  // argumento entrecomillado se convierte en un comando de shell ("/bin/sh:
+  // -l: not found"). RunCaptureWsl va por quoteArgs=false: banderas desnudas y
+  // solo se entrecomilla el valor con espacios (una ruta de WSL valida puede
+  // llevarlos). Ver BuildProcessCommandLine.
+  auto compRunWsl = [](const std::string &cwd, const std::wstring &exe,
+                       const std::vector<std::wstring> &args,
+                       unsigned long timeoutMs) -> std::string {
+    std::string err;
+    return RunCaptureWsl(cwd, exe, args, err, timeoutMs);
+  };
+
+  RegisterHandler(
+      "components.probe",
+      [compExe, compRun, compRunWsl](const BridgeMessage &msg) -> std::string {
+        const std::string cwd = CurrentDirectoryUtf8();
+        std::string out = "{\"id\":" + std::to_string(msg.id) +
+                          ",\"status\":\"ok\",\"payload\":{\"components\":[";
+        bool first = true;
+        auto emit = [&](const std::string &id, const std::string &name,
+                        const std::string &state, const std::string &version,
+                        const std::string &size, const std::string &origin,
+                        const std::string &modes,
+                        const std::string &installable,
+                        const std::string &detail) {
+          if (!first)
+            out += ",";
+          first = false;
+          out += "{\"id\":\"" + JsonEscape(id) + "\",\"name\":\"" +
+                 JsonEscape(name) + "\",\"state\":\"" + JsonEscape(state) +
+                 "\",\"version\":\"" + JsonEscape(version) + "\",\"size\":\"" +
+                 JsonEscape(size) + "\",\"origin\":\"" + JsonEscape(origin) +
+                 "\",\"modes\":\"" + JsonEscape(modes) +
+                 "\",\"installable\":\"" + JsonEscape(installable) +
+                 "\",\"detail\":\"" + JsonEscape(detail) + "\"}";
+        };
+
+        // --- WSL: wsl.exe vive en System32; las distros salen de `wsl -l -q`.
+        // La salida llega en UTF-16LE en unos equipos y en ANSI en otros: se
+        // decide por la presencia de bytes nulos antes de decodificar (los
+        // nombres de distro y los estados Running/Stopped son ASCII).
+        wchar_t sysdir[32768];
+        const UINT syslen = GetSystemDirectoryW(sysdir, 32768);
+        const std::wstring wslExe =
+            (syslen && syslen < 32768)
+                ? std::wstring(sysdir, syslen) + L"\\wsl.exe"
+                : L"";
+        const bool wslPresent =
+            !wslExe.empty() &&
+            GetFileAttributesW(wslExe.c_str()) != INVALID_FILE_ATTRIBUTES;
+        auto wslText = [](const std::string &raw) -> std::string {
+          const bool utf16 = raw.find('\0') != std::string::npos;
+          std::string out;
+          if (utf16) {
+            for (size_t i = 0; i + 1 < raw.size(); i += 2) {
+              const unsigned v =
+                  static_cast<unsigned char>(raw[i]) |
+                  (static_cast<unsigned>(static_cast<unsigned char>(raw[i + 1]))
+                   << 8);
+              if (v >= 32 && v < 127)
+                out += static_cast<char>(v);
+              else if (v == '\r' || v == '\n' || v == '\t')
+                out += ' ';
+            }
+          } else {
+            for (unsigned char ch : raw) {
+              if (ch >= 32 && ch < 127)
+                out += static_cast<char>(ch);
+              else if (ch == '\r' || ch == '\n' || ch == '\t')
+                out += ' ';
+            }
+          }
+          // Compactar espacios múltiples y recortar.
+          std::string compact;
+          bool sp = true;
+          for (char ch : out) {
+            if (ch == ' ') {
+              if (!sp)
+                compact += ' ';
+              sp = true;
+            } else {
+              compact += ch;
+              sp = false;
+            }
+          }
+          const size_t b = compact.find_first_not_of(' ');
+          const size_t e = compact.find_last_not_of(' ');
+          return b == std::string::npos ? "" : compact.substr(b, e - b + 1);
+        };
+        std::string wslDetail;
+        std::string wslState = "not-installed";
+        if (wslPresent) {
+          const std::string distros =
+              wslText(compRunWsl(cwd, wslExe, {L"-l", L"-q"}, 20000));
+          const std::string listing =
+              wslText(compRunWsl(cwd, wslExe, {L"-l", L"-v"}, 20000));
+          // Orden 5 (24-nov): wsl.exe viene con Windows; sin ninguna
+          // distribucion, WSL no sirve y no se presenta como instalado.
+          wslState = WslStateFromListing(listing);
+          wslDetail = wslState == "not-installed"
+                          ? "wsl.exe existe, pero no hay ninguna distribucion "
+                            "de Linux instalada."
+                          : "WSL presente. Distribuciones: " + distros;
+        }
+        emit("wsl", "WSL / Docker Desktop", wslState, "", "",
+             "Microsoft / docker.com", "Laboratorio, Empresa Tech", "",
+             wslPresent ? wslDetail : "wsl.exe no esta en System32.");
+
+        // --- Docker: CLI por PATH + demonio por `docker info` (corto: si el
+        // demonio esta parado la sonda no se cuelga).
+        {
+          const std::wstring docker = compExe(L"docker");
+          if (docker.empty()) {
+            emit("docker", "Docker", "not-installed", "", "", "docker.com",
+                 "Laboratorio", "",
+                 "docker no esta en el PATH. Se instala con Docker Desktop.");
+          } else {
+            const std::string ver =
+                TrimAscii(compRun(cwd, docker, {L"--version"}, 15000));
+            const std::string info =
+                compRun(cwd, docker,
+                        {L"info", L"--format", L"{{.ServerVersion}}"}, 12000);
+            const bool daemon = !TrimAscii(info).empty();
+            emit("docker", "Docker", daemon ? "running" : "installed-stopped",
+                 ver.empty() ? "CLI detectado" : ver, "", "docker.com",
+                 "Laboratorio", "",
+                 daemon ? "Cliente y demonio responden."
+                        : "CLI instalado; el demonio no responde (Docker "
+                          "Desktop parado o sin arrancar).");
+          }
+        }
+
+        // --- Ollama: cliente por PATH + servidor por `ollama list`.
+        // La sonda es de solo lectura: con el servidor parado, `ollama list`
+        // ARRANCA por su cuenta la aplicacion de Ollama en Windows (y en la
+        // suite dejaba su registro abierto en la carpeta temporal). Por eso
+        // `list` solo se llama si ya hay un proceso ollama.exe vivo;
+        // `--version` no arranca nada.
+        {
+          const std::wstring ollama = compExe(L"ollama");
+          if (ollama.empty()) {
+            emit("ollama", "Ollama (modelos locales)", "not-installed", "", "",
+                 "ollama.com", "Student, Agent", "ollama-model",
+                 "ollama no esta en el PATH. Se instala desde ollama.com.");
+          } else {
+            const std::string ver =
+                TrimAscii(compRun(cwd, ollama, {L"--version"}, 15000));
+            bool snapOk = false;
+            bool serverProcess = false;
+            if (HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+                snap != INVALID_HANDLE_VALUE) {
+              PROCESSENTRY32W entry{};
+              entry.dwSize = sizeof(entry);
+              snapOk = Process32FirstW(snap, &entry) != FALSE;
+              for (bool more = snapOk; more && !serverProcess;
+                   more = Process32NextW(snap, &entry) != FALSE)
+                serverProcess = _wcsicmp(entry.szExeFile, L"ollama.exe") == 0;
+              CloseHandle(snap);
+            }
+            const std::string list =
+                serverProcess ? compRun(cwd, ollama, {L"list"}, 12000) : "";
+            const bool server =
+                list.find("could not connect") == std::string::npos &&
+                !list.empty();
+            int models = 0;
+            if (server) {
+              std::istringstream ls(list);
+              std::string line;
+              std::getline(ls, line); // cabecera NAME ID SIZE MODIFIED
+              while (std::getline(ls, line))
+                if (!TrimAscii(line).empty())
+                  ++models;
+            }
+            emit("ollama", "Ollama (modelos locales)",
+                 server ? "running" : "installed-stopped",
+                 ver.empty() ? "CLI detectado" : ver,
+                 models > 0 ? std::to_string(models) + " modelos" : "",
+                 "ollama.com / registry.ollama.ai", "Student, Agent",
+                 "ollama-model",
+                 server ? (std::to_string(models) +
+                           " modelo(s) en el servidor local.")
+                 : !snapOk
+                     ? "Cliente instalado; no se pudo comprobar si el "
+                       "servidor esta en marcha (lista de procesos no "
+                       "disponible)."
+                     : "Cliente instalado; el servidor no esta en marcha. "
+                       "components.install lo arranca antes de descargar.");
+          }
+        }
+
+        // --- Open Design: mismo sondeo de solo estado que opendesign.launch
+        // (status, nunca start). Requiere WSL y la distro configurada.
+        {
+          const std::string odDistro = [] {
+            const char *d = std::getenv("DEVAGENTS_OPENDESIGN_WSL_DISTRO");
+            return (d && *d) ? std::string(d) : std::string("Ubuntu");
+          }();
+          std::vector<std::wstring> statusArgs;
+          std::string odDetail = "";
+          std::string odState = "not-installed";
+          if (!wslPresent) {
+            odDetail = "Requiere WSL, que no esta instalado.";
+          } else if (!security::OpenDesignArguments(Utf8ToWide(odDistro), L"/",
+                                                    false, statusArgs)) {
+            odDetail = "Distro/configuracion de WSL no valida.";
+          } else {
+            const std::string out = compRunWsl(cwd, wslExe, statusArgs, 60000);
+            if (out.find("tools-dev status") != std::string::npos) {
+              const bool hasWeb =
+                  out.find("web:") != std::string::npos &&
+                  out.find("http://127.0.0.1:") != std::string::npos;
+              odState = hasWeb ? "running" : "installed-stopped";
+              odDetail =
+                  hasWeb ? "Open Design en marcha en WSL (" + odDistro + ")."
+                         : "Open Design instalado en WSL (" + odDistro +
+                               "); el servicio web esta parado.";
+            } else {
+              odDetail = "Sin repositorio open-design en la distro " +
+                         odDistro + " (o tools-dev no instalado).";
+            }
+          }
+          emit("opendesign", "Open Design", odState, "", "",
+               "github.com (via WSL)", "Agente, Dev", "", odDetail);
+        }
+
+        // Piezas que la maqueta lista pero que la cabina aun no implementa:
+        // se declaran no-implementadas, nunca instaladas.
+        emit("research-engine", "Motor de investigacion local",
+             "not-implemented", "", "", "-", "Student", "",
+             "Sin implementacion en la cabina todavia.");
+        emit("voice", "Voz (dictado)", "not-implemented", "", "", "-",
+             "Student", "", "Sin implementacion en la cabina todavia.");
+        emit("video", "Video (resumen)", "not-implemented", "", "", "-",
+             "Student", "", "Sin implementacion en la cabina todavia.");
+
+        out += "]}}";
+        return out;
+      });
+
+  // components.install: unica pieza instalable hoy — un MODELO de Ollama.
+  // El componente Ollama en si es el servidor local; el modelo es lo que el
+  // estudiante/agent consume. Flujo: validar nombre -> localizar cliente ->
+  // asegurar servidor (arranca `ollama serve` desacoplado si hace falta) ->
+  // `ollama pull` -> verificar con `ollama list` -> registrar en el
+  // directorio de datos de la cabina. Nunca declara instalado sin la
+  // verificacion final.
+  RegisterHandler(
+      "components.install",
+      [this, compExe, compRun](const BridgeMessage &msg) -> std::string {
+        const std::string cwd = CurrentDirectoryUtf8();
+        const std::string component =
+            GetStringProp(msg.payloadJson, "component");
+        const std::string model = GetStringProp(msg.payloadJson, "model");
+        auto fail = [&](const std::string &code, const std::string &detail) {
+          return "{\"id\":" + std::to_string(msg.id) +
+                 ",\"status\":\"error\",\"payload\":{\"state\":\"error\","
+                 "\"detail\":\"" +
+                 JsonEscape(code + ": " + detail) + "\"}}";
+        };
+        if (component != "ollama-model")
+          return fail("E_COMPONENT_UNKNOWN",
+                      "Solo 'ollama-model' es instalable desde la cabina.");
+        // Nombre de modelo: mismos caracteres que admite el catalogo de Ollama,
+        // sin espacios ni banderas (los args van como vector, no por shell,
+        // pero el nombre acaba en registros y rutas del modelo).
+        auto validModel = [](const std::string &m) {
+          if (m.empty() || m.size() > 128)
+            return false;
+          for (char ch : m) {
+            const bool ok = (ch >= 'a' && ch <= 'z') ||
+                            (ch >= 'A' && ch <= 'Z') ||
+                            (ch >= '0' && ch <= '9') || ch == '.' ||
+                            ch == '_' || ch == '-' || ch == ':' || ch == '/';
+            if (!ok)
+              return false;
+          }
+          return true;
+        };
+        if (!validModel(model))
+          return fail("E_MODEL_NAME", "Nombre de modelo no valido.");
+
+        const std::wstring ollama = compExe(L"ollama");
+        if (ollama.empty())
+          return fail("E_OLLAMA_MISSING",
+                      "ollama no esta en el PATH. Instala Ollama desde "
+                      "ollama.com y reintenta.");
+
+        auto serverUp = [&]() -> bool {
+          const std::string list = compRun(cwd, ollama, {L"list"}, 10000);
+          return list.find("could not connect") == std::string::npos &&
+                 !list.empty();
+        };
+
+        // Servidor parado: arrancar `ollama serve` desacoplado (sin consola) y
+        // esperar a que responda. Es el mismo gesto que el instalador oficial.
+        if (!serverUp()) {
+          std::wstring cmd = L"\"" + ollama + L"\" serve";
+          STARTUPINFOW si{};
+          si.cb = sizeof(si);
+          si.dwFlags = STARTF_USESHOWWINDOW;
+          si.wShowWindow = SW_HIDE;
+          PROCESS_INFORMATION pi{};
+          std::vector<wchar_t> buf(cmd.begin(), cmd.end());
+          buf.push_back(0);
+          if (!CreateProcessW(nullptr, buf.data(), nullptr, nullptr, FALSE,
+                              DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP,
+                              nullptr, nullptr, &si, &pi)) {
+            return fail("E_OLLAMA_START",
+                        "No se pudo arrancar 'ollama serve' (err " +
+                            std::to_string(GetLastError()) + ").");
+          }
+          CloseHandle(pi.hThread);
+          CloseHandle(pi.hProcess);
+          bool up = false;
+          for (int i = 0; i < 20 && !up; ++i) {
+            Sleep(1000);
+            up = serverUp();
+          }
+          if (!up)
+            return fail("E_OLLAMA_START",
+                        "'ollama serve' arranco pero el servidor no responde.");
+        }
+
+        // Descarga del modelo. `pull` puede tardar minutos: timeout amplio.
+        // OJO: ollama escribe el progreso por stderr y RunCapture solo recoge
+        // stdout, asi que el texto de `pull` NO es fiable — la fuente de verdad
+        // es `ollama list` (comprobado en la prueba real: pull vacio pero el
+        // modelo quedo descargado).
+        const std::string pull =
+            compRun(cwd, ollama, {L"pull", Utf8ToWide(model)}, 600000);
+
+        // Verificacion real: el modelo debe aparecer en `ollama list`.
+        const std::string list = compRun(cwd, ollama, {L"list"}, 15000);
+        if (list.find(model) == std::string::npos)
+          return fail(
+              "E_PULL_FAILED",
+              "ollama pull no dejo el modelo en 'ollama list'. Salida: " +
+                  TrimAscii(pull).substr(0, 300));
+
+        // Registro en el directorio de datos de la cabina (auditoria del
+        // componente, no del modelo).
+        if (m_core) {
+          const std::wstring dataDir = m_core->DataDirectory();
+          if (!dataDir.empty()) {
+            const std::wstring logPath = dataDir + L"\\components-history.log";
+            if (FILE *f = _wfopen(logPath.c_str(), L"ab")) {
+              std::time_t now = std::time(nullptr);
+              char ts[32] = {};
+              std::tm tmv{};
+              localtime_s(&tmv, &now);
+              strftime(ts, sizeof(ts), "%Y-%m-%dT%H:%M:%SZ", &tmv);
+              std::string line =
+                  std::string("{\"ts\":\"") + ts +
+                  "\",\"component\":\"ollama-model\",\"model\":\"" +
+                  JsonEscape(model) + "\",\"result\":\"installed\"}\n";
+              fwrite(line.data(), 1, line.size(), f);
+              fclose(f);
+            }
+          }
+        }
+
+        return "{\"id\":" + std::to_string(msg.id) +
+               ",\"status\":\"ok\",\"payload\":{\"state\":\"installed\","
+               "\"detail\":\"Modelo '" +
+               JsonEscape(model) + "' verificado en 'ollama list'.\"}}";
       });
 
   auto ckFail = [](int msgId, const std::string &err) {

@@ -190,6 +190,56 @@ static void SaveLastWorkspace(const std::wstring &dataDir,
   CloseHandle(h);
 }
 
+// H3 (24-nov, prueba del usuario): la carpeta de un estudio se concedía solo en
+// memoria y, tras reiniciar, Student decía «Carpeta no autorizada». Como la
+// última carpeta de trabajo, la lista la escribe SOLO el host tras el diálogo
+// nativo (dialog.pickStudyFolder) y se vuelve a conceder al arrancar.
+static constexpr size_t kMaxStudyRoots = 16;
+
+static std::wstring StudyRootsFile(const std::wstring &dataDir) {
+  return dataDir.empty() ? std::wstring() : dataDir + L"\\study_roots.txt";
+}
+
+static std::wstring ReadStudyRootsText(const std::wstring &dataDir) {
+  const std::wstring file = StudyRootsFile(dataDir);
+  if (file.empty())
+    return {};
+  HANDLE h = CreateFileW(file.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr,
+                         OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+  if (h == INVALID_HANDLE_VALUE)
+    return {};
+  std::wstring out(kMaxStudyRoots * 1100, L'\0');
+  DWORD read = 0;
+  const BOOL ok =
+      ReadFile(h, out.data(), static_cast<DWORD>(out.size() * sizeof(wchar_t)),
+               &read, nullptr);
+  CloseHandle(h);
+  if (!ok || read % sizeof(wchar_t) != 0)
+    return {};
+  out.resize(read / sizeof(wchar_t));
+  return out;
+}
+
+static void SaveStudyRoot(const std::wstring &dataDir,
+                          const std::wstring &path) {
+  const std::wstring file = StudyRootsFile(dataDir);
+  if (file.empty() || path.empty() || path.size() > 1000)
+    return;
+  const std::wstring text =
+      beats::AddStudyRoot(ReadStudyRootsText(dataDir), path, kMaxStudyRoots);
+  HANDLE h = CreateFileW(file.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS,
+                         FILE_ATTRIBUTE_NORMAL, nullptr);
+  if (h == INVALID_HANDLE_VALUE) {
+    OutputDebugStringW(
+        (L"[Student] no se pudo guardar " + file + L"\n").c_str());
+    return;
+  }
+  DWORD written = 0;
+  WriteFile(h, text.data(), static_cast<DWORD>(text.size() * sizeof(wchar_t)),
+            &written, nullptr);
+  CloseHandle(h);
+}
+
 static std::wstring LoadLastWorkspace(const std::wstring &dataDir) {
   const std::wstring file = LastWorkspaceFile(dataDir);
   if (file.empty())
@@ -707,6 +757,24 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, LPSTR pCmdLine,
                                   activateWorkspace);
   if (!workspaceError.empty())
     OutputDebugStringA(("[Documents] " + workspaceError + "\n").c_str());
+  // H3: las carpetas de estudio concedidas antes vuelven a estarlo, sin
+  // pasar a ser la carpeta de trabajo. Una que ya no existe, es un punto de
+  // reanálisis o es una ruta amplia se salta (y se dice en el registro).
+  for (const std::wstring &root :
+       beats::ParseStudyRoots(ReadStudyRootsText(coreClient.DataDirectory()))) {
+    const DWORD attributes = GetFileAttributesW(root.c_str());
+    if (attributes == INVALID_FILE_ATTRIBUTES ||
+        !(attributes & FILE_ATTRIBUTE_DIRECTORY) ||
+        (attributes & FILE_ATTRIBUTE_REPARSE_POINT) ||
+        beats::DocumentManager::IsBroadStartupRoot(root)) {
+      OutputDebugStringW(
+          (L"[Student] carpeta de estudio omitida: " + root + L"\n").c_str());
+      continue;
+    }
+    std::string studyError;
+    if (!docMgr.AuthorizeWorkspaceRoot(root, studyError))
+      OutputDebugStringA(("[Student] " + studyError + "\n").c_str());
+  }
   beats::FileWatcher fileWatcher;
   beats::ProjectSearch projectSearch(docMgr);
   beats::HunkManager hunkMgr(docMgr);
@@ -1355,11 +1423,18 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, LPSTR pCmdLine,
                                        const beats::BridgeMessage &msg) {
       const std::string idStr = std::to_string(msg.id);
       const bool workspaceSelection = msg.kind == "dialog.pickWorkspace";
+      // Modo Student (S3, 23-nov): la carpeta de un estudio necesita
+      // escritura para su `.student/`, pero NO pasa a ser la carpeta de
+      // trabajo del agente. Raíz de escritura adicional, sin activación.
+      const bool studySelection = msg.kind == "dialog.pickStudyFolder";
       // Un selector para lectura no concede escritura. El consentimiento
-      // de workspace lleva título del host, no uno elegido por el JS.
-      std::string title = workspaceSelection
-                              ? "Elige la carpeta de trabajo del agente"
-                              : beats::GetStringProp(msg.payloadJson, "title");
+      // de escritura lleva título del host, no uno elegido por el JS.
+      std::string title =
+          workspaceSelection ? "Elige la carpeta de trabajo del agente"
+          : studySelection
+              ? "Elige la carpeta del estudio (DevAgents guardará .student "
+                "dentro)"
+              : beats::GetStringProp(msg.payloadJson, "title");
       IFileOpenDialog *dlg = nullptr;
       HRESULT hr = CoCreateInstance(CLSID_FileOpenDialog, nullptr,
                                     CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&dlg));
@@ -1406,11 +1481,15 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, LPSTR pCmdLine,
                                       std::string &error) {
                           return coreClient.SetWorkspaceRoot(root, error);
                         })
+              : studySelection
+                  ? docMgr.AuthorizeWorkspaceRoot(wpath, authorizationError)
                   : docMgr.AuthorizeReadRoot(wpath, authorizationError);
           int len = WideCharToMultiByte(CP_UTF8, 0, wpath, -1, nullptr, 0,
                                         nullptr, nullptr);
           if (authorized && workspaceSelection)
             SaveLastWorkspace(coreClient.DataDirectory(), wpath);
+          if (authorized && studySelection)
+            SaveStudyRoot(coreClient.DataDirectory(), wpath);
           if (authorized && len > 1) {
             picked.resize(len);
             WideCharToMultiByte(CP_UTF8, 0, wpath, -1, &picked[0], len, nullptr,
@@ -1436,6 +1515,7 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, LPSTR pCmdLine,
     };
     aw.bridge->RegisterHandler("dialog.pickFolder", pickFolderHandler);
     aw.bridge->RegisterHandler("dialog.pickWorkspace", pickFolderHandler);
+    aw.bridge->RegisterHandler("dialog.pickStudyFolder", pickFolderHandler);
 
     // Entrada del puente de esta ventana: lo "core."/"search." va a las colas
     // compartidas (con su HWND de origen), el resto se atiende aqui — hilo de

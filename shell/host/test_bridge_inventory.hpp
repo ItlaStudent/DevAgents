@@ -13,6 +13,8 @@ static void test_registered_inventory() {
       "cdp.dump",
       "checkpoint.create",
       "checkpoint.restore",
+      "components.install",
+      "components.probe",
       "core.agentic.getIterations",
       "core.agentic.setIterations",
       "core.approvals.pending",
@@ -200,6 +202,7 @@ static void test_registered_inventory() {
       "search.query",
       "search.replace",
       "shell.open",
+      "student.lesson",
       "system.keep_awake",
   };
   beats::Bridge bridge;

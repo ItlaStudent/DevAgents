@@ -40,7 +40,7 @@ import { ConversationControl } from './components/conversation_control';
 import { HelpPanel, OnboardingModal } from './components/onboarding_help';
 import { installCopyImageMenu } from './components/copy_image_menu';
 import { UiActionDispatcher } from './ui_actions';
-import { mountSecondaryView, mountSecondaryFallback, parseWindowQuery, secondaryMountPlan } from './window_mode';
+import { mountSecondaryView, mountSecondaryFallback, mountSecondaryNavError, parseWindowQuery, secondaryMountPlan } from './window_mode';
 import { installPickedElementReceiver, openPreviewArtifact } from './preview_elements';
 import { BrowserBar } from './browser/browser_bar';
 import { AttentionCenter, AttentionTray } from './components/attention';
@@ -49,8 +49,11 @@ import { UpdateController, sharedUpdateController } from './components/update_vi
 import { raiseAlert, clearAlert } from './design/alerts';
 import { installDockZone } from './design/dock_zone';
 import { CustomizeMenu } from './components/customize_menu';
+import { attachStatusComponents } from './components/status_components';
 import { showBootSplash, hideBootSplash } from './design/boot_splash';
 import { installKeybindings, registerBindableCommands } from './app/keybindings';
+import { StudentPanel } from './student/student_panel';
+import { loadStudentSettings, STUDENT_SETTINGS_EVENT, type StudentSettings } from './student/student_settings';
 
 // E2.16 — bitácora de errores de la cabina en memoria (anillo de 200). El
 // botón de diagnóstico del panel de ayuda la adjunta al informe; sin ella el
@@ -277,12 +280,127 @@ document.addEventListener('DOMContentLoaded', async () => {
     activeOrderId: () => missionControl?.getActiveOrderId() ?? 0,
     activeConversationId: () => missionControl?.getActiveConversationId() ?? '',
   });
+  // Modo Student (maqueta v2 aprobada, D1/D2): tercer botón de la barra de
+  // modos, «Student» en español e inglés, visible solo si está activado en
+  // Configuración › Modo Student. Desactivarlo no borra `.student/`.
+  const studentPanel = new StudentPanel(core, {
+    onOpenFile: (path) => openFile(path, path.split(/[\\/]/).pop() || path),
+  });
+  const studentPane = document.getElementById('pane-student-container');
+  const STUDENT_CENTER_PANES = [
+    'pane-mission-container',
+    'monaco-editor-container',
+    'pane-verification-container',
+    'pane-catalog-container',
+    'pane-settings-container',
+    'pane-mcp-container',
+    'pane-issues-container',
+    'pane-monitor-container',
+    'pane-diff-container',
+  ];
+  let studentModeOn = false;
+  let studentThemeBefore: string | null = null;
+
+  const studentChrome = (on: boolean) => {
+    for (const id of ['sidebar-primary', 'activity-bar']) {
+      const el = document.getElementById(id);
+      if (el) el.style.display = on ? 'none' : '';
+    }
+    // Las tarjetas derechas no las repinta el router al volver: se restauran
+    // a mano. El resto de paneles centrales los gestiona ViewRouter.
+    const cards = document.getElementById('right-cards-host');
+    if (cards) cards.style.display = on ? 'none' : '';
+  };
+
+  // 23-nov (prueba del usuario): Student YA NO cambia el tema de la cabina. Su
+  // modo claro vive solo dentro de la vista (`.st-view[data-st-theme]`, botón
+  // sol/luna junto a la búsqueda). Esto solo deshace un cambio global que haya
+  // dejado una versión anterior en esta sesión.
+  const applyStudentTheme = (_settings: StudentSettings, _entering: boolean) => {
+    if (studentThemeBefore !== null) {
+      themeManager.applyTheme(studentThemeBefore);
+      studentThemeBefore = null;
+    }
+  };
+
+  const syncStudentButton = () => {
+    const btn = document.getElementById('mode-student');
+    if (btn) btn.style.display = loadStudentSettings().enabled ? '' : 'none';
+  };
+
+  // S13 (23-nov): época de entrada. Si se pulsa Agente/Dev mientras Student
+  // aún carga (`await studentPanel.show`), leaveStudent sube la época y, al
+  // volver del await, showStudent NO vuelve a marcar Student ni a montarlo
+  // encima de la otra vista (el usuario vio Agente bajo Student marcado).
+  let studentEpoch = 0;
+  /** Configuración se abrió desde Student: al cerrarla se vuelve a Student. */
+  let studentReturn = false;
+  const closeSettingsAndReturn = () => {
+    const back = studentReturn;
+    studentReturn = false;
+    router.closeSettings();
+    if (back && loadStudentSettings().enabled) void showStudent();
+  };
+  const showStudent = async () => {
+    // Orden 2 del 24-nov: Student solo existe si está activado en
+    // Configuración; ningún camino lo abre estando desactivado.
+    if (studentModeOn || !loadStudentSettings().enabled) return;
+    studentModeOn = true;
+    const epoch = ++studentEpoch;
+    for (const id of STUDENT_CENTER_PANES) {
+      const el = document.getElementById(id);
+      if (el) el.style.display = 'none';
+    }
+    studentChrome(true);
+    applyStudentTheme(loadStudentSettings(), true);
+    missionControl?.setMode('dev');
+    document.getElementById('mode-agent')?.classList.remove('is-active');
+    document.getElementById('mode-dev')?.classList.remove('is-active');
+    document.getElementById('mode-student')?.classList.add('is-active');
+    if (studentPane) {
+      studentPane.style.display = '';
+      await studentPanel.show(studentPane);
+      if (epoch !== studentEpoch || !studentModeOn) {
+        // Se salió durante la carga: Student queda oculto y sin marcar.
+        studentPane.style.display = 'none';
+        studentPanel.hide();
+      }
+    }
+  };
+
+  const leaveStudent = () => {
+    if (!studentModeOn) return;
+    studentModeOn = false;
+    studentEpoch += 1;
+    if (studentPane) studentPane.style.display = 'none';
+    studentPanel.hide();
+    studentChrome(false);
+    applyStudentTheme(loadStudentSettings(), false);
+    document.getElementById('mode-student')?.classList.remove('is-active');
+  };
+
+  syncStudentButton();
+  window.addEventListener(STUDENT_SETTINGS_EVENT, () => {
+    syncStudentButton();
+    const s = loadStudentSettings();
+    if (!s.enabled && studentModeOn) {
+      leaveStudent();
+      router.show('agent');
+    }
+    // Si el tema cambió con el modo activo, se reaplica.
+    if (studentModeOn) applyStudentTheme(s, true);
+  });
+
   // 23-nov: «Personalización» en el pie (franja y panel), encima de Ayuda y
   // Configuración; abre su recuadro junto al botón, como la ayuda.
   const customizeMenu = new CustomizeMenu((view) => router.show(view));
   for (const id of ['act-custom', 'sb-foot-custom']) {
     document.getElementById(id)?.addEventListener('click', (e) => customizeMenu.show(e.currentTarget as HTMLElement));
   }
+  // El pie de la barra de estudios de Student pide el mismo menú sin botón
+  // ancla visible (la barra de actividad está oculta en ese modo).
+  document.addEventListener('devagents:open-customize', () => customizeMenu.show());
+  document.addEventListener('devagents:open-help', () => helpPanel.show());
 
   // UI-ACTION: dispatcher de acciones cosméticas pedidas por agentes/órdenes.
   // Las acciones por-orden llegan vía drainNewEvents (hook onUiAction); este
@@ -864,7 +982,7 @@ document.addEventListener('DOMContentLoaded', async () => {
   document.getElementById('btn-nav-back')?.addEventListener('click', () => router.back());
   document.getElementById('btn-nav-forward')?.addEventListener('click', () => router.forward());
   document.addEventListener('click', (e) => {
-    if ((e.target as HTMLElement | null)?.closest?.('#btn-settings-close')) router.closeSettings();
+    if ((e.target as HTMLElement | null)?.closest?.('#btn-settings-close')) closeSettingsAndReturn();
   });
   document.addEventListener('keydown', (e) => {
     const t = e.target as HTMLElement | null;
@@ -875,7 +993,7 @@ document.addEventListener('DOMContentLoaded', async () => {
     const paletteOpen = (document.getElementById('command-palette-overlay')?.style.display ?? 'none') !== 'none';
     const inSettings = !t || t === document.body || !!t.closest?.('#pane-settings-container');
     if (e.key === 'Escape' && !typing && !paletteOpen && inSettings && document.documentElement.dataset.view === 'settings') {
-      router.closeSettings();
+      closeSettingsAndReturn();
     }
   });
   document.getElementById('btn-command-palette')?.addEventListener('click', () => commandPalette.show());
@@ -911,9 +1029,11 @@ document.addEventListener('DOMContentLoaded', async () => {
   // centro de mando) para seguir visible al pasar al editor, que era justo
   // donde el usuario se quedaba sin forma de volver.
   const applyMode = (mode: 'agent' | 'dev') => {
+    leaveStudent();
     missionControl?.setMode(mode);
     document.getElementById('mode-agent')?.classList.toggle('is-active', mode === 'agent');
     document.getElementById('mode-dev')?.classList.toggle('is-active', mode === 'dev');
+    document.getElementById('mode-student')?.classList.remove('is-active');
     router.show(mode === 'agent' ? 'agent' : 'explorer');
     // Dev con archivos abiertos vuelve al editor, en la pestaña activa. Sin
     // esto el centro seguía siendo la conversación y las pestañas quedaban
@@ -922,11 +1042,22 @@ document.addEventListener('DOMContentLoaded', async () => {
   };
   document.getElementById('mode-agent')?.addEventListener('click', () => applyMode('agent'));
   document.getElementById('mode-dev')?.addEventListener('click', () => applyMode('dev'));
+  document.getElementById('mode-student')?.addEventListener('click', () => void showStudent());
 
   // Al navegar por la barra de actividad, el conmutador debe reflejar dónde
   // está el usuario en vez de quedarse desincronizado.
   document.addEventListener('devagents:view-changed', (e) => {
     const view = (e as CustomEvent).detail as string;
+    // Si el usuario sale de Student por cualquier vía (p. ej. el pie de su
+    // barra lateral → Configuración), el modo se apaga limpio. Si fue a
+    // Configuración, al cerrarla se vuelve a Student (prueba del usuario, 23-nov:
+    // cerrar «Ajustes del estudio» lo dejaba en Agente).
+    if (studentModeOn) {
+      studentReturn = view === 'settings';
+      leaveStudent();
+    } else if (view !== 'settings') {
+      studentReturn = false;
+    }
     const isAgent = view === 'agent';
     document.getElementById('mode-agent')?.classList.toggle('is-active', isAgent);
     document.getElementById('mode-dev')?.classList.toggle('is-active', view === 'explorer');
@@ -935,41 +1066,34 @@ document.addEventListener('DOMContentLoaded', async () => {
 
   document.getElementById('status-monitor')?.addEventListener('click', () => router.show('monitor'));
 
-  // Open Design corre fuera de la cabina (WSL, Docker o un servicio web), igual
-  // que en la versión con fork: aquí solo saltamos hacia él.
-  const OPEN_DESIGN_URL = 'http://localhost:3000';
-  document.getElementById('status-open-design')?.addEventListener('click', async () => {
-    const el = document.getElementById('status-open-design');
+  // Orden 5 (24-nov): «Open Design» pasa a «Componentes», con una ventanita
+  // de los componentes del equipo (verde instalado, gris no). Abrir Open Design
+  // sigue ahí, en su fila, cuando está instalado: se ARRANCA (Docker Compose
+  // en WSL) y solo entonces se abre; si falla, se dice qué pasó.
+  const launchOpenDesign = async () => {
     try {
-      // Igual que hacía la versión con fork: no se enlaza a una URL, se ARRANCA
-      // Open Design con Docker Compose en su carpeta de deploy y solo entonces
-      // se abre. Si no está instalado, se dice qué falta en vez de abrir una
-      // pestaña rota.
-      if (el) el.textContent = 'Open Design: arrancando…';
+      notice('Open Design: arrancando…', 'info');
       const res = (await bridgeClient.send('opendesign.launch', {})) as {
         payload?: { state?: string; url?: string; detail?: string };
       };
       const p = res?.payload || {};
       if (p.state === 'running' && p.url) {
         await bridgeClient.send('shell.open', { target: p.url });
-        if (el) el.textContent = 'Open Design';
         return;
       }
-      if (el) {
-        el.textContent = p.state === 'not-installed' ? 'Open Design no instalado' : 'Open Design falló';
-        el.title = String(p.detail || '');
-        window.setTimeout(() => (el.textContent = 'Open Design'), 6000);
-      }
-      console.warn('[DevAgents] Open Design:', p.detail);
-      return;
+      notice(`${p.state === 'not-installed' ? 'Open Design no está instalado' : 'Open Design no arrancó'}${p.detail ? `: ${p.detail}` : '.'}`, 'error');
     } catch (err) {
-      if (el) {
-        el.textContent = 'Open Design no responde';
-        window.setTimeout(() => (el.textContent = 'Open Design'), 3000);
-      }
-      console.warn('[DevAgents] Open Design:', err);
+      notice(`Open Design no responde: ${String(err)}`, 'error');
     }
-  });
+  };
+  const componentsBtn = document.getElementById('status-components');
+  if (componentsBtn) {
+    attachStatusComponents(componentsBtn, {
+      probe: () => core.componentsProbe(),
+      openSettings: () => document.dispatchEvent(new CustomEvent('devagents:settings-section', { detail: 'components' })),
+      launchOpenDesign,
+    });
+  }
   const syncBudget = async () => {
     const el = document.getElementById('status-paid-budget');
     try {
@@ -1271,6 +1395,9 @@ document.addEventListener('DOMContentLoaded', async () => {
       monitor: 'Monitor',
     };
     document.title = `${titles[q.vista] || q.vista} — DevAgents` + (q.ventana > 0 ? ` · ventana ${q.ventana}` : '');
+    // El host rechazó la primera navegación de esta secundaria: se explica el
+    // fallo en vez de dejar la ventana en negro (23-nov).
+    if (q.navError) { mountSecondaryNavError(q.navError); return; }
     const plan = secondaryMountPlan(q.vista);
     // D1/D2: el panel inferior se monta de forma perezosa — sin
     // showSidePanel('terminal') no hay xterm ni sesión que mover (D1). La

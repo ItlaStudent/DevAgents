@@ -49,7 +49,7 @@ std::string RunCaptureEnv(
     const std::string &cwd, const std::wstring &executable,
     const std::vector<std::wstring> &args,
     const std::vector<std::pair<std::wstring, std::wstring>> &extraEnv,
-    std::string &err, unsigned long timeoutMs);
+    std::string &err, unsigned long timeoutMs, bool quoteArgs = true);
 // Remate D7: kinds que PUEDEN pedir autorizacion nativa (dialogo modal) antes
 // de ejecutarse. main.cpp los saca del carril rapido para que la espera del
 // dialogo no congele el resto de peticiones. (12-nov): que una
@@ -74,6 +74,22 @@ size_t PruneStaleCheckpointIndexes(const std::wstring &dir,
                                    unsigned long currentPid);
 std::string JsonEscapePublic(const std::string &s);
 std::string GetStringProp(const std::string &json, const std::string &key);
+// Orden 5 (24-nov): estado de WSL a partir de `wsl -l -v` ya pasado a ASCII.
+// `wsl.exe` existe en todo Windows aunque WSL no este instalado: solo cuenta
+// como instalado si hay alguna distribucion (columna STATE: Running, Stopped,
+// Installing, Converting, Uninstalling). Devuelve running, installed-stopped
+// o not-installed.
+std::string WslStateFromListing(const std::string &listing);
+// H3 (24-nov): carpetas de estudio concedidas con el selector NATIVO
+// (dialog.pickStudyFolder), una por linea en `study_roots.txt` del directorio
+// de datos. Solo las escribe el host tras el dialogo; la pagina no tiene
+// ninguna via para crearlo. Se descartan lineas vacias, con caracteres de
+// control o demasiado largas, y repetidas (sin distinguir mayusculas).
+std::vector<std::wstring> ParseStudyRoots(const std::wstring &text);
+// Anade `path` al final (si ya estaba, lo mueve al final) y deja como mucho
+// `cap` entradas, quitando las mas antiguas. Devuelve el texto a guardar.
+std::wstring AddStudyRoot(const std::wstring &text, const std::wstring &path,
+                          size_t cap);
 
 class Bridge {
 public:

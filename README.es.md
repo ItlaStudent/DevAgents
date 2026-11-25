@@ -32,6 +32,7 @@ La interfaz gráfica está traducida al inglés y al español (se elige en Ajust
 - **Paquete y diagnóstico**: paquete instalable en el equipo de desarrollo y comando `doctor` para revisar el entorno.
 - **Actualizador**: avisar de versiones y aplicar al cerrar, con consentimiento y sin órdenes en curso.
 - **Entrega a una forja**: preparar rama, commit y pull request tras aprobación.
+- **Modo Student** (se activa en Configuración › Modo Student): estudiar una carpeta o un proyecto con ruta por temas, lecciones por pasos con citas a tus archivos, práctica, laboratorio, apuntes con repaso espaciado y un tutor. El examen de nivel es opcional. Los estudios se guardan en `.student/` de su carpeta. Ver la [guía de usuario](docs/USER-GUIDE.md#student-mode).
 
 El detalle pieza por pieza, con su estado y su evidencia, está en la [tabla de capacidades](#evidencia-y-estado-de-cada-pieza) y en la [guía de usuario](docs/USER-GUIDE.md).
 

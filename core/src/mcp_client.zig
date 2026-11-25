@@ -543,6 +543,15 @@ pub const StdioTransport = struct {
     /// core. No se exporta a servidores de terceros: sería filtrar la
     /// credencial del propio MCP a procesos ajenos.
     pub fn connectInCwd(allocator: std.mem.Allocator, argv: []const []const u8, cwd: ?[]const u8, timeout_ms: u64, child_token: ?[]const u8) McpError!McpTransport {
+        return connectInCwdEnv(allocator, argv, cwd, timeout_ms, child_token, null);
+    }
+
+    /// Como `connectInCwd`, pero con el entorno de partida del hijo dado.
+    /// Auditoría de Devin 24-nov (#4): la ruta ACP (Gemini CLI) heredaba el
+    /// entorno ENTERO de la cabina —todas las claves de todos los proveedores,
+    /// GIT_DIR, pasarelas— mientras la ruta headless usa el saneado
+    /// (`cliEnvironment`). Con `base_env` el hijo parte de ese saneado.
+    pub fn connectInCwdEnv(allocator: std.mem.Allocator, argv: []const []const u8, cwd: ?[]const u8, timeout_ms: u64, child_token: ?[]const u8, base_env: ?*const std.process.Environ.Map) McpError!McpTransport {
         if (@import("builtin").os.tag == .windows and argv.len > 0 and @import("executor.zig").isBatchShim(argv[0]))
             try @import("windows_cmd.zig").validateArgs(argv[0], argv[1..]);
         const ctx = try allocator.create(StdioTransport);
@@ -565,7 +574,7 @@ pub const StdioTransport = struct {
         const out_buf = try allocator.alloc(u8, 256 * 1024);
         errdefer allocator.free(out_buf);
 
-        var env_map = std.process.Environ.createMap(@import("platform.zig").environ(), allocator) catch |err| switch (err) {
+        var env_map = if (base_env) |b| b.clone(allocator) catch return error.OutOfMemory else std.process.Environ.createMap(@import("platform.zig").environ(), allocator) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             else => return error.SpawnFailed,
         };

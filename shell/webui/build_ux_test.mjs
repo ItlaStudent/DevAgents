@@ -15,6 +15,9 @@ for (const [source, name] of [
   ['src/design/markdown.ts', 'markdown_ux'],
   ['src/design/code_copy.ts', 'code_copy_ux'],
   ['src/editor/file_actions.ts', 'file_actions_ux'],
+  // file_actions importa runnerFor de aquí; el transform no empaqueta, así que
+  // el arnés lo carga aparte y lo inyecta en `imports`.
+  ['src/file_runtime.ts', 'file_runtime_ux'],
   ['src/editor/monaco_editor.ts', 'monaco_editor_ux'],
   // resaltado de los bloques de codigo del chat.
   ['src/editor/highlight.ts', 'highlight_ux'],

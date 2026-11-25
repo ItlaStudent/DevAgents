@@ -27,6 +27,10 @@ fn openRuntime(allocator: std.mem.Allocator) !db.Connection {
 }
 
 fn seedHybridCatalog(conn: db.Connection) !void {
+    // 24-nov: Híbrido solo ofrece modelos de pago si hay llamadas de pago
+    // autorizadas (sin ellas el gate las rechaza siempre). Este escenario es el
+    // de un usuario que sí autorizó pago.
+    try conn.exec("INSERT INTO settings(key, value) VALUES('paid_calls_authorized', '100')");
     try conn.exec("INSERT INTO providers (id, name, base_url, api_style, is_free_tier) VALUES (1, 'OpenCode', 'local://opencode', 'opencode', 1)");
     try conn.exec("INSERT INTO providers (id, name, base_url, api_style, is_free_tier) VALUES (2, 'OpenRouterPaid', 'https://openrouter.ai/api/v1', 'openai', 0)");
     try conn.exec("INSERT INTO api_keys (id, provider_id, label, key_ciphertext, quota_limit, quota_used, status) VALUES (1, 1, 'free-a', x'00', 100, 0, 'active')");

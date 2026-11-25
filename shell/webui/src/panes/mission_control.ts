@@ -5507,7 +5507,8 @@ export class MissionControlPanel {
         if (!provider || provider === 'auto') continue;
         const id = `model:${provider}|${model}`;
         if (p.ok === true) { clearAlert(id); continue; }
-        const why = String(p.error_name || 'sin respuesta');
+        const { raise, why } = act.modelHealthAlert(p);
+        if (!raise) continue;
         raiseAlert({
           id,
           level: 'warn',

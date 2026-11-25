@@ -74,7 +74,7 @@ module.exports = async function codeCopyFileActions() {
       await new Promise(resolve => setTimeout(resolve, 25));
     }
     await send('Emulation.setDeviceMetricsOverride', { width: 900, height: 700, deviceScaleFactor: 1, mobile: false });
-    const names = ['markdown_ux', 'code_copy_ux', 'file_actions_ux', 'monaco_editor_ux', 'stylesheet_ux', 'tokens_ux', 'html_ux', 'highlight_ux'];
+    const names = ['markdown_ux', 'code_copy_ux', 'file_actions_ux', 'file_runtime_ux', 'monaco_editor_ux', 'stylesheet_ux', 'tokens_ux', 'html_ux', 'highlight_ux'];
     const sources = Object.fromEntries(names.map(name => [name, fs.readFileSync(path.join(__dirname, '../dist', name + '.test.cjs'), 'utf8')]));
     await evaluate(`(() => {
       const sources=${JSON.stringify(sources)};
@@ -87,6 +87,7 @@ module.exports = async function codeCopyFileActions() {
       function load(name){if(cache[name])return cache[name];const mod={exports:{}};new Function('module','exports','require',sources[name])(mod,mod.exports,n=>imports[n]||{});return cache[name]=mod.exports;}
       imports['./tokens']=imports['../design/tokens']=load('tokens_ux');
       imports['./html']=imports['../design/html']=load('html_ux');
+      imports['../file_runtime']=load('file_runtime_ux');
       imports['./file_actions']=load('file_actions_ux');
       imports['../editor/highlight']=load('highlight_ux');
       load('stylesheet_ux').injectStylesheet();
@@ -156,48 +157,97 @@ module.exports = async function codeCopyFileActions() {
     await evaluate(`(() => {
       const host=document.createElement('div');host.id='ed';host.style.cssText='width:800px;height:240px;margin:20px auto;display:flex';
       document.body.appendChild(host);
-      window.hooks={canvas:0,diff:0};
-      window.fakeBridge={send:async(m,p)=>({payload:{content:'contenido de '+p.path}})};
+      window.hooks={canvas:0,diff:0,run:0};
+      window.orderLog=[];
+      window.fakeBridge={send:async(m,p)=>{window.orderLog.push(['send',m,p&&p.path]);if(m==='doc.save')return {payload:{saved:true}};return {payload:{content:'contenido de '+(p&&p.path)}};}};
+      window.runEvents=[];
+      document.addEventListener('devagents:run-file',e=>{window.orderLog.push(['event',e.detail.path,e.detail.runner]);window.runEvents.push(e.detail);});
       const ed=new window.mods.MonacoEditor(host,window.fakeBridge);
       ed.onOpenCanvas=()=>window.hooks.canvas++;ed.onReviewDiff=()=>window.hooks.diff++;
       window.ed=ed;
     })()`);
-    const state = () => evaluate("['canvas','diff'].map(a=>{const b=document.querySelector('#ed #editor-act-'+a);return b?{disabled:b.disabled,aria:b.getAttribute('aria-disabled'),title:b.title,label:b.getAttribute('aria-label'),opacity:getComputedStyle(b).opacity,cursor:getComputedStyle(b).cursor}:null;})");
+    const state = () => evaluate("['run','canvas','diff'].map(a=>{const b=document.querySelector('#ed #editor-act-'+a);return b?{disabled:b.disabled,aria:b.getAttribute('aria-disabled'),title:b.title,label:b.getAttribute('aria-label'),opacity:getComputedStyle(b).opacity,cursor:getComputedStyle(b).cursor}:null;})");
     let st = await state();
-    assert(st[0] && st[1], 'CK-VER1-014: existen #editor-act-canvas y #editor-act-diff');
-    for (const [i, name] of ['Canvas', 'Diff'].entries()) {
+    assert(st[0] && st[1] && st[2], 'CK-VER1-014: existen #editor-act-run, #editor-act-canvas y #editor-act-diff');
+    for (const [i, name] of ['Run', 'Canvas', 'Diff'].entries()) {
       assert.equal(st[i].disabled, true, name + ' disabled sin archivo');
       assert.equal(st[i].aria, 'true', name + ' aria-disabled sin archivo');
-      assert.equal(st[i].title, `Abre un archivo para usar ${name}`, name + ' tooltip');
-      assert.equal(st[i].label, name);
+      assert.equal(st[i].title, `Abre un archivo para usar ${name === 'Run' ? 'Ejecutar' : name}`, name + ' tooltip');
+      assert.equal(st[i].label, name === 'Run' ? 'Ejecutar' : name);
       assert.equal(st[i].opacity, '0.45', name + ' en gris');
       assert.equal(st[i].cursor, 'not-allowed');
     }
-    await click('#ed #editor-act-canvas'); await click('#ed #editor-act-diff');
-    assert.deepEqual(await evaluate('window.hooks'), { canvas: 0, diff: 0 }, 'deshabilitados no disparan nada');
+    await click('#ed #editor-act-run'); await click('#ed #editor-act-canvas'); await click('#ed #editor-act-diff');
+    assert.deepEqual(await evaluate('window.hooks'), { canvas: 0, diff: 0, run: 0 }, 'deshabilitados no disparan nada');
+    assert.equal(await evaluate('window.runEvents.length'), 0, 'Run deshabilitado no despacha devagents:run-file');
+    // Tipo sin runtime: Ejecutar sigue gris aunque haya archivo; Canvas/Diff no.
     await evaluate("window.ed.openFile('C:/p/a.txt')");
     st = await state();
+    assert.equal(st[0].disabled, true, 'Run deshabilitado para .txt');
+    assert.equal(st[0].title, 'Este tipo de archivo no se ejecuta desde aquí', 'tooltip de tipo no ejecutable');
     for (const [i, name] of ['Canvas', 'Diff'].entries()) {
-      assert.equal(st[i].disabled, false, name + ' habilitado con archivo');
-      assert.equal(st[i].aria, 'false');
-      assert.notEqual(st[i].title, `Abre un archivo para usar ${name}`, name + ' ya no pide abrir archivo');
-      assert.equal(st[i].opacity, '1');
+      const s = st[i + 1];
+      assert.equal(s.disabled, false, name + ' habilitado con archivo');
+      assert.equal(s.aria, 'false');
+      assert.notEqual(s.title, `Abre un archivo para usar ${name}`, name + ' ya no pide abrir archivo');
+      assert.equal(s.opacity, '1');
     }
+    await click('#ed #editor-act-run');
+    assert.equal(await evaluate('window.runEvents.length'), 0, '.txt no despacha run-file');
+    // Ejecutable: .py habilita Run y el clic despacha con runner python.
+    await evaluate("window.ed.openFile('C:/p/reloj.py')");
+    st = await state();
+    assert.equal(st[0].disabled, false, 'Run habilitado para .py');
+    assert.equal(st[0].title, 'Ejecutar reloj.py en la terminal integrada', 'tooltip con nombre');
+    await click('#ed #editor-act-run');
+    assert.deepEqual(await evaluate('window.runEvents.map(e=>[e.path,e.runner])'), [['C:/p/reloj.py', 'python']], 'CK-VER1-015: dispatch devagents:run-file con runner de file_runtime');
+    // E1 (23-nov): main.ts llama report('') para limpiar antes de ejecutar;
+    // eso NO puede salir como «No se pudo ejecutar reloj.py:» vacío.
+    await evaluate("window.notices.length=0; window.runEvents[0].report('')");
+    assert.equal(await evaluate('window.notices.length'), 0, 'E1: report vacío no avisa');
+    await evaluate("window.runEvents[0].report('No se pudo ejecutar el archivo. La terminal integrada no aceptó el comando.')");
+    assert.deepEqual(await evaluate('window.notices.at(-1)'), ['No se pudo ejecutar reloj.py: La terminal integrada no aceptó el comando.', 'error'], 'E1: error real avisa con su motivo, sin prefijo repetido');
+    // E2 (23-nov): un gesto = una ejecución. Clic repetido y F5 mantenido
+    // (keydown con repeat) sobre el mismo archivo no relanzan el programa.
+    await click('#ed #editor-act-run');
+    await evaluate("document.querySelector('#ed #code-textarea').dispatchEvent(new KeyboardEvent('keydown',{key:'F5',repeat:true,bubbles:true}))");
+    await new Promise(r => setTimeout(r, 50));
+    assert.equal(await evaluate('window.runEvents.length'), 1, 'E2: segundo clic inmediato y F5 repetido no despachan otra ejecución');
+    await evaluate('window.ed.runGuard = null');
+    await evaluate("document.querySelector('#ed #code-textarea').dispatchEvent(new KeyboardEvent('keydown',{key:'F5',bubbles:true}))");
+    await new Promise(r => setTimeout(r, 50));
+    assert.equal(await evaluate('window.runEvents.length'), 2, 'E2: pasado el bloqueo, F5 ejecuta exactamente una vez');
+    await evaluate('window.ed.runGuard = null');
+    // .ps1 y .bat también habilitan; .html y .md no.
+    for (const [file, ok] of [['C:/p/a.ps1', true], ['C:/p/a.bat', true], ['C:/p/a.html', false], ['C:/p/a.md', false]]) {
+      await evaluate(`window.ed.openFile(${JSON.stringify(file)})`);
+      st = await state();
+      assert.equal(st[0].disabled, !ok, `Run ${ok ? 'habilitado' : 'deshabilitado'} para ${file}`);
+    }
+    // Sucio: guarda ANTES de despachar (doc.save precede al evento en orderLog).
+    await evaluate("window.ed.openFile('C:/p/sucio.py'); window.ed.setValue('print(1)\\n'); document.querySelector('#code-textarea').dispatchEvent(new Event('input'));");
+    await evaluate('window.orderLog.length=0; window.runEvents.length=0');
+    await click('#ed #editor-act-run');
+    const log = await evaluate('window.orderLog');
+    const saveIdx = log.findIndex(e => e[0] === 'send' && e[1] === 'doc.save' && e[2] === 'C:/p/sucio.py');
+    const evtIdx = log.findIndex(e => e[0] === 'event' && e[1] === 'C:/p/sucio.py');
+    assert(saveIdx >= 0, 'archivo sucio: doc.save llamado antes de ejecutar');
+    assert(evtIdx > saveIdx, 'CK-VER1-015: el guardado precede al dispatch de run-file');
     await click('#ed #editor-act-canvas'); await click('#ed #editor-act-diff');
-    assert.deepEqual(await evaluate('window.hooks'), { canvas: 1, diff: 1 }, 'habilitados disparan su acción');
+    assert.deepEqual(await evaluate('window.hooks'), { canvas: 1, diff: 1, run: 0 }, 'habilitados disparan su acción');
     // Dos archivos: cerrar uno que no es el activo no apaga nada; cerrar el último, sí.
     await evaluate("window.ed.openFile('C:/p/b.txt')");
     await evaluate("window.ed.forgetFile('C:/p/a.txt')");
-    st = await state(); assert.equal(st[0].disabled || st[1].disabled, false, 'cerrar una pestaña inactiva no apaga las acciones');
+    st = await state(); assert.equal(st[1].disabled || st[2].disabled, false, 'cerrar una pestaña inactiva no apaga las acciones');
     await evaluate("window.ed.forgetFile('C:/p/b.txt')");
     assert.equal(await evaluate('window.ed.getFilePath()'), '');
     st = await state();
-    for (const [i, name] of ['Canvas', 'Diff'].entries()) {
+    for (const [i, name] of ['Run', 'Canvas', 'Diff'].entries()) {
       assert.equal(st[i].disabled, true, name + ' vuelve a gris al cerrar el último archivo');
       assert.equal(st[i].aria, 'true');
-      assert.equal(st[i].title, `Abre un archivo para usar ${name}`);
+      assert.equal(st[i].title, `Abre un archivo para usar ${name === 'Run' ? 'Ejecutar' : name}`);
     }
-    console.log('PASS CK-VER1-014 Canvas/Diff: grises y con tooltip sin archivo, habilitados con uno, de nuevo grises al cerrar el último');
+    console.log('PASS CK-VER1-014/015 Canvas/Diff/Ejecutar: grises y con tooltip sin archivo, .txt/.html/.md no ejecutables, .py/.ps1/.bat despachan run-file con su runner, sucio guarda antes de ejecutar');
     assert.deepEqual(browserErrors, [], 'sin excepciones en el navegador');
     } catch (error) { failures.push('CK-VER1-014: ' + error.message); }
     try {

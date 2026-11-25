@@ -16,6 +16,7 @@ const live_planner = @import("llm_planner.zig");
 const direct_mode = @import("direct_mode.zig");
 const repo_map = @import("repo_map.zig");
 const repo_search = @import("repo_search.zig");
+const student_lesson = @import("student_lesson.zig");
 const repo_embed = @import("repo_embed.zig");
 const retry_planner = @import("retry_planner.zig");
 const contracts = @import("contracts.zig");
@@ -2436,7 +2437,11 @@ fn runHealthProbeAll(
         \\  AND m.available = 1
         \\  AND m.is_free = 1
     ++ @import("model_capabilities.zig").sql_filter ++
-        \\ORDER BY m.is_favorite DESC, p.name, m.model_name
+        // Prueba del usuario 24-nov: con tope, los primeros puestos se los
+        // llevaban favoritos de proveedores sin clave (se saltan sin medir
+        // nada). Primero los proveedores con clave activa o locales.
+        \\ORDER BY (p.is_local = 1 OR EXISTS (SELECT 1 FROM api_keys k WHERE k.provider_id = p.id AND k.status = 'active')) DESC,
+        \\  m.is_favorite DESC, p.name, m.model_name
     ) catch return summary;
 
     // PASO 1: volcar los pares proveedor/modelo y FINALIZAR la sentencia.
@@ -4748,6 +4753,41 @@ test "T4 doctor: da_doctor_json devuelve el informe con las comprobaciones" {
     try std.testing.expect(da_doctor_json(null, &out) != 0);
 }
 
+test "Student: da_complete_text_pref dice por qué no respondió el elegido, el router y la CLI; da_complete_text no cambia" {
+    var handle: ?*anyopaque = null;
+    try std.testing.expectEqual(@as(c_int, 0), da_core_init(&handle, ":memory:"));
+    defer _ = da_core_shutdown(handle);
+    // Sin claves ni modelos locales, y sin CLI simulada (en pruebas nunca se
+    // lanza una CLI real): el motivo enumera cada vía, nada se traga.
+    var out: [*:0]u8 = undefined;
+    try std.testing.expectEqual(@as(c_int, 0), da_complete_text_pref(handle, "s", "hola", "proveedor-x", "modelo-y", &out));
+    defer da_string_free(out);
+    const body = std.mem.span(out);
+    var parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, body, .{});
+    defer parsed.deinit();
+    try std.testing.expect(!parsed.value.object.get("ok").?.bool);
+    const why = parsed.value.object.get("error").?.string;
+    try std.testing.expect(std.mem.indexOf(u8, why, "el modelo elegido no respondió") != null);
+    try std.testing.expect(std.mem.indexOf(u8, why, "No hay ningun modelo elegible") != null);
+    try std.testing.expect(std.mem.indexOf(u8, why, "CLI") != null);
+    try std.testing.expect(std.mem.indexOf(u8, why, "proveedor-x/modelo-y: sin clave activa") != null);
+
+    // Orden 7 (24-nov): la lista de elegidos se prueba entera y en orden.
+    var out2: [*:0]u8 = undefined;
+    try std.testing.expectEqual(@as(c_int, 0), da_complete_text_pref(handle, "s", "hola", "prov-a\nprov-b", "mod-a\nmod-b", &out2));
+    defer da_string_free(out2);
+    var parsed2 = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, std.mem.span(out2), .{});
+    defer parsed2.deinit();
+    const why2 = parsed2.value.object.get("error").?.string;
+    try std.testing.expect(std.mem.indexOf(u8, why2, "los modelos elegidos no respondieron (prov-a/mod-a: sin clave activa, prov-b/mod-b: sin clave activa)") != null);
+
+    var old: [*:0]u8 = undefined;
+    try std.testing.expectEqual(@as(c_int, 0), da_complete_text(handle, "s", "hola", &old));
+    defer da_string_free(old);
+    try std.testing.expectEqualStrings("{\"ok\":false,\"error\":\"No hay ningun modelo elegible con clave activa\"}", std.mem.span(old));
+    try std.testing.expect(da_complete_text_pref(null, "s", "hola", "", "", &out) != 0);
+}
+
 // ------------------------------------------------------------------
 // Tanda 5 (F0.4,): actualizador «avisar y aplicar al cerrar».
 // La lógica vive en updater.zig; aquí, la frontera C y el estado real de
@@ -5864,6 +5904,30 @@ pub export fn da_repo_search(
     repo_search.writeJson(&buf.writer, res) catch
         return @intFromEnum(err(.internal, "da_repo_search: serializacion fallo"));
     out.* = ownedCStr(buf.written()) orelse return @intFromEnum(err(.oom, "OOM"));
+    return @intFromEnum(ok());
+}
+
+/// Student F4 (D6/D7): genera la lección por pasos de un tema del estudio.
+/// Args: {"topic":{"id","title","file"},"files":[{"path","content"}],
+///        "options":{"max_steps":N}}. Devuelve el documento
+/// `student-lesson/1` ya validado por esquema; si la generación o la
+/// validación fallan, error — nunca una lección a medias.
+pub export fn da_student_lesson_json(
+    handle: ?*anyopaque,
+    args_json: [*:0]const u8,
+    out_json: ?*?[*:0]u8,
+) callconv(.c) c_int {
+    if (handle == null) return @intFromEnum(err(.invalid_arg, "da_student_lesson_json: null core handle"));
+    const out = out_json orelse return @intFromEnum(err(.invalid_arg, "da_student_lesson_json: null out"));
+    const st: *CoreState = @ptrCast(@alignCast(handle));
+    var arena = std.heap.ArenaAllocator.init(st.arena.child_allocator);
+    defer arena.deinit();
+    const aa = arena.allocator();
+    const lesson = student_lesson.generateJson(aa, std.mem.span(args_json)) catch |e| switch (e) {
+        error.OutOfMemory => return @intFromEnum(err(.oom, "da_student_lesson_json: OOM")),
+        error.InvalidJson, error.MissingField, error.BadType, error.BadValue, error.Empty => return @intFromEnum(err(.invalid_arg, "da_student_lesson_json: args o lección inválidos")),
+    };
+    out.* = ownedCStr(lesson) orelse return @intFromEnum(err(.oom, "da_student_lesson_json: OOM"));
     return @intFromEnum(ok());
 }
 
@@ -14528,6 +14592,212 @@ pub export fn da_complete_text(
     user_prompt: ?[*:0]const u8,
     out_json: *[*:0]u8,
 ) callconv(.c) c_int {
+    return completeTextImpl(handle, system_prompt, user_prompt, "", "", false, out_json);
+}
+
+/// Modo Student (23-nov, prueba del usuario): como `da_complete_text`, pero
+/// (1) prueba PRIMERO el modelo que la persona eligió (`preferred_provider` /
+/// `preferred_model`, vacíos = automático) y, si falla, sigue con el router;
+/// (2) si ningún modelo con clave o local responde, pide la respuesta a una
+/// CLI con modelos gratuitos o suscripción (OpenCode, Codex, Claude Code…)
+/// por la misma vía que la planificación por suscripción: solo lectura sobre
+/// la carpeta del proyecto, huella del árbol antes y después, tope de 3 min.
+/// La gobernanza se respeta igual: el pin pasa por `initForced` (que rechaza
+/// un modelo de pago en «gratis primero») y la CLI por `pickAutomaticAgent`.
+pub export fn da_complete_text_pref(
+    handle: ?*anyopaque,
+    system_prompt: ?[*:0]const u8,
+    user_prompt: ?[*:0]const u8,
+    preferred_provider: ?[*:0]const u8,
+    preferred_model: ?[*:0]const u8,
+    out_json: *[*:0]u8,
+) callconv(.c) c_int {
+    const pp = if (preferred_provider) |p| std.mem.span(p) else "";
+    const pm = if (preferred_model) |m| std.mem.span(m) else "";
+    return completeTextImpl(handle, system_prompt, user_prompt, pp, pm, true, out_json);
+}
+
+fn completeWriteOk(aa: std.mem.Allocator, out_json: *[*:0]u8, text: []const u8, provider: []const u8, model: []const u8) c_int {
+    var out: std.Io.Writer.Allocating = .init(aa);
+    defer out.deinit();
+    var js: std.json.Stringify = .{ .writer = &out.writer, .options = .{} };
+    js.beginObject() catch {};
+    js.objectField("ok") catch {};
+    js.write(true) catch {};
+    js.objectField("text") catch {};
+    js.write(text) catch {};
+    js.objectField("provider") catch {};
+    js.write(provider) catch {};
+    js.objectField("model") catch {};
+    js.write(model) catch {};
+    js.endObject() catch {};
+    out_json.* = ownedCStr(out.written()) orelse return @intFromEnum(err(.oom, "da_complete_text: OOM"));
+    return @intFromEnum(ok());
+}
+
+/// Plazo de un modelo elegido por la persona en Student (prueba del usuario
+/// 24-nov). Una lección larga con Nemotron-Ultra puede pasar de los 75 s que
+/// tiene cada respaldo, y entonces respondía el router con otro modelo o nadie:
+/// «el modelo funciona, pero en Aprender no». El PRIMERO de la lista es la
+/// elección de la persona y tiene hasta 120 s; los demás, el plazo normal.
+/// Siempre dentro del presupuesto total.
+pub fn completePrefCallMs(student: bool, index: usize, spent: u64, per_call: u64, total: u64) u64 {
+    const left = if (spent >= total) 0 else total - spent;
+    const want: u64 = if (student and index == 0) @max(per_call, 120_000) else per_call;
+    return @min(want, left);
+}
+
+test "Student 24-nov: el modelo elegido tiene más plazo que los respaldos, sin pasar el total" {
+    try std.testing.expectEqual(@as(u64, 120_000), completePrefCallMs(true, 0, 0, 75_000, 160_000));
+    try std.testing.expectEqual(@as(u64, 75_000), completePrefCallMs(true, 1, 0, 75_000, 160_000));
+    try std.testing.expectEqual(@as(u64, 40_000), completePrefCallMs(true, 0, 120_000, 75_000, 160_000));
+    try std.testing.expectEqual(@as(u64, 20_000), completePrefCallMs(false, 0, 0, 20_000, 45_000));
+    try std.testing.expectEqual(@as(u64, 0), completePrefCallMs(true, 0, 170_000, 75_000, 160_000));
+}
+
+/// Un intento contra un proveedor+modelo concreto. Devuelve true y escribe
+/// `out_json` si el modelo respondió con texto; si no, deja el motivo en
+/// `last_err` y devuelve false. `counted` dice si llegó a llamar al proveedor.
+/// Anota «proveedor/modelo: error» en la lista de intentos de da_complete_text.
+fn completeNoteAttempt(aa: std.mem.Allocator, attempts: *std.ArrayList(u8), provider: []const u8, model: []const u8, why: []const u8) void {
+    if (attempts.items.len > 0) attempts.appendSlice(aa, ", ") catch return;
+    attempts.appendSlice(aa, provider) catch return;
+    attempts.append(aa, '/') catch return;
+    attempts.appendSlice(aa, model) catch return;
+    attempts.appendSlice(aa, ": ") catch return;
+    attempts.appendSlice(aa, why) catch return;
+}
+
+/// H4 (24-nov): carpeta de trabajo de la CLI de respaldo de Student:
+/// `%TEMP%\devagents-student-cli`, creada si no existe. null si no se pudo.
+fn studentCliRoot(aa: std.mem.Allocator) ?[]u8 {
+    var buffer: [4096]u8 = undefined;
+    const n = GetTempPathA(buffer.len, &buffer);
+    if (n == 0 or n >= buffer.len) return null;
+    const root = std.fs.path.join(aa, &.{ buffer[0..n], "devagents-student-cli" }) catch return null;
+    var threaded = std.Io.Threaded.init(aa, .{});
+    defer threaded.deinit();
+    std.Io.Dir.cwd().createDirPath(threaded.io(), root) catch {
+        aa.free(root);
+        return null;
+    };
+    return root;
+}
+
+test "H4: la CLI de respaldo de Student trabaja en una carpeta temporal propia, no en el proyecto" {
+    const a = std.testing.allocator;
+    const root = studentCliRoot(a) orelse return error.TestUnexpectedResult;
+    defer a.free(root);
+    try std.testing.expect(std.mem.endsWith(u8, root, "devagents-student-cli"));
+    var buffer: [4096]u8 = undefined;
+    const n = GetTempPathA(buffer.len, &buffer);
+    try std.testing.expect(std.mem.startsWith(u8, root, std.mem.trimEnd(u8, buffer[0..n], "\\/")));
+    var threaded = std.Io.Threaded.init(a, .{});
+    defer threaded.deinit();
+    var dir = try std.Io.Dir.cwd().openDir(threaded.io(), root, .{});
+    dir.close(threaded.io());
+    // Idempotente: la segunda vez la carpeta ya existe y vale igual.
+    const again = studentCliRoot(a) orelse return error.TestUnexpectedResult;
+    defer a.free(again);
+    try std.testing.expectEqualStrings(root, again);
+}
+
+/// Orden 7 del 24-nov: tope de modelos elegidos en Configuración › Student.
+const COMPLETE_MAX_PREFERRED: usize = 5;
+const CompletePref = struct { provider: []const u8, model: []const u8 };
+
+/// Lee la lista de modelos elegidos: un par por línea en cada cadena, en el
+/// mismo orden. Se ignoran líneas vacías o sin pareja, repetidos y lo que pase
+/// de 5. Con una sola línea es el «modelo elegido» de antes.
+fn completeParsePrefs(pref_providers: []const u8, pref_models: []const u8, out: *[COMPLETE_MAX_PREFERRED]CompletePref) usize {
+    var n: usize = 0;
+    var pi = std.mem.splitScalar(u8, pref_providers, '\n');
+    var mi = std.mem.splitScalar(u8, pref_models, '\n');
+    while (n < out.len) {
+        const p_raw = pi.next() orelse break;
+        const m_raw = mi.next() orelse break;
+        const p = std.mem.trim(u8, p_raw, " \r\t");
+        const m = std.mem.trim(u8, m_raw, " \r\t");
+        if (p.len == 0 or m.len == 0) continue;
+        if (completeIsPref(out[0..n], p, m)) continue;
+        out[n] = .{ .provider = p, .model = m };
+        n += 1;
+    }
+    return n;
+}
+
+fn completeIsPref(prefs: []const CompletePref, provider: []const u8, model: []const u8) bool {
+    for (prefs) |p| {
+        if (std.mem.eql(u8, p.provider, provider) and std.mem.eql(u8, p.model, model)) return true;
+    }
+    return false;
+}
+
+test "Student: la lista de modelos elegidos se lee en orden, sin repetidos ni huecos y con tope de 5" {
+    var prefs: [COMPLETE_MAX_PREFERRED]CompletePref = undefined;
+    try std.testing.expectEqual(@as(usize, 0), completeParsePrefs("", "", &prefs));
+    try std.testing.expectEqual(@as(usize, 1), completeParsePrefs("openrouter", "openrouter/free", &prefs));
+    try std.testing.expectEqualStrings("openrouter/free", prefs[0].model);
+    const n = completeParsePrefs("a\nb\n\na\nc\nd\ne\nf", "1\n2\nx\n1\n3\n4\n5\n6", &prefs);
+    try std.testing.expectEqual(@as(usize, 5), n);
+    try std.testing.expectEqualStrings("a", prefs[0].provider);
+    try std.testing.expectEqualStrings("b", prefs[1].provider);
+    try std.testing.expectEqualStrings("c", prefs[2].provider);
+    try std.testing.expectEqualStrings("e", prefs[4].provider);
+    try std.testing.expect(completeIsPref(prefs[0..n], "d", "4"));
+    try std.testing.expect(!completeIsPref(prefs[0..n], "f", "6"));
+}
+
+fn completeTryOne(
+    st: *CoreState,
+    aa: std.mem.Allocator,
+    provider: []const u8,
+    model: []const u8,
+    sys: []const u8,
+    usr: []const u8,
+    per_call_ms: u64,
+    out_json: *[*:0]u8,
+    last_err: *[]const u8,
+    counted: *bool,
+) bool {
+    counted.* = false;
+    const opt = live_worker.LiveLlm.initForced(aa, st.catalog_path, provider, model);
+    if (opt == null) {
+        last_err.* = "sin clave activa";
+        return false;
+    }
+    var llm = opt.?;
+    defer llm.deinit();
+    llm.setUseConnectorV2(false);
+    if (llm.lives.len == 0) {
+        last_err.* = "sin clave activa";
+        return false;
+    }
+    counted.* = true;
+    const live = llm.lives[0];
+    llm.buffer.clearRetainingCapacity();
+    llm.callWithDeadline(live, if (sys.len > 0) sys else "Eres un asistente de programacion.", usr, per_call_ms) catch |e| {
+        last_err.* = @errorName(e);
+        return false;
+    };
+    const text = llm.buffer.items;
+    if (text.len == 0) {
+        last_err.* = "empty";
+        return false;
+    }
+    _ = completeWriteOk(aa, out_json, text, live.cfg.name, live.model);
+    return true;
+}
+
+fn completeTextImpl(
+    handle: ?*anyopaque,
+    system_prompt: ?[*:0]const u8,
+    user_prompt: ?[*:0]const u8,
+    preferred_provider: []const u8,
+    preferred_model: []const u8,
+    cli_fallback: bool,
+    out_json: *[*:0]u8,
+) c_int {
     if (handle == null) return @intFromEnum(err(.invalid_arg, "da_complete_text: null handle"));
     const st: *CoreState = @ptrCast(@alignCast(handle));
     const aa = st.arena.child_allocator;
@@ -14535,6 +14805,40 @@ pub export fn da_complete_text(
     const sys = if (system_prompt) |s| std.mem.span(s) else "";
     const usr = if (user_prompt) |u| std.mem.span(u) else "";
     if (usr.len == 0) return @intFromEnum(err(.invalid_arg, "da_complete_text: falta el prompt"));
+
+    // Plazos. El autocompletado (Ctrl+Enter) es interactivo: 20 s por llamada
+    // y 45 s en total. Student (cli_fallback) genera lecciones, ejercicios y
+    // laboratorios en JSON largo: en el recorrido real del 23-nov
+    // `openrouter/free` daba Timeout a los 20 s con la lección y la misma
+    // llamada corta respondía en 3 s. Para Student: 75 s por llamada y 160 s
+    // de modelos con clave, más 2 min de CLI de respaldo, por debajo de los
+    // 300 s con los que el cliente del puente da por perdida `core.complete`.
+    const COMPLETE_PER_CALL_MS: u64 = if (cli_fallback) 75_000 else 20_000;
+    const COMPLETE_TOTAL_BUDGET_MS: u64 = if (cli_fallback) 160_000 else 45_000;
+    const started_ms = GetTickCount64();
+
+    // Student: los modelos elegidos por la persona van primero, en su orden
+    // (orden 7 del 24-nov: hasta 5, un par proveedor/modelo por línea en
+    // `preferred_provider` y `preferred_model`). Comparten el presupuesto de
+    // los modelos con clave; lo que no respondió se dice en el error final y
+    // se sigue con el router.
+    var prefs: [COMPLETE_MAX_PREFERRED]CompletePref = undefined;
+    const n_prefs = completeParsePrefs(preferred_provider, preferred_model, &prefs);
+    var pref_msgs: std.ArrayList(u8) = .empty;
+    defer pref_msgs.deinit(aa);
+    for (prefs[0..n_prefs], 0..) |p, pref_index| {
+        const spent = GetTickCount64() - started_ms;
+        if (spent + 5_000 >= COMPLETE_TOTAL_BUDGET_MS) {
+            completeNoteAttempt(aa, &pref_msgs, p.provider, p.model, "sin tiempo");
+            continue;
+        }
+        var why: []const u8 = "";
+        var counted = false;
+        if (completeTryOne(st, aa, p.provider, p.model, sys, usr, completePrefCallMs(cli_fallback, pref_index, spent, COMPLETE_PER_CALL_MS, COMPLETE_TOTAL_BUDGET_MS), out_json, &why, &counted))
+            return @intFromEnum(ok());
+        completeNoteAttempt(aa, &pref_msgs, p.provider, p.model, why);
+    }
+    const pref_err: []const u8 = pref_msgs.items;
 
     // La seleccion va POR EL ROUTER, no por LiveLlm.init.
     //
@@ -14564,7 +14868,7 @@ pub export fn da_complete_text(
         for (candidates.items) |c| c.deinit(aa);
         candidates.deinit(aa);
     }
-    if (candidates.items.len == 0) {
+    if (candidates.items.len == 0 and !cli_fallback) {
         out_json.* = ownedCStr("{\"ok\":false,\"error\":\"No hay ningun modelo elegible con clave activa\"}") orelse
             return @intFromEnum(err(.oom, "OOM"));
         return @intFromEnum(ok());
@@ -14588,18 +14892,21 @@ pub export fn da_complete_text(
     // usuario puede tolerar; el respaldo largo sigue existiendo en las ordenes,
     // que es donde tiene sentido.
     const COMPLETE_MAX_CANDIDATES: usize = 3;
-    const COMPLETE_PER_CALL_MS: u64 = 20_000;
-    const COMPLETE_TOTAL_BUDGET_MS: u64 = 45_000;
-    const started_ms = GetTickCount64();
 
-    var last_err: []const u8 = "El proveedor no devolvio texto";
+    var last_err: []const u8 = if (candidates.items.len == 0) "No hay ningun modelo elegible con clave activa" else "El proveedor no devolvio texto";
     var tried: usize = 0;
+    // Recorrido real 23-nov: el error solo decía el ÚLTIMO fallo
+    // («ModelNotFound») y no qué modelos se probaron. Se anota cada intento.
+    var attempts: std.ArrayList(u8) = .empty;
+    defer attempts.deinit(aa);
     for (candidates.items) |cand| {
         if (tried >= COMPLETE_MAX_CANDIDATES) break;
         if (GetTickCount64() - started_ms >= COMPLETE_TOTAL_BUDGET_MS) {
             last_err = "se agoto el tiempo de autocompletado";
             break;
         }
+        // Los elegidos por la persona ya se probaron arriba.
+        if (completeIsPref(prefs[0..n_prefs], cand.provider_name, cand.model_name)) continue;
         const opt = live_worker.LiveLlm.initForced(aa, st.catalog_path, cand.provider_name, cand.model_name);
         if (opt == null) {
             last_err = "sin clave activa";
@@ -14626,11 +14933,13 @@ pub export fn da_complete_text(
         llm.buffer.clearRetainingCapacity();
         llm.callWithDeadline(live, if (sys.len > 0) sys else "Eres un asistente de programacion.", usr, COMPLETE_PER_CALL_MS) catch |e| {
             last_err = @errorName(e);
+            completeNoteAttempt(aa, &attempts, cand.provider_name, cand.model_name, last_err);
             continue;
         };
         const text = llm.buffer.items;
         if (text.len == 0) {
             last_err = "empty";
+            completeNoteAttempt(aa, &attempts, cand.provider_name, cand.model_name, last_err);
             continue;
         }
 
@@ -14651,6 +14960,99 @@ pub export fn da_complete_text(
         return @intFromEnum(ok());
     }
 
+    // Student: sin modelo con clave ni local que responda, una CLI con modelos
+    // gratuitos o suscripción (OpenCode, Codex, Claude Code…), en solo lectura.
+    var cli_err: []const u8 = "";
+    var cli_msgs: std.ArrayList(u8) = .empty;
+    defer cli_msgs.deinit(aa);
+    // H4 (24-nov): la CLI de respaldo se lanzaba en la carpeta de trabajo; con
+    // el repositorio entero abierto, OpenCode fallaba con «SnapshotToolLarge»
+    // al fotografiarla. Student ya pone en el prompt los extractos del
+    // estudio: la CLI trabaja en una carpeta propia y vacía.
+    const cli_root: ?[]u8 = if (cli_fallback) studentCliRoot(aa) else null;
+    defer if (cli_root) |r| aa.free(r);
+    if (cli_fallback and cli_root == null) {
+        cli_msgs.appendSlice(aa, "no se pudo preparar la carpeta temporal vacía para la CLI de respaldo") catch {};
+    }
+    if (cli_fallback and cli_root != null) {
+        // Recorrido real 23-nov: Codex no arrancaba (instrucciones personales
+        // sin heredar) y OpenCode, con modelos gratuitos, no se llegaba a
+        // probar. Si una CLI falla se prueba la siguiente, con el tiempo que
+        // quede antes de los 300 s del cliente del puente.
+        const CLI_DEADLINE_MS: u64 = 280_000;
+        var excluded: [4][]const u8 = undefined;
+        var n_excluded: usize = 0;
+        var owned_providers: [4][]u8 = undefined;
+        var n_owned: usize = 0;
+        defer for (owned_providers[0..n_owned]) |p| aa.free(p);
+        while (n_excluded < excluded.len) {
+            const elapsed = GetTickCount64() - started_ms;
+            if (elapsed + 20_000 >= CLI_DEADLINE_MS) {
+                if (cli_msgs.items.len > 0) cli_msgs.appendSlice(aa, "; ") catch {};
+                cli_msgs.appendSlice(aa, "no quedó tiempo para probar otra CLI") catch {};
+                break;
+            }
+            var sub = direct_mode.SubscriptionPlanning.init(aa);
+            defer sub.deinit();
+            sub.external.catalog_conn = st.catalog.db;
+            // Sin conexión de eventos: el tutor no es una orden y no debe anotar
+            // nada en la última orden de runtime.db.
+            sub.external.event_conn = null;
+            sub.external.run_fn = st.external_run_fn;
+            sub.external.run_ctx = st.external_run_ctx;
+            sub.external.load_fn = directCatalogLoad;
+            sub.external.load_ctx = @ptrCast(st);
+            sub.external.timeout_ms = @min(2 * 60 * 1000, CLI_DEADLINE_MS - elapsed);
+            sub.external.max_turns = 12;
+            sub.prompt_suffix = direct_mode.SubscriptionPlanning.ANSWER_SUFFIX;
+            sub.workspace_root = cli_root;
+            sub.exclude = excluded[0..n_excluded];
+            if (st.mcp_surface) sub.origin = .mcp;
+            const planner_iface = sub.subscriptionPlanner();
+            const reply = planner_iface.planFn(planner_iface.ctx, aa, sys, usr) catch {
+                return @intFromEnum(err(.oom, "da_complete_text_pref: OOM"));
+            };
+            if (reply.text) |text| {
+                defer aa.free(text);
+                return completeWriteOk(aa, out_json, text, "cli", reply.who);
+            }
+            if (reply.failure) |f| {
+                defer aa.free(f);
+                if (cli_msgs.items.len > 0) cli_msgs.appendSlice(aa, "; ") catch {};
+                cli_msgs.appendSlice(aa, f) catch {};
+                if (sub.last_provider_len == 0 or n_owned >= owned_providers.len) break;
+                const prov = aa.dupe(u8, sub.last_provider_buf[0..sub.last_provider_len]) catch break;
+                owned_providers[n_owned] = prov;
+                n_owned += 1;
+                excluded[n_excluded] = prov;
+                n_excluded += 1;
+                continue;
+            }
+            if (reply.unavailable and cli_msgs.items.len == 0) {
+                cli_msgs.appendSlice(aa, "no hay ninguna CLI con modelos gratuitos o suscripción instalada (por ejemplo OpenCode)") catch {};
+            }
+            break;
+        }
+        cli_err = cli_msgs.items;
+    }
+
+    var msg: std.ArrayList(u8) = .empty;
+    defer msg.deinit(aa);
+    if (pref_err.len > 0) {
+        msg.appendSlice(aa, if (n_prefs > 1) "los modelos elegidos no respondieron (" else "el modelo elegido no respondió (") catch {};
+        msg.appendSlice(aa, pref_err) catch {};
+        msg.appendSlice(aa, "); ") catch {};
+    }
+    if (attempts.items.len > 0) {
+        msg.appendSlice(aa, attempts.items) catch {};
+    } else {
+        msg.appendSlice(aa, last_err) catch {};
+    }
+    if (cli_err.len > 0) {
+        msg.appendSlice(aa, "; ") catch {};
+        msg.appendSlice(aa, cli_err) catch {};
+    }
+
     var out: std.Io.Writer.Allocating = .init(aa);
     defer out.deinit();
     var js: std.json.Stringify = .{ .writer = &out.writer, .options = .{} };
@@ -14658,7 +15060,7 @@ pub export fn da_complete_text(
     js.objectField("ok") catch {};
     js.write(false) catch {};
     js.objectField("error") catch {};
-    js.write(last_err) catch {};
+    js.write(msg.items) catch {};
     js.endObject() catch {};
     out_json.* = ownedCStr(out.written()) orelse return @intFromEnum(err(.oom, "da_complete_text: OOM"));
     return @intFromEnum(ok());

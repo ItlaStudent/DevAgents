@@ -590,6 +590,15 @@ public:
     }
     LogWV("[NavCompleted] IsSuccess=" + std::to_string(isSuccess) +
           " WebErrorStatus=" + std::to_string(status));
+    // Una navegación cancelada en la PRIMERA carga de una ventana secundaria
+    // es el portazo de la política de origen (p.ej. '\\' sin codificar en la
+    // ruta): sin página de error quedaba negra y muda. Se redirige una vez a
+    // una URL del propio origen que la WebUI pinta con el motivo.
+    if (!isSuccess &&
+        status == COREWEBVIEW2_WEB_ERROR_STATUS_OPERATION_CANCELED &&
+        host->NoteSecondaryNavRejected(sender, static_cast<long>(status))) {
+      return S_OK;
+    }
     // Una navegación buena resetea el contador de crash→reload: solo
     // las muertes en ráfaga cortan la recuperación.
     if (isSuccess) {
@@ -1604,6 +1613,45 @@ bool WebViewHost::NoteCrashForReload() {
     return false;
   m_crashReloads++;
   return true;
+}
+
+// Valor de `?clave=`/`&clave=` dentro de la query de navegación del host. Los
+// valores que escribe WindowSupervisor ya vienen %codificados, así que no
+// pueden contener '&' ni '=' crudos.
+static std::wstring NavQueryValue(const std::wstring &query,
+                                  const wchar_t *key) {
+  std::wstring needle = std::wstring(L"&") + key + L"=";
+  size_t pos = query.find(needle);
+  size_t start = 0;
+  if (pos != std::wstring::npos) {
+    start = pos + needle.size();
+  } else {
+    needle = std::wstring(L"?") + key + L"=";
+    if (query.rfind(needle, 0) != 0)
+      return L"";
+    start = needle.size();
+  }
+  const size_t end = query.find(L'&', start);
+  return query.substr(start, end == std::wstring::npos ? end : end - start);
+}
+
+bool WebViewHost::NoteSecondaryNavRejected(ICoreWebView2 *sender,
+                                           long errorStatus) {
+  // Solo ventanas secundarias (query ?ventana=…), solo antes de que la
+  // página haya cargado alguna vez, y una sola vez por ventana.
+  if (m_navQuery.empty() || m_navLanded || m_navErrorShown || !sender)
+    return false;
+  const std::wstring ventana = NavQueryValue(m_navQuery, L"ventana");
+  const std::wstring vista = NavQueryValue(m_navQuery, L"vista");
+  if (ventana.empty() || vista.empty())
+    return false;
+  m_navErrorShown = true;
+  const std::wstring url = L"https://devagents.local/index.html?ventana=" +
+                           ventana + L"&vista=" + vista + L"&nav_error=" +
+                           std::to_wstring(errorStatus);
+  LogWV("[NavCompleted] primera navegación de la secundaria rechazada; "
+        "se muestra la página de error de la ventana");
+  return SUCCEEDED(sender->Navigate(url.c_str()));
 }
 
 WebViewHost::~WebViewHost() {

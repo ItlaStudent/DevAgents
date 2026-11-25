@@ -12,6 +12,24 @@ import { unknownQuota, type CliQuota } from '../components/cli_quota';
 export type SpaceKind = 'order' | 'main-checkout';
 export interface WebhookItem { id: number; url: string; event: string; format: 'json' | 'ntfy'; active: boolean; has_secret: boolean; allow_private: boolean; }
 export interface RemoteState { running: boolean; url: string; pid: number; }
+
+/**
+ * F2 (D4): componente de la cabina tal como lo devuelve `components.probe`.
+ * `state` es un estado cerrado: 'running' | 'installed-stopped' |
+ * 'not-installed' | 'not-implemented' | 'error'. La UI NUNCA debe presentar
+ * como instalado algo que no esté en 'running' o 'installed-stopped'.
+ */
+export interface ComponentInfo {
+  id: string;
+  name: string;
+  state: string;
+  version: string;
+  size: string;
+  origin: string;
+  modes: string;
+  installable: string;
+  detail: string;
+}
 /** T7: `da_project_rules_get_json`. */
 /** T7: `da_cli_accounts_json`. */
 export interface CliAccount { id: string; label: string; dir: string; loginCommand: string; }
@@ -755,6 +773,41 @@ export class CoreApi {
     return this.call('core.doctor');
   }
 
+  /**
+   * F2 (D4, maqueta v2 pág. 10): sonda de componentes de TODA la cabina.
+   * El host sondea de verdad (wsl/docker/ollama/opendesign) y devuelve un
+   * estado cerrado por pieza; `state` nunca es "installed"/"running" si la
+   * sonda no lo confirmó.
+   */
+  componentsProbe(): Promise<{ components: ComponentInfo[] }> {
+    return this.call<{ components: ComponentInfo[] }>('components.probe');
+  }
+
+  /**
+   * F2: instala/verifica un componente. Hoy solo `ollama-model` (descarga un
+   * modelo del registro de Ollama y lo verifica en `ollama list`). Devuelve
+   * `state:"installed"` únicamente tras la verificación; cualquier fallo
+   * llega como `state:"error"` con el detalle.
+   */
+  componentsInstall(component: string, model: string): Promise<{ state: string; detail: string }> {
+    return this.call<{ state: string; detail: string }>('components.install', { component, model });
+  }
+
+  /** Arranca Open Design en WSL y devuelve la URL web real (misma sonda que la barra de estado). */
+  openDesignLaunch(): Promise<{ state: string; url: string; detail: string }> {
+    return this.call<{ state: string; url: string; detail: string }>('opendesign.launch');
+  }
+
+  /**
+   * F4 (D6/D7): lección por pasos generada por el MOTOR
+   * (`da_student_lesson_json`) y validada por esquema. Devuelve el documento
+   * `student-lesson/1` crudo; la WebUI lo vuelve a validar antes de pintar
+   * (una lección con JSON inválido no se muestra).
+   */
+  studentLesson(args: { topic: { id?: string; title: string; file: string }; files: Array<{ path: string; content: string }> }): Promise<unknown> {
+    return this.call('student.lesson', args);
+  }
+
   /** Tanda 5 (F0.4): actualizador. Todas devuelven el estado (`da_update_state_json`). */
   updateState(): Promise<unknown> {
     return this.call('core.update.state');
@@ -1157,6 +1210,14 @@ export class CoreApi {
   pickWorkspace(): Promise<{ cancelled: boolean; path?: string }> {
     return this.call('dialog.pickWorkspace', {});
   }
+  /**
+   * Modo Student: carpeta de un estudio. El host la concede como raíz de
+   * lectura/escritura (para su `.student/`) SIN cambiar la carpeta de trabajo
+   * del agente. Título fijo del host; sin parámetros desde el JS.
+   */
+  pickStudyFolder(): Promise<{ cancelled: boolean; path?: string }> {
+    return this.call('dialog.pickStudyFolder', {});
+  }
 
   // --- Spaces: un git worktree por orden -------------------------------------
   //
@@ -1235,6 +1296,24 @@ export class CoreApi {
     system = ''
   ): Promise<{ ok: boolean; text?: string; provider?: string; model?: string; error?: string }> {
     return this.call('core.complete', { prompt, system });
+  }
+
+  /**
+   * Modo Student: como `completeText`, pero prueba primero el modelo elegido
+   * («proveedor/modelo»; '' = automático), sigue con el router y, si nada
+   * responde, usa una CLI con modelos gratuitos o suscripción en solo lectura.
+   */
+  completeTextStudent(
+    prompt: string,
+    system = '',
+    preferred: string | readonly string[] = ''
+  ): Promise<{ ok: boolean; text?: string; provider?: string; model?: string; error?: string }> {
+    // Orden 7 (24-nov): una LISTA de «proveedor/modelo» en orden; el motor la
+    // recibe como un par por línea y la prueba antes del router.
+    const list = (typeof preferred === 'string' ? [preferred] : [...preferred]).filter((p) => p.indexOf('/') > 0);
+    const provider = list.map((p) => p.slice(0, p.indexOf('/'))).join('\n');
+    const model = list.map((p) => p.slice(p.indexOf('/') + 1)).join('\n');
+    return this.call('core.complete', { prompt, system, student: true, provider, model });
   }
 
   /**

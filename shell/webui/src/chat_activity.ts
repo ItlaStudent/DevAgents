@@ -1749,3 +1749,16 @@ export function consolasDeWorkers(events: OrderEvent[], capBytes = CONSOLA_CAP_B
   }
   return consolas;
 }
+
+/**
+ * Aviso «<modelo> no responde» de la esquina (prueba del usuario 24-nov). Con un
+ * agente externo (Codex, OpenCode, Claude Code) el fallo puede ser local
+ * —git, permisos, instrucciones— y no del proveedor: ese ya lo dice el chat con
+ * su motivo y su «Reintentar», y avisar de que el proveedor «no responde» era
+ * falso. Solo se avisa si el error es del proveedor o de la red.
+ */
+export function modelHealthAlert(p: Record<string, unknown>): { raise: boolean; why: string } {
+  const why = String(p.error_name || p.error || 'sin respuesta');
+  if (p.agent !== true) return { raise: true, why };
+  return { raise: /RateLimit|Quota|Timeout|TimedOut|Http|Network|Connection|Overloaded|ServerError|Unreachable/i.test(why), why };
+}
