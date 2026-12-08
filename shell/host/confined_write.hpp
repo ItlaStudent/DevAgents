@@ -213,7 +213,8 @@ inline bool LockParents(const std::wstring &input, LockedPath &locked,
 // tope de entradas y no por una ruta insegura; el llamador puede decirlo y no
 // repetir un recorrido de 100 000 entradas en cada sondeo.
 inline bool LockTree(const std::wstring &root, LockedPath &locked,
-                     bool *tooLarge = nullptr) {
+                     bool *tooLarge = nullptr, bool skipReparse = false,
+                     std::vector<std::wstring> *skippedReparse = nullptr) {
   if (tooLarge)
     *tooLarge = false;
   if (!LockParents(root, locked, true, kMutationDirectoryShare))
@@ -247,8 +248,18 @@ inline bool LockTree(const std::wstring &root, LockedPath &locked,
         break;
       }
       if (data.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) {
-        ok = false;
-        break;
+        if (!skipReparse) {
+          ok = false;
+          break;
+        }
+        // «Cambios» no puede dejar de revisar todo el
+        // proyecto por una junction (p. ej. node_modules de pnpm). Se salta
+        // SIN abrirla ni seguirla: nada de lo que hay detrás se lee ni se
+        // lista; el llamador la excluye también de las consultas a git.
+        if (skippedReparse)
+          skippedReparse->push_back((current.path + L"\\" + data.cFileName)
+                                        .substr(locked.path.size() + 1));
+        continue;
       }
       const auto path = current.path + L"\\" + data.cFileName;
       const bool directory =

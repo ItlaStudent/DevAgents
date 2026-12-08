@@ -105,6 +105,16 @@ fn runPlannerThreadCall(
 pub const PlanCancelSlot = struct {
     mutex: *sync.Mutex,
     slot: *?*live_worker.CancellationToken,
+    closing: *const std.atomic.Value(bool),
+
+    pub fn set(self: PlanCancelSlot, token: ?*live_worker.CancellationToken) void {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        if (self.closing.load(.acquire)) {
+            if (token) |active| active.cancel();
+        }
+        self.slot.* = token;
+    }
 };
 
 const LivePlannerCall = struct {
@@ -824,9 +834,7 @@ pub const LlmPlanner = struct {
     /// Modelo forzado para planificación (F7-MODEL-SELECT). Null → router automático.
     forced_provider: ?[]const u8 = null,
     forced_model: ?[]const u8 = null,
-    /// MODO-DETERMINISTA: con modelo fijado, planifica con ESE modelo y nada más.
-    /// `initForced` monta una cadena de hasta 12 respaldos detrás del forzado;
-    /// `initExact` deja exactamente uno. Sin modelo fijado no tiene efecto.
+    /// Evita cambios de ruta automáticos tras una respuesta local inválida.
     deterministic: bool = false,
     /// Plazo por instancia, inyectable sin alterar el entorno ni otros planners.
     call_timeout_ms: ?u64 = null,
@@ -1129,6 +1137,8 @@ pub const LlmPlanner = struct {
 
     fn planImpl(ctx: *anyopaque, allocator: std.mem.Allocator, order_text: []const u8, answers: []const planner.ClarificationAnswer, memory_context: ?[]const u8) planner.PlannerError!planner.Plan {
         const self: *LlmPlanner = @ptrCast(@alignCast(ctx));
+        if (self.forced_model != null and self.forced_provider == null)
+            return failedPlan(allocator, "indica --provider junto con --model para fijar el origen");
         const trimmed = std.mem.trim(u8, order_text, " \t\r\n");
         if (trimmed.len == 0) return error.EmptyOrder;
 
@@ -1177,11 +1187,12 @@ pub const LlmPlanner = struct {
         // Causa real del fallo de planificación (sin clave, timeout, JSON
         // inválido…). La escribe tryLlmPlan; se emite dentro del evento
         // planner_fallback para que el bloqueo diga POR QUÉ no hubo modelo.
+        var invalid_local = false;
         var paid_budget_exhausted = false;
         var llm_fail_detail: ?[]u8 = null;
         defer if (llm_fail_detail) |d| self.allocator.free(d);
 
-        if (tryLlmPlan(self.allocator, self.catalog_path, allocator, trimmed, answers, self.history, self.test_response, self.forced_provider, self.forced_model, self.deterministic, memory_context, self.repo_map_text, self.event_conn, self.event_order_id, self.clarify_rounds_used, self.cancel_slot, self.call_timeout_ms, self.test_live, &llm_fail_detail, &paid_budget_exhausted)) |plan| {
+        if (tryLlmPlan(self.allocator, self.catalog_path, allocator, trimmed, answers, self.history, self.test_response, self.forced_provider, self.forced_model, self.deterministic, memory_context, self.repo_map_text, self.event_conn, self.event_order_id, self.clarify_rounds_used, self.cancel_slot, self.call_timeout_ms, self.test_live, &llm_fail_detail, &paid_budget_exhausted, &invalid_local)) |plan| {
             var mutable_plan = plan;
             // Coerción post-LLM: si la orden era claramente build pero el LLM devolvió
             // chat puro (sin tareas ni preguntas), degradamos al MockPlanner determinista.
@@ -1229,6 +1240,20 @@ pub const LlmPlanner = struct {
         // A context-budget failure is terminal: a local plan would discard
         // exactly the context the destination model could not accept.
         const handoff_blocked = if (llm_fail_detail) |detail| std.mem.indexOf(u8, detail, "HANDOFF_BLOCKED") != null else false;
+        if (self.forced_provider == null and !self.deterministic and !paid_budget_exhausted and !handoff_blocked) {
+            if (invalid_local) {
+                if (self.subscription) |sub| {
+                    if (try self.planWithSubscription(sub, allocator, trimmed, answers, memory_context, conversational_intent)) |plan| {
+                        var retry = plan;
+                        errdefer retry.deinit();
+                        const notice = try std.fmt.allocPrint(allocator, "Plan local inválido. Se reintentó por CLI externa. {s}", .{retry.understanding});
+                        allocator.free(retry.understanding);
+                        retry.understanding = notice;
+                        return retry;
+                    }
+                }
+            }
+        }
         // Fallback cuando el LLM falla (404/401/empty/null).
         if (exec_intent and !build_intent and !handoff_blocked) {
             return deterministicExecutePlan(allocator, stripped);
@@ -1535,6 +1560,7 @@ fn tryLlmPlan(
     // publica en el evento planner_fallback; la cadena es de work_alloc.
     failure_detail: ?*?[]u8,
     paid_budget_exhausted: ?*bool,
+    invalid_local: ?*bool,
 ) ?planner.Plan {
     if (failure_detail) |fd| fd.* = null;
     if (paid_budget_exhausted) |flag| flag.* = false;
@@ -1560,17 +1586,8 @@ fn tryLlmPlan(
         // da_plan_cancel pueda abortar la E/S desde otro hilo. El defer lo
         // retira ANTES del release (orden LIFO): nunca queda un puntero a un
         // token ya destruido.
-        if (cancel_slot) |cs| {
-            cs.mutex.lock();
-            cs.slot.* = token;
-            cs.mutex.unlock();
-        }
-        defer if (cancel_slot) |cs| {
-            cs.mutex.lock();
-            cs.slot.* = null;
-            cs.mutex.unlock();
-        };
-        var external_failed = false;
+        if (cancel_slot) |cs| cs.set(token);
+        defer if (cancel_slot) |cs| cs.set(null);
         if (forced_provider) |provider| {
             if (@import("external_agents.zig").isAgentProvider(provider)) {
                 var catalog = db.Connection.open(work_alloc, catalog_path) catch {
@@ -1580,30 +1597,31 @@ fn tryLlmPlan(
                 defer catalog.close();
                 var root_buf: [4096]u8 = undefined;
                 const root = @import("workspace.zig").effectiveRoot(&root_buf);
+                @import("workspace.zig").prepareExternalRoot(work_alloc, root) catch |e| {
+                    const detail = std.fmt.allocPrint(work_alloc, "carpeta de trabajo {s}: {s}; revisa la existencia y los permisos del proyecto", .{ root, @errorName(e) }) catch null;
+                    if (failure_detail) |fd| fd.* = detail else if (detail) |d| work_alloc.free(d);
+                    break :blk "";
+                };
                 var planning_root = planningRoot(work_alloc, root) catch |e| {
                     setFail(failure_detail, work_alloc, @errorName(e));
                     break :blk "";
                 };
                 defer planning_root.deinit();
-                const response: ?[]u8 = @import("external_completion.zig").completeForOrder(work_alloc, catalog, provider, forced_model orelse "default", SYSTEM_PROMPT, prompt, planning_root.canonical, &token.flag, null, event_conn, event_order_id) catch |e| response_failure: {
+                const response = @import("external_completion.zig").completeForOrder(work_alloc, catalog, provider, forced_model orelse "default", SYSTEM_PROMPT, prompt, planning_root.canonical, &token.flag, null, event_conn, event_order_id) catch |e| {
                     const detail = std.fmt.allocPrint(work_alloc, "{s}/{s}: {s}; revisa la suscripcion y vuelve a detectar", .{ provider, forced_model orelse "default", @errorName(e) }) catch null;
                     if (failure_detail) |fd| fd.* = detail else if (detail) |d| work_alloc.free(d);
                     if (event_conn) |ec| @import("external_completion.zig").recordTextCall(work_alloc, ec, event_order_id, "planner", provider, forced_model orelse "default", false) catch {
                         setFail(failure_detail, work_alloc, "no se pudo registrar el fallo de suscripcion");
                         break :blk "";
                     };
-                    if (deterministic or e == error.Cancelled) break :blk "";
-                    external_failed = true;
-                    break :response_failure null;
+                    break :blk "";
                 };
-                if (response) |text| {
-                    llm_response_owned = text;
-                    if (event_conn) |ec| @import("external_completion.zig").recordTextCall(work_alloc, ec, event_order_id, "planner", provider, forced_model orelse "default", true) catch {
-                        setFail(failure_detail, work_alloc, "no se pudo registrar la llamada de suscripcion");
-                        break :blk "";
-                    };
-                    break :blk text;
-                }
+                llm_response_owned = response;
+                if (event_conn) |ec| @import("external_completion.zig").recordTextCall(work_alloc, ec, event_order_id, "planner", provider, forced_model orelse "default", true) catch {
+                    setFail(failure_detail, work_alloc, "no se pudo registrar la llamada de suscripcion");
+                    break :blk "";
+                };
+                break :blk response;
             }
         }
         const borrowed = if (@import("builtin").is_test) test_live else null;
@@ -1622,13 +1640,16 @@ fn tryLlmPlan(
         }
         if (borrowed != null) {
             // Candidato inyectado; no se consulta ni se descifra ninguna clave.
-        } else if (!external_failed and forced_provider != null and forced_model != null) {
-            // MODO-DETERMINISTA: `initExact` deja EXACTAMENTE el modelo fijado;
-            // `initForced` le engancha detrás una cadena de hasta 12 respaldos.
-            l.* = (if (deterministic)
-                live_worker.LiveLlm.initExact(call_alloc, catalog_path, forced_provider.?, forced_model.?)
-            else
-                live_worker.LiveLlm.initForced(call_alloc, catalog_path, forced_provider.?, forced_model.?)) orelse {
+        } else if (forced_provider) |provider| {
+            const model = forced_model orelse {
+                setFail(failure_detail, work_alloc, "indica --model para el proveedor fijado con --provider");
+                break :blk "";
+            };
+            if (@import("model_capabilities.zig").nonChat(model)) {
+                setFail(failure_detail, work_alloc, "el modelo fijado no genera texto para planificar");
+                break :blk "";
+            }
+            l.* = live_worker.LiveLlm.initExact(call_alloc, catalog_path, provider, model) orelse {
                 setFail(failure_detail, work_alloc, "el modelo fijado no tiene un candidato con clave activa — revisa su clave en Configuración o fija otro modelo");
                 break :blk "";
             };
@@ -1670,11 +1691,6 @@ fn tryLlmPlan(
             }
         }
         l.task_id = "planner";
-        if (external_failed and l.lives.len > 0) {
-            const payload = std.json.Stringify.valueAlloc(work_alloc, .{ .from_provider = forced_provider, .from_model = forced_model, .to_provider = l.lives[0].cfg.name, .to_model = l.lives[0].model, .role = "planner" }, .{}) catch break :blk "";
-            defer work_alloc.free(payload);
-            l.recordEvent("provider_fallback", payload);
-        }
         // LOCAL-JSON (E5.03): a los candidatos locales se les pide el esquema
         // del plan como response_format — el 3B alterna prosa y contrato
         // (bitácora #661). A la nube no le llega (effectiveJsonSchema).
@@ -1717,6 +1733,7 @@ fn tryLlmPlan(
             break :blk "";
         }
         if (l.last_local_json_error != null and !budget_denied) {
+            if (invalid_local) |flag| flag.* = true;
             const reason = l.last_local_json_error.?;
             if (failure_detail) |fd| {
                 if (fd.*) |old| work_alloc.free(old);
@@ -2886,7 +2903,7 @@ test "planner preserves filename and command contract values" {
         \\{"id":"t2","task_type":"testear","department":"testing","description":"Ejecutar prueba de index.html","contract_fields":[{"name":"command","type":"string","required":true,"value":"node test_app.js"}],"depends_on":["t1"]}
         \\]}
     ;
-    var plan = tryLlmPlan(allocator, "dummy_catalog.db", allocator, "Crear index.html", &.{}, &.{}, response, null, null, false, null, null, null, 0, 0, null, null, null, null, null) orelse return error.TestExpectedPlan;
+    var plan = tryLlmPlan(allocator, "dummy_catalog.db", allocator, "Crear index.html", &.{}, &.{}, response, null, null, false, null, null, null, 0, 0, null, null, null, null, null, null) orelse return error.TestExpectedPlan;
     defer plan.deinit();
 
     try std.testing.expectEqual(@as(usize, 2), plan.tasks.len);
@@ -2907,7 +2924,7 @@ test "planner rejects typed contract value and frees earlier values" {
         \\{"id":"t2","task_type":"testear","department":"testing","description":"Probar app.js","contract_fields":[{"name":"command","type":"string","required":true,"value":42}],"depends_on":["t1"]}
         \\]}
     ;
-    const plan = tryLlmPlan(allocator, "dummy_catalog.db", allocator, "Crear app.js", &.{}, &.{}, malformed_later, null, null, false, null, null, null, 0, 0, null, null, null, null, null);
+    const plan = tryLlmPlan(allocator, "dummy_catalog.db", allocator, "Crear app.js", &.{}, &.{}, malformed_later, null, null, false, null, null, null, 0, 0, null, null, null, null, null, null);
     try std.testing.expect(plan == null);
 }
 

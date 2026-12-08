@@ -2,12 +2,11 @@
 #define BEATS_WEBVIEW_HOST_HPP
 
 #include "WebView2.h"
+#include <chrono>
 #include <functional>
 #include <memory>
 #include <string>
 #include <windows.h>
-
-#include <chrono>
 
 namespace beats {
 

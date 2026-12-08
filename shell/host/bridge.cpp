@@ -63,22 +63,23 @@ static std::string CurrentDirectoryUtf8() {
 
 static std::string RunGitCapture(const std::string &cwd,
                                  const std::vector<std::wstring> &args,
-                                 std::string &err) {
+                                 std::string &err,
+                                 bool magicPathspecs = false) {
   const auto &program = security::GitProgram();
   if (program.executable.empty()) {
     err = "Git is not installed in a registered native location";
     return "";
   }
-  std::vector<std::wstring> options = {L"--no-optional-locks",
-                                       L"--literal-pathspecs",
-                                       L"-c",
-                                       L"core.fsmonitor=false",
-                                       L"-c",
-                                       L"core.hooksPath=NUL",
-                                       L"-c",
-                                       L"submodule.recurse=false",
-                                       L"-c",
-                                       L"core.worktree=" + preview::Wide(cwd)};
+  std::vector<std::wstring> options = {L"--no-optional-locks"};
+  // Solo «Cambios» pide magic pathspecs para excluir con
+  // `:(exclude,literal)` las junctions que LockTree saltó; el resto sigue
+  // literal.
+  if (!magicPathspecs)
+    options.push_back(L"--literal-pathspecs");
+  options.insert(options.end(),
+                 {L"-c", L"core.fsmonitor=false", L"-c", L"core.hooksPath=NUL",
+                  L"-c", L"submodule.recurse=false", L"-c",
+                  L"core.worktree=" + preview::Wide(cwd)});
   options.insert(options.end(), args.begin(), args.end());
   return RunCapture(cwd, program.executable, options, err, 30000);
 }
@@ -551,7 +552,16 @@ static bool IsGitRepo(const std::string &root, std::string &err) {
 /// la fila vacia. Es la misma cascada que usaba core.git.branch.
 static std::string ResolveGitBranch(const std::string &root) {
   std::string err;
-  std::string branch = TrimAscii(
+  // Un solo spawn para el caso común. symbolic-ref da
+  // el nombre de la rama tanto con commits como en cabeza nonata (repo sin
+  // commits), que es justo donde la cascada anterior gastaba DOS git extra
+  // (`--abbrev-ref` devuelve HEAD y hay que probar `branch --show-current`).
+  // En detached HEAD falla y se cae a la cascada de siempre.
+  std::string branch = TrimAscii(RunGitCapture(
+      root, {L"symbolic-ref", L"--quiet", L"--short", L"HEAD"}, err));
+  if (!branch.empty())
+    return branch;
+  branch = TrimAscii(
       RunGitCapture(root, {L"rev-parse", L"--abbrev-ref", L"HEAD"}, err));
   if (branch.empty() || branch == "HEAD") {
     std::string err2;
@@ -564,6 +574,42 @@ static std::string ResolveGitBranch(const std::string &root) {
     }
   }
   return branch;
+}
+
+/// Repo y rama para el sondeo de «Cambios», recordados poco tiempo por raíz.
+///
+/// «Cambios» pregunta cada pocos segundos en el único hilo del puente; saber
+/// si es repositorio y su rama eran 2 de las ~4 llamadas a git (unos 110 de
+/// 205 ms medidos). Solo se recuerda la respuesta POSITIVA: una carpeta que
+/// acaba de hacerse repositorio se ve al momento, y un cambio de rama tarda
+/// como mucho `kGitHeadCacheMs` en verse. El diff y los archivos nuevos se
+/// leen siempre.
+static constexpr ULONGLONG kGitHeadCacheMs = 3000;
+static bool CachedRepoBranch(const std::string &root, std::string &branch,
+                             std::string &err, ULONGLONG now) {
+  struct Entry {
+    std::string branch;
+    ULONGLONG at = 0;
+  };
+  static std::mutex mutex;
+  static std::unordered_map<std::string, Entry> cache;
+  {
+    std::lock_guard<std::mutex> guard(mutex);
+    const auto it = cache.find(root);
+    if (it != cache.end() && now - it->second.at < kGitHeadCacheMs) {
+      branch = it->second.branch;
+      return true;
+    }
+  }
+  if (!IsGitRepo(root, err)) {
+    std::lock_guard<std::mutex> guard(mutex);
+    cache.erase(root);
+    return false;
+  }
+  branch = ResolveGitBranch(root);
+  std::lock_guard<std::mutex> guard(mutex);
+  cache[root] = Entry{branch, now};
+  return true;
 }
 
 static std::string JsonEscape(const std::string &s) {
@@ -2223,6 +2269,28 @@ void Bridge::BindCoreHandlers(CoreClient *coreClient) {
         CoreResult r = coreClient->Wrap(coreClient->Api().key_set_meta(
             coreClient->Handle(), provider.c_str(), label.c_str(), priority,
             quotaLimit, status.empty() ? nullptr : status.c_str()));
+        if (!r.ok())
+          return failure(msg.id, r.error);
+        return okPayload(msg.id, "{\"updated\":true}");
+      });
+
+  // Estado de facturación por clave ('unknown'|'free'|'billed').
+  RegisterHandler(
+      "core.keys.setBilling",
+      [coreClient, failure, okPayload,
+       ready](const BridgeMessage &msg) -> std::string {
+        if (!ready(coreClient))
+          return failure(msg.id, "El motor no esta disponible");
+        if (!coreClient->Api().key_set_billing)
+          return failure(msg.id, "da_key_set_billing no disponible");
+        std::string provider = GetStringProp(msg.payloadJson, "provider");
+        std::string label = GetStringProp(msg.payloadJson, "label");
+        std::string state = GetStringProp(msg.payloadJson, "billingState");
+        if (provider.empty() || label.empty() || state.empty())
+          return failure(msg.id, "Faltan provider, label o billingState");
+        CoreResult r = coreClient->Wrap(coreClient->Api().key_set_billing(
+            coreClient->Handle(), provider.c_str(), label.c_str(),
+            state.c_str()));
         if (!r.ok())
           return failure(msg.id, r.error);
         return okPayload(msg.id, "{\"updated\":true}");
@@ -5431,7 +5499,14 @@ void Bridge::BindFsHandlers(DocumentManager *docMgr) {
         }
         confined::LockedPath statusTree;
         bool tooLarge = false;
-        if (!confined::LockTree(canonical, statusTree, &tooLarge)) {
+        // Una junction o enlace (p. ej. node_modules de
+        // pnpm) ya no tira el árbol entero: LockTree la salta sin abrirla ni
+        // seguirla y devuelve su ruta relativa; git la excluye con
+        // `:(exclude,literal)` para que nada de lo que hay detrás se lea ni
+        // se liste. El resto del árbol se revisa igual que antes.
+        std::vector<std::wstring> skippedReparse;
+        if (!confined::LockTree(canonical, statusTree, &tooLarge, true,
+                                &skippedReparse)) {
           if (tooLarge) {
             std::lock_guard<std::mutex> guard(tooLargeMutex);
             tooLargeRoots[canonical] = GetTickCount64();
@@ -5445,13 +5520,22 @@ void Bridge::BindFsHandlers(DocumentManager *docMgr) {
                               "no confinadas o componentes ilegibles");
         }
         std::string err;
-        if (!IsGitRepo(root, err))
+        std::string branch;
+        if (!CachedRepoBranch(root, branch, err, GetTickCount64()))
           return "{\"id\":" + std::to_string(msg.id) +
                  ",\"status\":\"ok\",\"payload\":{\"root\":\"" +
                  JsonEscape(root) +
                  "\",\"isRepo\":false,\"branch\":\"\",\"added\":0,"
                  "\"removed\":0,\"files\":[]}}";
-        const std::string branch = ResolveGitBranch(root);
+        // Pathspecs de exclusión para las junctions saltadas (rutas
+        // relativas a la raíz, separador `/` como espera git).
+        std::vector<std::wstring> gitExcludes;
+        for (const auto &rel : skippedReparse) {
+          std::wstring spec = L":(exclude,literal)";
+          for (const wchar_t c : rel)
+            spec += (c == L'\\') ? L'/' : c;
+          gitExcludes.push_back(std::move(spec));
+        }
         constexpr size_t kMaxGitFiles = 500;
         bool truncated = false;
         size_t fileCount = 0;
@@ -5470,11 +5554,11 @@ void Bridge::BindFsHandlers(DocumentManager *docMgr) {
         };
         // numstat -z: "añadidas<TAB>quitadas<TAB>ruta\0" por entrada; con
         // --no-renames la ruta es un solo archivo (sin "old => new").
-        const std::string numstat =
-            RunGitCapture(root,
-                          {L"diff", L"--numstat", L"--no-renames", L"-z",
-                           L"--no-ext-diff", L"--no-textconv"},
-                          err);
+        std::vector<std::wstring> diffArgs = {
+            L"diff", L"--numstat",     L"--no-renames",
+            L"-z",   L"--no-ext-diff", L"--no-textconv"};
+        diffArgs.insert(diffArgs.end(), gitExcludes.begin(), gitExcludes.end());
+        const std::string numstat = RunGitCapture(root, diffArgs, err, true);
         if (!err.empty())
           return ckFail(msg.id, "E_GIT_STATUS_FAILED: git diff fallo: " + err);
         size_t pos = 0;
@@ -5512,9 +5596,12 @@ void Bridge::BindFsHandlers(DocumentManager *docMgr) {
           if (++fileCount >= kMaxGitFiles)
             truncated = true;
         }
-        const std::string untrackedOut = RunGitCapture(
-            root, {L"ls-files", L"--others", L"--exclude-standard", L"-z"},
-            err);
+        std::vector<std::wstring> othersArgs = {L"ls-files", L"--others",
+                                                L"--exclude-standard", L"-z"};
+        othersArgs.insert(othersArgs.end(), gitExcludes.begin(),
+                          gitExcludes.end());
+        const std::string untrackedOut =
+            RunGitCapture(root, othersArgs, err, true);
         if (!err.empty())
           return ckFail(msg.id, "E_GIT_STATUS_FAILED: no se pudieron enumerar "
                                 "los archivos sin seguimiento: " +

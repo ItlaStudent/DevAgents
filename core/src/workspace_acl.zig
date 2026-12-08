@@ -82,6 +82,10 @@ pub const Snapshot = struct {
     retained: ?*anyopaque = null,
     retained_root: ?confined.Root = null,
     last_error: u32 = 0,
+    /// Guarda opcional del adaptador externo, aplicada por restoreWorkspace.
+    before_restore_ctx: ?*anyopaque = null,
+    before_restore: ?*const fn (?*anyopaque) bool = null,
+    restore_blocked: bool = false,
     /// T9 (POSIX): modo y propietario capturados de la raiz retenida.
     posix_mode: u32 = 0,
     posix_uid: u32 = 0,
@@ -160,7 +164,7 @@ pub const Snapshot = struct {
     /// o tras restaurar, falla aquí con CliWritableByOthers.
     pub fn checkGoverned(self: *const Snapshot, path: []const u8) !void {
         if (!isGoverned(path)) return;
-        try @import("external_cli_policy.zig").checkAcl(self.handle());
+        try @import("external_cli_policy.zig").checkWorkspaceAcl(self.handle(), null);
     }
 
     /// Solo pruebas: sustituye el descriptor VIVO de la raíz retenida (con

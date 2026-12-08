@@ -70,6 +70,7 @@ da_model_preferences_set_v1_json
     da_key_remove
     da_keys_json
     da_key_set_meta
+    da_key_set_billing
     da_model_register
     da_model_prioritize
     da_models_discover

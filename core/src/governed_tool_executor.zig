@@ -191,6 +191,7 @@ pub const GovernedToolExecutor = struct {
     /// y `ui_action` quedan rechazados y solo se sirven `read_file`, `list_dir`
     /// y `grep_files` — lectura in-process confinada al worktree, sin spawn.
     read_only: bool = false,
+    deny_shell: bool = false,
     /// D-C1 (E5.10/E5.11): modo agéntico — lectura + `write_file`/`edit_file` +
     /// `run_command` gobernado + `finish`. Los fallos esperados de cualquier
     /// tool vuelven como JSON {"error":...} para que el modelo se recupere en
@@ -213,6 +214,13 @@ pub const GovernedToolExecutor = struct {
     /// sesión que no llamó `finish` nunca puede declararse terminada.
     write_bytes_used: u64 = 0,
     write_ops_used: usize = 0,
+    /// G5-03: contadores COMPARTIDOS que viven lo que dura el turno (el
+    /// puente MCP por orden crea un ejecutor por llamada; sin ellos la cota
+    /// de escritura se reiniciaba en cada tools/call). Si están presentes,
+    /// `chargeWrite` reserva de forma atómica sobre ellos y los contadores
+    /// propios quedan sin uso.
+    shared_write_ops: ?*std.atomic.Value(usize) = null,
+    shared_write_bytes: ?*std.atomic.Value(u64) = null,
     finished: bool = false,
     finish_summary: ?[]u8 = null,
     finish_files: [][]u8 = &.{},
@@ -254,6 +262,8 @@ pub const GovernedToolExecutor = struct {
     fn executeBrowser(self: *GovernedToolExecutor, a: std.mem.Allocator, name: []const u8, args: []const u8) anyerror![]const u8 {
         const rejected_id = try browser_service.newId(a);
         defer a.free(rejected_id);
+        if (self.deny_shell and std.mem.startsWith(u8, name, "app_server_"))
+            return self.browserFailure(a, rejected_id, "", null, name, .command_denied, 0);
         var validated = browser_tools.validate(a, name, args) catch |err| {
             if (err == error.OutOfMemory) return err;
             return self.browserFailure(a, rejected_id, "", null, name, browser_service.errorCode(err), 0);
@@ -1103,7 +1113,10 @@ pub const GovernedToolExecutor = struct {
     fn mutationError(self: *GovernedToolExecutor, allocator: std.mem.Allocator, err: anyerror) ![]const u8 {
         return switch (err) {
             error.OutOfMemory, error.Cancelled => err,
+            error.FileChanged => self.respondError(allocator, "file_changed", "el archivo cambió mientras se editaba"),
+            error.FileInUse, error.SharingViolation, error.LockViolation => self.respondError(allocator, "file_in_use", "archivo en uso"),
             error.SandboxDenied, error.HardLinkDenied, error.InvalidPath => self.respondError(allocator, "outside_sandbox", "ruta no confinada: enlace, junction, alias, flujo alternativo o nombre reservado"),
+            error.MetadataCopyFailed => self.respondError(allocator, "metadata_not_preserved", "no se pueden conservar los metadatos del archivo (permisos, atributos, flujos o xattrs); no se reemplazó"),
             error.GitMetadataDenied => self.respondError(allocator, "git_metadata_denied", "la carpeta .git no se escribe con archivos: usa git_add/git_commit o un comando aprobado"),
             else => self.respondError(allocator, "write_failed", "no se pudo bloquear, abrir o escribir el archivo confinado"),
         };
@@ -1111,6 +1124,24 @@ pub const GovernedToolExecutor = struct {
 
     /// Cota por tarea: cada write/edit real consume bytes y una operación.
     fn chargeWrite(self: *GovernedToolExecutor, bytes: usize) !void {
+        if (self.shared_write_ops) |ops| {
+            const bcnt = self.shared_write_bytes orelse return error.InvalidContext;
+            // Reserva atómica de la operación; si los bytes no caben se
+            // devuelve la operación para no inflar el conteo.
+            while (true) {
+                const cur = ops.load(.acquire);
+                if (cur + 1 > TASK_WRITE_MAX_OPS) return error.TaskWriteLimit;
+                if (ops.cmpxchgWeak(cur, cur + 1, .acq_rel, .acquire) == null) break;
+            }
+            while (true) {
+                const cur = bcnt.load(.acquire);
+                if (cur + bytes > TASK_WRITE_MAX_BYTES) {
+                    _ = ops.fetchSub(1, .acq_rel);
+                    return error.TaskWriteLimit;
+                }
+                if (bcnt.cmpxchgWeak(cur, cur + bytes, .acq_rel, .acquire) == null) return;
+            }
+        }
         if (self.write_ops_used + 1 > TASK_WRITE_MAX_OPS) return error.TaskWriteLimit;
         if (self.write_bytes_used + bytes > TASK_WRITE_MAX_BYTES) return error.TaskWriteLimit;
         self.write_ops_used += 1;
@@ -1244,13 +1275,13 @@ pub const GovernedToolExecutor = struct {
         };
         defer allocator.free(resolved);
 
-        var edit = write_root.openMutation(resolved, .existing) catch |err| {
+        var edit = write_root.openMutation(resolved, .edit) catch |err| {
             if (err == error.FileNotFound) return self.respondError(allocator, "not_found", "no se pudo leer el archivo a editar");
             return self.mutationError(allocator, err);
         };
         defer edit.deinit();
         const prev = edit.readAlloc(allocator, EDIT_FILE_READ_MAX_BYTES) catch |err| {
-            if (err == error.OutOfMemory) return err;
+            if (err == error.OutOfMemory or err == error.FileChanged) return self.mutationError(allocator, err);
             const code: []const u8 = if (err == error.FileTooLarge) "file_too_large" else "not_found";
             return self.respondError(allocator, code, "no se pudo leer el archivo a editar");
         };
@@ -1283,7 +1314,7 @@ pub const GovernedToolExecutor = struct {
         @memcpy(merged[0..at], prev[0..at]);
         @memcpy(merged[at .. at + new.len], new);
         @memcpy(merged[at + new.len ..], prev[at + old.len ..]);
-        edit.writeAll(merged) catch |err|
+        write_root.replaceFile(resolved, merged, &edit) catch |err|
             return self.mutationError(allocator, err);
         try self.noteWritten(allocator, path_v.string);
         self.emitAuthorship(path_v.string, prev, merged);
@@ -2607,7 +2638,7 @@ test "E5.10 edit_file reemplazo unico, sin match y ambiguo" {
     const a = std.testing.allocator;
     const io = std.testing.io;
     try tmp.dir.writeFile(io, .{ .sub_path = "doble.txt", .data = "foo y foo" });
-    try tmp.dir.writeFile(io, .{ .sub_path = "uno.txt", .data = "alpha beta gamma" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "uno.txt", .data = "alpha\r\nbeta\ngamma" });
     var buf: [4096]u8 = undefined;
     const root = tmpRoot(&tmp, &buf);
     var tool = testAgenticTool(root);
@@ -2623,7 +2654,7 @@ test "E5.10 edit_file reemplazo unico, sin match y ambiguo" {
     try std.testing.expectEqual(@as(i64, 1), parsed.value.object.get("replacements").?.integer);
     const disk = try tmp.dir.readFileAlloc(io, "uno.txt", a, .limited(4096));
     defer a.free(disk);
-    try std.testing.expectEqualStrings("alpha BETA gamma", disk);
+    try std.testing.expectEqualStrings("alpha\r\nBETA\ngamma", disk);
 
     // Cero matches → error recuperable, nada se escribe.
     const args0 = try jsonArgs3(a, "path", "uno.txt", "old", "zzz", "new", "x");
@@ -3440,9 +3471,9 @@ test "VG2: comando en segundo plano conserva salida, requiere aprobación y se p
     const root = try tmp.dir.realPathFileAlloc(io, ".", a);
     defer a.free(root);
     try tmp.dir.writeFile(io, .{ .sub_path = "long-lived.js", .data = "console.log('vg2-proceso'); setInterval(() => {}, 50);" });
-    var registry: browser_service.Registry = .{};
-    defer registry.deinit(a);
-    const service = try registry.acquire(a, .{ .order_id = 1, .space_id = 0, .workspace_root = root });
+    var registry: browser_service.Registry = .{ .allocator = a };
+    defer registry.deinit();
+    const service = try registry.acquire(.{ .order_id = 1, .space_id = 0, .workspace_root = root });
     defer service.release();
     var tool = testAgenticTool(root);
     defer tool.deinitState(a);
@@ -3495,9 +3526,9 @@ test "23-nov: un proceso en segundo plano que muere al arrancar devuelve ok:fals
     // Lo que hizo el agente en la batería: un script con una errata que
     // revienta nada más arrancar.
     try tmp.dir.writeFile(io, .{ .sub_path = "roto.js", .data = "console.error('errata: agula_segundo no existe'); process.exit(3);" });
-    var registry: browser_service.Registry = .{};
-    defer registry.deinit(a);
-    const service = try registry.acquire(a, .{ .order_id = 1, .space_id = 0, .workspace_root = root });
+    var registry: browser_service.Registry = .{ .allocator = a };
+    defer registry.deinit();
+    const service = try registry.acquire(.{ .order_id = 1, .space_id = 0, .workspace_root = root });
     defer service.release();
     var tool = testAgenticTool(root);
     defer tool.deinitState(a);

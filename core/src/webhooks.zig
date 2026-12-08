@@ -846,6 +846,7 @@ pub const Dispatcher = struct {
     path: []const u8,
     stop: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
     thread: ?std.Thread = null,
+    finished: std.atomic.Value(bool) = .init(false),
 
     pub fn start(a: std.mem.Allocator, path: []const u8) !*Dispatcher {
         if (std.mem.eql(u8, path, ":memory:")) return error.InvalidConfig;
@@ -857,6 +858,15 @@ pub const Dispatcher = struct {
         return self;
     }
 
+    pub fn shutdownDrained(self: *Dispatcher) bool {
+        if (self.thread) |thread| {
+            if (!@import("platform.zig").threadExited(thread, self.finished.load(.acquire))) return false;
+            thread.join();
+            self.thread = null;
+        }
+        return true;
+    }
+
     pub fn deinit(self: *Dispatcher) void {
         self.stop.store(true, .release);
         if (self.thread) |t| t.join();
@@ -866,6 +876,7 @@ pub const Dispatcher = struct {
     }
 
     fn run(self: *Dispatcher) void {
+        defer self.finished.store(true, .release);
         var conn = db.Connection.open(self.allocator, self.path) catch |e| {
             std.log.err("webhook worker open: {s}", .{@errorName(e)});
             return;

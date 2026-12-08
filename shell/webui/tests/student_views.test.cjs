@@ -294,3 +294,20 @@ test('ronda 4: sin barras de desplazamiento visibles en la columna; una columna 
   assert.match(STUDENT_VIEWS_CSS, /\.stv-laside \{[^}]*overflow-y:auto/);
   assert.match(STUDENT_VIEWS_CSS, /html\[data-bp~='1024'\] \.stv-lesson\.stv-full \{ grid-template-columns:minmax\(0,1fr\)/);
 });
+
+test('D3: un ciclo en edges no apila los nodos del diagrama', () => {
+  const cyclic = {
+    title: 'Ciclo', learn: [],
+    nodes: [{ id: 'a', label: 'A' }, { id: 'b', label: 'B' }, { id: 'c', label: 'C' }],
+    edges: [['a', 'b'], ['b', 'c'], ['c', 'b']],
+    steps: [{ kind: 'idea', title: 'p', text: 't', nodes: ['a', 'b', 'c'], edgeIdx: [0], flow: [] }],
+  };
+  const html = lessonHtml({ lesson: cyclic, step: 0, playing: false, genBy: '', crumb: '', width: 900 });
+  const pts = [...html.matchAll(/class="stv-diagram-node[^"]*" transform="translate\(([-\d.]+) ([-\d.]+)\)"/g)]
+    .map((m) => `${m[1]},${m[2]}`);
+  assert.equal(pts.length, 3, 'los tres nodos se dibujan');
+  assert.equal(new Set(pts).size, 3, `coordenadas apiladas: ${pts}`);
+  // El nodo atrapado en el ciclo (c) ya no cae a la columna de las raices.
+  const xs = [...html.matchAll(/transform="translate\(([-\d.]+) [-\d.]+\)"/g)].map((m) => Number(m[1]));
+  assert.equal(new Set(xs).size, 3, `nodos en la misma columna/capa: ${xs}`);
+});

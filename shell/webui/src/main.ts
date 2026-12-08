@@ -1342,6 +1342,38 @@ document.addEventListener('DOMContentLoaded', async () => {
     { nombre: '/status', desc: 'Estado del motor, órdenes y modelos (Monitor)', run: paletteAction('view.monitor') },
     { nombre: '/mcp', desc: 'Conectores MCP', run: paletteAction('view.mcp') },
     { nombre: '/help', desc: 'Ayuda y preguntas frecuentes', run: paletteAction('help.open') },
+    // Los de Claude Code que faltaban, sobre lo que ya existe en la cabina.
+    { nombre: '/cost', desc: 'Coste de la sesión: presupuesto, llamadas de pago y cuotas', run: () => document.getElementById('status-paid-budget')?.click() },
+    {
+      nombre: '/context',
+      desc: 'Cuánto contexto del modelo ocupa la conversación, y compactar',
+      run: () => {
+        const meter = document.getElementById('composer-context');
+        if (meter && !meter.hidden) meter.click();
+        else notice('Esta conversación aún no tiene medida de contexto: aparece tras la primera respuesta del modelo.', 'info');
+      },
+    },
+    {
+      nombre: '/todos',
+      desc: 'Tareas en segundo plano de la conversación',
+      run: () => {
+        const card = document.querySelector<HTMLElement>('[data-rc-section="tareas"]');
+        if (!card) {
+          notice('Abre las ventanas laterales para ver las tareas en segundo plano.', 'info');
+          return;
+        }
+        card.classList.remove('is-folded');
+        card.scrollIntoView({ block: 'nearest' });
+      },
+    },
+    {
+      nombre: '/doctor',
+      desc: 'Comprobar el equipo: datos, disco, WebView2, git y la sesión de cada agente',
+      run: () => {
+        paletteAction('help.open')();
+        requestAnimationFrame(() => document.querySelector<HTMLButtonElement>('#btn-help-doctor')?.click());
+      },
+    },
   ]);
   registerBindableCommands(paletteCommands);
   installKeybindings();

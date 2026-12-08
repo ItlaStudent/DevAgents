@@ -48,6 +48,8 @@ export class BrowserBar {
   private coverImage = '';
   /** Lo último que se pidió al host con `browser.cover`. */
   private coverAsked = false;
+  /** El ancho que el usuario dejó al arrastrar se pide una vez al abrir. */
+  private widthRestored = false;
   private readonly surface: HTMLElement;
   private readonly bar: HTMLElement;
   private readonly body: HTMLElement;
@@ -62,6 +64,8 @@ export class BrowserBar {
     if (!surface) throw new Error('Falta #browser-surface en el esqueleto de la cabina');
     this.surface = surface;
     surface.innerHTML = `
+      <div class="bsplit" id="bb-split" role="separator" aria-orientation="vertical" tabindex="0"
+           aria-label="Ancho del navegador" title="Arrastra para cambiar el ancho del navegador; doble clic lo deja a la mitad"></div>
       <div class="bbar" id="browser-bar" role="toolbar" aria-label="Barra del navegador integrado">
         <div class="bbar__tabs">
           <div class="bbar__strip" id="bb-strip" role="tablist" aria-label="Pestañas del navegador"></div>
@@ -174,6 +178,7 @@ export class BrowserBar {
 
   private wire(): void {
     const $ = <T extends HTMLElement>(id: string) => this.surface.querySelector('#' + id) as T;
+    this.wireSplitter($('bb-split'));
     $('bb-new').addEventListener('click', () => void this.call('browser.tab.new'));
     $('bb-control').addEventListener('click', () => {
       if (!this.state || this.state.control_state === 'session_closed') return;
@@ -268,6 +273,62 @@ export class BrowserBar {
     });
   }
 
+  /**
+   * Prueba de usuario (25-nov): separador arrastrable entre la cabina y el
+   * navegador, como en las otras IDE. La página es una ventana nativa que
+   * coloca el host, así que el separador solo pide la proporción
+   * (`browser.width`, 15-85 %); el host aplica los mínimos de cada lado y
+   * devuelve el ancho real en `panel_px`.
+   */
+  private wireSplitter(split: HTMLElement): void {
+    let dragging: number | null = null;
+    let wanted = 0.5;
+    let frame = 0;
+    const clamp = (f: number) => Math.min(0.85, Math.max(0.15, f));
+    const send = (fraction: number): void => {
+      wanted = clamp(fraction);
+      if (frame) return;
+      frame = requestAnimationFrame(() => {
+        frame = 0;
+        void this.call('browser.width', { fraction: wanted });
+      });
+    };
+    const current = (): number => {
+      const px = this.state?.panel_px ?? 0;
+      return px > 0 ? px / (window.devicePixelRatio || 1) / window.innerWidth : 0.5;
+    };
+    split.addEventListener('pointerdown', (ev) => {
+      if (ev.button !== 0) return;
+      ev.preventDefault();
+      dragging = ev.pointerId;
+      split.setPointerCapture(ev.pointerId);
+      split.classList.add('is-dragging');
+    });
+    split.addEventListener('pointermove', (ev) => {
+      if (dragging === ev.pointerId) send((window.innerWidth - ev.clientX) / window.innerWidth);
+    });
+    const release = (ev: PointerEvent): void => {
+      if (dragging !== ev.pointerId) return;
+      dragging = null;
+      if (split.hasPointerCapture(ev.pointerId)) split.releasePointerCapture(ev.pointerId);
+      split.classList.remove('is-dragging');
+      saveBrowserWidth(wanted);
+    };
+    split.addEventListener('pointerup', release);
+    split.addEventListener('pointercancel', release);
+    split.addEventListener('dblclick', () => {
+      send(0.5);
+      saveBrowserWidth(0.5);
+    });
+    split.addEventListener('keydown', (ev) => {
+      if (ev.key !== 'ArrowLeft' && ev.key !== 'ArrowRight') return;
+      ev.preventDefault();
+      // Flecha izquierda: el separador va a la izquierda y el navegador crece.
+      send(current() + (ev.key === 'ArrowLeft' ? 0.05 : -0.05));
+      saveBrowserWidth(wanted);
+    });
+  }
+
   private apply(state: BrowserState): void {
     const previousControl = this.state?.control_state;
     this.state = state;
@@ -278,6 +339,11 @@ export class BrowserBar {
     root.style.setProperty('--browser-w', cssWidth + 'px');
     root.style.setProperty('--browser-bar-h', state.bar_css + 'px');
     if (shell) shell.dataset.browser = open ? 'open' : 'closed';
+    if (open && !this.widthRestored) {
+      this.widthRestored = true;
+      const saved = loadBrowserWidth();
+      if (saved !== null && Math.abs(saved - 0.5) > 0.005) void this.call('browser.width', { fraction: saved });
+    }
     this.surface.hidden = !open;
     this.layoutFlags();
     if (!open) {
@@ -479,5 +545,28 @@ export class BrowserBar {
     document.body.appendChild(overlay);
     this.dialog = overlay;
     no.focus();
+  }
+}
+
+const BROWSER_WIDTH_KEY = 'devagents.browser.width';
+
+/** Proporción guardada del navegador, o null si no hay (o no se puede leer el almacenamiento). */
+function loadBrowserWidth(): number | null {
+  let raw: string | null;
+  try {
+    raw = window.localStorage.getItem(BROWSER_WIDTH_KEY);
+  } catch {
+    return null; // Sin almacenamiento el navegador abre a la mitad, como siempre.
+  }
+  const value = Number(raw);
+  return raw !== null && Number.isFinite(value) && value >= 0.15 && value <= 0.85 ? value : null;
+}
+
+function saveBrowserWidth(fraction: number): void {
+  try {
+    window.localStorage.setItem(BROWSER_WIDTH_KEY, fraction.toFixed(3));
+  } catch (error) {
+    // Una preferencia de ventana que no se guarda no bloquea nada; se dice en la consola.
+    console.warn('No se pudo guardar el ancho del navegador', error);
   }
 }

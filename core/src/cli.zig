@@ -2375,9 +2375,9 @@ pub const Cli = struct {
         std.debug.print("  De esos, {d} tienen salud MEDIDA `auth_failed` con 0 aciertos: la clave\n", .{sin_credito});
         std.debug.print("  no los cubre, y aun asi la cadena los prueba uno a uno en cada orden.\n", .{});
         std.debug.print("\nPara acotar las pruebas a los gratuitos:\n", .{});
-        std.debug.print("  set {s}=free\n", .{model_roster.ENV_VAR});
+        std.debug.print("  PowerShell: $env:{s}='free'\n  bash: export {s}='free'\n  cmd.exe: set {s}=free\n", .{ model_roster.ENV_VAR, model_roster.ENV_VAR, model_roster.ENV_VAR });
         std.debug.print("Para una lista concreta:\n", .{});
-        std.debug.print("  set {s}=OpenCode/mimo-v2.5-free,Cohere/command-a-03-2025\n", .{model_roster.ENV_VAR});
+        std.debug.print("  PowerShell: $env:{s}='OpenCode/mimo-v2.5-free,Cohere/command-a-03-2025'\n  bash: export {s}='OpenCode/mimo-v2.5-free,Cohere/command-a-03-2025'\n  cmd.exe: set {s}=OpenCode/mimo-v2.5-free,Cohere/command-a-03-2025\n", .{ model_roster.ENV_VAR, model_roster.ENV_VAR, model_roster.ENV_VAR });
     }
 
     fn cmdModelsList(allocator: std.mem.Allocator) !void {
@@ -2442,13 +2442,22 @@ pub const Cli = struct {
         // QA-A H6: un proveedor con clave que no responde es un fallo del
         // descubrimiento; se informa cada uno y el comando sale con 1.
         var fallidos: usize = 0;
-        for (providers.providers.ALL_PROVIDERS) |cfg| {
+        for (providers.providers.ALL_PROVIDERS) |provider| {
+            var cfg = provider;
+            cfg.base_url = providers.providers.effectiveBaseUrl(provider);
             // MODELO-LOCAL: los proveedores de la máquina (Ollama) no tienen
             // clave — se descubren con credencial vacía (el adaptador omite
             // Authorization). La nube sigue exigiendo clave activa.
-            const key_opt = (cm.getKey(cfg.name) catch null);
+            const key_opt = cm.getKey(cfg.name) catch |err| {
+                std.debug.print("  {s}: no se pudo consultar la clave ({s})\n", .{ cfg.name, @errorName(err) });
+                fallidos += 1;
+                continue;
+            };
             defer if (key_opt) |k| allocator.free(k);
-            if (key_opt == null and !cfg.is_local) continue;
+            if (key_opt == null and !cfg.is_local) {
+                std.debug.print("  {s}: omitido por falta de clave activa. Añádela en Configuración › Proveedores.\n", .{cfg.name});
+                continue;
+            }
             const key: []const u8 = key_opt orelse "";
             var http = providers.http_client.HttpClient.init(allocator) catch |e| {
                 std.debug.print("  {s}: no se pudo iniciar el cliente HTTP ({s})\n", .{ cfg.name, @errorName(e) });

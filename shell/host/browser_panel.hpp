@@ -17,6 +17,10 @@ public:
   // The host multiplies both by the window DPI to place the page rectangle.
   static constexpr int BarCssHeight = 76;
   static constexpr int TitlebarCssHeight = 36;
+  // Width limits of the side panel the user drags (CSS pixels): the page
+  // keeps room to be usable and the cabina keeps its composer and buttons.
+  static constexpr int MinPanelCss = 320;
+  static constexpr int MinCabinCss = 480;
   // Delivers one JSON event line to the trusted WebUI; false means it is gone.
   using EventSink = std::function<bool(const std::wstring &)>;
   using AgentCompletion = std::function<void(std::string)>;
@@ -39,6 +43,12 @@ public:
   bool Open(HWND parent, const std::wstring &dataRoot, bool fullWindow = false);
   void Hide();
   void Resize(int width, int height);
+  // Share of the window width the side panel takes (0.15–0.85), set by the
+  // user dragging the splitter in the trusted WebUI. Full-window mode ignores
+  // it. Returns false with Reason() set for a value out of range.
+  bool SetWidthFraction(double fraction);
+  // Pixel width of the side panel for a window `width` wide at `dpi`.
+  static int PanelWidth(int width, UINT dpi, double fraction);
   void SetEventSink(EventSink sink);
   // STA-only agent entry points. Completion never exposes host capabilities.
   void ExecuteAgent(const std::string &requestJson, AgentCompletion done);

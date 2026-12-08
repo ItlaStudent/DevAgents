@@ -34,7 +34,7 @@ fn Sleep(ms: u32) void {
     }
 }
 
-const HeadlessScenario = enum { edit, stream, stderr_out, hang, clock, lock, acl_clock, acl_error, acl_hang, acl_cancel, tree_success, tree_error, tree_hang, tree_cancel, tree_leaf, tree_breakaway, echo_stdin, session, quota_account, permissions };
+const HeadlessScenario = enum { edit, stream, stderr_out, hang, clock, lock, acl_clock, acl_error, acl_hang, acl_cancel, tree_success, tree_error, tree_hang, tree_cancel, tree_leaf, tree_breakaway, echo_stdin, session, bridge_session, quota_account, permissions };
 
 const Acl = extern struct { revision: u8, reserved: u8, size: u16, ace_count: u16, reserved2: u16 };
 const AceHeader = extern struct { kind: u8, flags: u8, size: u16 };
@@ -116,6 +116,7 @@ fn addWorkspaceAce(a: std.mem.Allocator) !void {
 extern "kernel32" fn CreateFileW([*:0]const u16, u32, u32, ?*anyopaque, u32, u32, ?std.os.windows.HANDLE) callconv(.winapi) std.os.windows.HANDLE;
 extern "kernel32" fn CloseHandle(std.os.windows.HANDLE) callconv(.winapi) c_int;
 extern "kernel32" fn GetModuleFileNameW(?std.os.windows.HANDLE, [*]u16, u32) callconv(.winapi) u32;
+extern "kernel32" fn GetCurrentProcessId() callconv(.winapi) u32;
 extern "kernel32" fn GetProcessId(std.os.windows.HANDLE) callconv(.winapi) u32;
 
 const StartupInfoW = extern struct {
@@ -140,6 +141,101 @@ const StartupInfoW = extern struct {
 };
 const ProcessInformation = extern struct { process: ?std.os.windows.HANDLE, thread: ?std.os.windows.HANDLE, process_id: u32, thread_id: u32 };
 extern "kernel32" fn CreateProcessW(?[*:0]const u16, ?[*:0]u16, ?*anyopaque, ?*anyopaque, c_int, u32, ?*anyopaque, ?[*:0]const u16, *StartupInfoW, *ProcessInformation) callconv(.winapi) c_int;
+
+fn codexDenyShellFixture(a: std.mem.Allocator, io: std.Io, writer: *std.Io.Writer, scenario: []const u8) !void {
+    var buf: [8192]u8 = undefined;
+    var input = std.Io.File.stdin().readerStreaming(io, &buf);
+    const reader = &input.interface;
+    const init_line = (try reader.takeDelimiter('\n')) orelse return error.MissingInitialize;
+    if (std.mem.indexOf(u8, init_line, "\"method\":\"initialize\"") == null) return error.MissingInitialize;
+    try writer.writeAll("{\"id\":1,\"result\":{}}\n");
+    try writer.flush();
+    const thread_line = (try reader.takeDelimiter('\n')) orelse return error.MissingThreadRequest;
+    const resume_thread = std.mem.eql(u8, scenario, "--codex-deny-shell-resume");
+    const thread_method = if (resume_thread) "thread/resume" else "thread/start";
+    const expected = try std.fmt.allocPrint(a, "\"method\":\"{s}\"", .{thread_method});
+    defer a.free(expected);
+    if (std.mem.indexOf(u8, thread_line, expected) == null) return error.WrongThreadRequest;
+    const workspace = std.Io.Dir.cwd();
+    try workspace.writeFile(io, .{ .sub_path = "thread-request.json", .data = thread_line });
+    if (std.mem.indexOf(u8, thread_line, "\"features\":{\"shell_tool\":false,\"unified_exec\":false}") == null)
+        return error.ShellFeaturesEnabled;
+    try writer.writeAll("{\"id\":2,\"result\":{\"thread\":{\"id\":\"mock-thread\"},\"sandbox\":{\"type\":\"workspaceWrite\"},\"approvalPolicy\":\"untrusted\"}}\n");
+    try writer.flush();
+    const turn_line = (try reader.takeDelimiter('\n')) orelse return error.MissingTurnRequest;
+    try workspace.writeFile(io, .{ .sub_path = "turn-request.json", .data = turn_line });
+    try writer.writeAll("{\"id\":3,\"result\":{\"turn\":{\"id\":\"mock-turn\"}}}\n");
+    try writer.flush();
+
+    if (std.mem.eql(u8, scenario, "--codex-deny-shell-violation")) {
+        const exe = try selfExe(a);
+        defer a.free(exe);
+        const child = try std.process.spawn(io, .{
+            .argv = &.{ exe, "--headless", "tree-leaf" },
+            .stdin = .ignore,
+            .stdout = .ignore,
+            .stderr = .ignore,
+            .create_no_window = true,
+        });
+        const parent_pid: u32 = if (is_windows) GetCurrentProcessId() else @intCast(std.c.getpid());
+        const child_pid: u32 = if (is_windows) GetProcessId(child.id.?) else @intCast(child.id.?);
+        if (child_pid == 0) return error.DescendantIdUnavailable;
+        if (is_windows) {
+            _ = CloseHandle(child.id.?);
+            _ = CloseHandle(child.thread_handle);
+        }
+        var pids: [64]u8 = undefined;
+        try workspace.writeFile(io, .{ .sub_path = "app-server.pids", .data = try std.fmt.bufPrint(&pids, "{d} {d}", .{ parent_pid, child_pid }) });
+        try writer.writeAll(
+            \\{"method":"item/started","params":{"threadId":"mock-thread","turnId":"mock-turn","item":{"type":"commandExecution","id":"it-cmd"}}}
+            \\
+        );
+        try writer.flush();
+        // Si no se aborta al leer item/started, la demora y el completed lo delatan.
+        Sleep(3000);
+    } else if (std.mem.eql(u8, scenario, "--codex-deny-shell-approvals")) {
+        const requests = [_]struct { line: []const u8, response: []const u8 }{
+            .{ .line =
+            \\{"id":81,"method":"item/commandExecution/requestApproval","params":{"threadId":"mock-thread","turnId":"mock-turn","command":"fixture command"}}
+            \\
+            , .response = "\"id\":81,\"result\":{\"decision\":\"decline\"}" },
+            .{ .line =
+            \\{"id":82,"method":"execCommandApproval","params":{}}
+            \\
+            , .response = "\"id\":82,\"result\":{\"decision\":{\"denied\":" },
+            .{ .line =
+            \\{"id":83,"method":"item/permissions/requestApproval","params":{"threadId":"mock-thread","turnId":"mock-turn","permissions":{"network":{"enabled":true}}}}
+            \\
+            , .response = "\"id\":83,\"result\":{\"permissions\":{\"fileSystem\":null,\"network\":null}}" },
+        };
+        for (requests) |req| {
+            try writer.writeAll(req.line);
+            try writer.flush();
+            const reply = (try reader.takeDelimiter('\n')) orelse return error.MissingDecline;
+            if (std.mem.indexOf(u8, reply, req.response) == null) return error.WrongDecline;
+        }
+    } else {
+        try writer.writeAll(
+            \\{"method":"item/started","params":{"threadId":"mock-thread","turnId":"mock-turn","item":{"type":"fileChange","id":"it-edit","changes":[{"path":"edit.txt","kind":{"type":"add"},"diff":"+edit"}]}}}
+            \\{"id":84,"method":"item/fileChange/requestApproval","params":{"threadId":"mock-thread","turnId":"mock-turn","itemId":"it-edit","grantRoot":"outside"}}
+            \\
+        );
+        try writer.flush();
+        const denied = (try reader.takeDelimiter('\n')) orelse return error.MissingDecline;
+        if (std.mem.indexOf(u8, denied, "\"id\":84,\"result\":{\"decision\":\"decline\"}") == null) return error.WrongDecline;
+        try writer.writeAll("{\"id\":85,\"method\":\"item/fileChange/requestApproval\",\"params\":{\"threadId\":\"mock-thread\",\"turnId\":\"mock-turn\",\"itemId\":\"it-edit\",\"grantRoot\":null}}\n");
+        try writer.flush();
+        const reply = (try reader.takeDelimiter('\n')) orelse return error.MissingEditApproval;
+        if (std.mem.indexOf(u8, reply, "\"id\":85,\"result\":{\"decision\":\"accept\"}") == null) return error.MissingEditApproval;
+        try workspace.writeFile(io, .{ .sub_path = "edit.txt", .data = "approved edit" });
+    }
+    try writer.writeAll(
+        \\{"method":"item/agentMessage/delta","params":{"threadId":"mock-thread","turnId":"mock-turn","delta":"app-server activo"}}
+        \\{"method":"turn/completed","params":{"threadId":"mock-thread","turn":{"id":"mock-turn","status":"completed"}}}
+        \\
+    );
+    try writer.flush();
+}
 
 pub fn main(init: std.process.Init.Minimal) !void {
     const allocator = std.heap.page_allocator;
@@ -180,6 +276,7 @@ pub fn main(init: std.process.Init.Minimal) !void {
             if (std.mem.eql(u8, word, "tree-breakaway")) headless = .tree_breakaway;
             if (std.mem.eql(u8, word, "echo-stdin")) headless = .echo_stdin;
             if (std.mem.eql(u8, word, "session")) headless = .session;
+            if (std.mem.eql(u8, word, "bridge-session")) headless = .bridge_session;
             if (std.mem.eql(u8, word, "quota-account")) headless = .quota_account;
             if (std.mem.eql(u8, word, "permissions")) headless = .permissions;
         }
@@ -199,6 +296,142 @@ pub fn main(init: std.process.Init.Minimal) !void {
     const out = std.Io.File.stdout();
     var out_buf: [16384]u8 = undefined;
     var writer = out.writerStreaming(io, &out_buf);
+
+    const fixture = if (recorded_args.items.len == 1) recorded_args.items[0] else "";
+    if (std.mem.startsWith(u8, fixture, "--codex-deny-shell-"))
+        return codexDenyShellFixture(allocator, io, &writer.interface, fixture);
+    if (std.mem.startsWith(u8, fixture, "--codex-fallback-")) {
+        const pid = if (is_windows) GetCurrentProcessId() else @as(u32, @intCast(std.c.getpid()));
+        var pid_buf: [32]u8 = undefined;
+        try std.Io.Dir.cwd().writeFile(io, .{
+            .sub_path = "app-server.pid",
+            .data = try std.fmt.bufPrint(&pid_buf, "{d}", .{pid}),
+        });
+        var in_buf: [8192]u8 = undefined;
+        var reader = std.Io.File.stdin().readerStreaming(io, &in_buf);
+        const init_line = (try reader.interface.takeDelimiter('\n')) orelse return error.MissingInitialize;
+        if (std.mem.indexOf(u8, init_line, "\"method\":\"initialize\"") == null) return error.MissingInitialize;
+        try writer.interface.writeAll("{\"id\":1,\"result\":{}}\n");
+        try writer.interface.flush();
+        const thread_line = (try reader.interface.takeDelimiter('\n')) orelse return error.MissingThreadRequest;
+        const read_only = std.mem.eql(u8, fixture, "--codex-fallback-unconfirmed");
+        const expected = if (read_only) "\"method\":\"thread/start\"" else "\"method\":\"thread/resume\"";
+        if (std.mem.indexOf(u8, thread_line, expected) == null) return error.WrongThreadRequest;
+        if (std.mem.eql(u8, fixture, "--codex-fallback-rejected"))
+            try writer.interface.writeAll("{\"id\":2,\"error\":{\"code\":-32601,\"message\":\"resume unavailable\"}}\n")
+        else
+            try writer.interface.writeAll("{\"id\":2,\"result\":{\"thread\":{\"id\":\"wrong-checkpoint\"}}}\n");
+        try writer.interface.flush();
+        while (true) Sleep(3600000);
+    }
+
+    // Modo «codex» para la prueba de actividad en vivo de la cabina: el doble
+    // responde a las sondas de deteccion (--version, `debug models`,
+    // `login status`) y a `exec` con una corriente --json espaciada. El prompt
+    // llega por stdin (EOF); si lleva SIN_SENALES espera ~20 s antes del
+    // primer evento para ejercitar el aviso de inactividad.
+    var is_exec = false;
+    var is_version = false;
+    var is_login_status = false;
+    var is_debug_models = false;
+    var is_read_only = false;
+    for (recorded_args.items) |arg| {
+        if (std.mem.eql(u8, arg, "exec")) is_exec = true;
+        if (std.mem.eql(u8, arg, "--version")) is_version = true;
+        if (std.mem.eql(u8, arg, "login")) is_login_status = true;
+        if (std.mem.eql(u8, arg, "debug")) is_debug_models = true;
+        if (std.mem.eql(u8, arg, "read-only")) is_read_only = true;
+    }
+    if (is_version) {
+        try writer.interface.writeAll("codex-cli 0.170.0-mock\n");
+        try writer.interface.flush();
+        return;
+    }
+    if (is_login_status) {
+        try writer.interface.writeAll("Logged in using ChatGPT\n");
+        try writer.interface.flush();
+        return;
+    }
+    if (is_debug_models) {
+        try writer.interface.flush();
+        std.process.exit(1);
+    }
+    // Los escenarios --headless mandan sobre el modo «codex»: argv_prefix de
+    // Codex siempre lleva «exec» y sin esta guarda el camino exec se comía
+    // todos los escenarios (clock, acl-*, permissions…).
+    if (is_exec and headless == null) {
+        if (std.Io.Dir.cwd().access(io, "app-server.pid", .{})) |_| {
+            try std.Io.Dir.cwd().access(io, "app-server.closed", .{});
+            const argv = recorded_args.items;
+            const has_resume = for (argv[0 .. argv.len - 1], argv[1..]) |arg, next| {
+                if (std.mem.eql(u8, arg, "resume") and std.mem.eql(u8, next, "expected-checkpoint")) break true;
+            } else false;
+            if (!has_resume and !is_read_only) return error.ExpectedResumeOrReadOnly;
+            try writer.interface.writeAll("{\"type\":\"thread.started\",\"thread_id\":\"expected-checkpoint\"}\n");
+            try writer.interface.writeAll("{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\":\"fallback finished\"}}\n");
+            try writer.interface.writeAll("{\"type\":\"turn.completed\",\"usage\":{\"input_tokens\":1,\"output_tokens\":1}}\n");
+            try writer.interface.flush();
+            return;
+        } else |err| if (err != error.FileNotFound) return err;
+        const input = std.Io.File.stdin();
+        var in_buf: [8192]u8 = undefined;
+        var reader = input.readerStreaming(io, &in_buf);
+        var captured: std.Io.Writer.Allocating = .init(allocator);
+        defer captured.deinit();
+        _ = try reader.interface.streamRemaining(&captured.writer);
+        // El prompt lleva la conversacion previa y cierra con
+        // «[MENSAJE DEL USUARIO]» + el mensaje actual (direct_mode.buildUserPrompt):
+        // las marcas de escenario se buscan solo en ese tramo final, si no el
+        // historial haria silencioso cualquier orden posterior a una de prueba.
+        const whole = captured.written();
+        var scope = whole;
+        if (std.mem.lastIndexOf(u8, whole, "[MENSAJE DEL USUARIO]")) |pos| scope = whole[pos..];
+        const silent = std.mem.indexOf(u8, scope, "SIN_SENALES") != null or
+            std.mem.indexOf(u8, scope, "SILENCIO") != null;
+        // Planificacion (sandbox read-only): responde un plan JSON valido en
+        // el texto del agent_message, como haria la CLI real.
+        if (is_read_only) {
+            // Si la orden pide SILENCIO, la descripcion de la tarea lleva la
+            // marca para que la ejecucion posterior emita el escenario sin
+            // senales (aviso de inactividad).
+            const desc = if (std.mem.indexOf(u8, scope, "SILENCIO") != null)
+                "mock codex: crea mock_edit.txt SIN_SENALES"
+            else
+                "mock codex: crea mock_edit.txt";
+            const plan = try std.fmt.allocPrint(allocator, "```json\n{{\"understanding\":\"Mock codex: una tarea de prueba\",\"tasks\":[{{\"id\":\"t1\",\"task_type\":\"programar\",\"department\":\"programacion\",\"description\":\"{s}\",\"contract_fields\":[],\"depends_on\":[]}}]}}\n```", .{desc});
+            defer allocator.free(plan);
+            try writer.interface.writeAll("{\"type\":\"thread.started\",\"thread_id\":\"mock-plan\"}\n");
+            try writer.interface.flush();
+            var js: std.json.Stringify = .{ .writer = &writer.interface, .options = .{} };
+            try js.write(.{ .type = "item.completed", .item = .{ .type = "agent_message", .text = plan } });
+            try writer.interface.writeByte('\n');
+            try writer.interface.writeAll("{\"type\":\"turn.completed\",\"usage\":{\"input_tokens\":10,\"output_tokens\":5}}\n");
+            try writer.interface.flush();
+            return;
+        }
+        const gap_ms: u32 = if (silent) 20000 else 2500;
+        try writer.interface.writeAll("{\"type\":\"thread.started\",\"thread_id\":\"mock-thread\"}\n");
+        try writer.interface.flush();
+        Sleep(if (silent) 20000 else 1200);
+        const steps = [_][]const u8{
+            "{\"type\":\"item.completed\",\"item\":{\"type\":\"reasoning\",\"summary\":[{\"text\":\"revisando la peticion\"}]}}\n",
+            "{\"type\":\"item.completed\",\"item\":{\"type\":\"command_execution\",\"command\":\"dir\",\"status\":\"completed\"}}\n",
+            "{\"type\":\"item.completed\",\"item\":{\"type\":\"file_change\",\"changes\":[{\"path\":\"mock_edit.txt\",\"kind\":\"add\"}],\"status\":\"completed\"}}\n",
+        };
+        for (steps) |line| {
+            Sleep(gap_ms);
+            try writer.interface.writeAll(line);
+            try writer.interface.flush();
+        }
+        try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = "mock_edit.txt", .data = "editado por el doble de codex\n" });
+        Sleep(gap_ms);
+        try writer.interface.writeAll("{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\":\"mock codex: revisor la carpeta y deje mock_edit.txt\"}}\n");
+        try writer.interface.flush();
+        Sleep(800);
+        try writer.interface.writeAll("{\"type\":\"turn.completed\",\"usage\":{\"input_tokens\":10,\"output_tokens\":5}}\n");
+        try writer.interface.flush();
+        return;
+    }
 
     // QA-B H7: lanzado como Claude Code de verdad (`-p --output-format
     // stream-json`, el prompt por stdin), responde como su modo sin interfaz:
@@ -243,13 +476,22 @@ pub fn main(init: std.process.Init.Minimal) !void {
                 try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = "permissions-request.json", .data = request });
                 try writer.interface.writeAll("{\"type\":\"result\",\"subtype\":\"success\",\"result\":\"mock permisos\"}\n");
             },
-            .session => {
+            .session, .bridge_session => {
                 const input = std.Io.File.stdin();
                 var buf: [4096]u8 = undefined;
                 var reader = input.readerStreaming(io, &buf);
                 var captured: std.Io.Writer.Allocating = .init(allocator);
                 defer captured.deinit();
                 _ = try reader.interface.streamRemaining(&captured.writer);
+                if (scenario == .bridge_session) {
+                    const environ = if (is_windows) std.process.Environ{ .block = .global } else std.process.Environ{ .block = .{ .slice = std.mem.sliceTo(std.c.environ, null) } };
+                    const bearer = try environ.getAlloc(allocator, "DEVAGENTS_ORDER_BRIDGE_TOKEN");
+                    defer allocator.free(bearer);
+                    try writer.interface.print("{{\"type\":\"thread.started\",\"thread_id\":\"{s}\"}}\n", .{bearer});
+                    try writer.interface.writeAll("{\"type\":\"thread.started\",\"thread_id\":\"valid-mock-thread\"}\n");
+                    try writer.interface.flush();
+                    return;
+                }
                 var cli_id: []const u8 = "";
                 var resume_id: ?[]const u8 = null;
                 for (recorded_args.items, 0..) |arg, index| {

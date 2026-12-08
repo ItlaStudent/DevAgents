@@ -222,6 +222,7 @@ pub const CredentialManager = struct {
             \\SELECT p.name, k.label, k.status,
             \\       COALESCE(k.priority, 0), COALESCE(k.quota_limit, 0),
             \\       COALESCE(k.quota_used, 0), COALESCE(k.requests_count, 0),
+            \\       COALESCE(k.billing_state, 'unknown'),
             \\       CASE WHEN k.last_used_at IS NOT NULL AND k.id =
             \\            (SELECT k2.id FROM api_keys k2 WHERE k2.provider_id = k.provider_id
             \\             ORDER BY k2.last_used_at DESC, k2.id DESC LIMIT 1)
@@ -252,9 +253,14 @@ pub const CredentialManager = struct {
             try js.write(db.c.sqlite3_column_int64(stmt, 5));
             try js.objectField("requests_count");
             try js.write(db.c.sqlite3_column_int64(stmt, 6));
+            // 'unknown' | 'free' | 'billed' — lo fija la
+            // detección del proveedor o el usuario a mano.
+            try js.objectField("billing_state");
+            const bs_c = db.c.sqlite3_column_text(stmt, 7);
+            try js.write(if (bs_c == null) "unknown" else std.mem.span(bs_c));
             // E1.14: clave en uso — la última que sirvió una llamada del proveedor.
             try js.objectField("in_use");
-            try js.write(db.c.sqlite3_column_int(stmt, 7) == 1);
+            try js.write(db.c.sqlite3_column_int(stmt, 8) == 1);
             try js.endObject();
         }
         try js.endArray();
@@ -299,6 +305,30 @@ pub const CredentialManager = struct {
         return true;
     }
 
+    /// Fija el estado de facturación de una clave.
+    /// `state` ∈ "unknown" | "free" | "billed"; otro valor = error.InvalidBillingState.
+    /// Devuelve true si la clave existía.
+    pub fn setKeyBilling(self: *CredentialManager, provider_name: []const u8, label: []const u8, state: []const u8) !bool {
+        if (!std.mem.eql(u8, state, "unknown") and
+            !std.mem.eql(u8, state, "free") and
+            !std.mem.eql(u8, state, "billed")) return error.InvalidBillingState;
+        const find = try self.db.prepare(
+            \\SELECT k.id FROM api_keys k JOIN providers p ON k.provider_id = p.id
+            \\WHERE p.name = ? AND k.label = ? LIMIT 1
+        );
+        defer self.db.finalize(find);
+        try db.bindText(find, 1, provider_name);
+        try db.bindText(find, 2, label);
+        if (db.c.sqlite3_step(find) != db.c.SQLITE_ROW) return false;
+        const key_id = db.c.sqlite3_column_int64(find, 0);
+        const s = try self.db.prepare("UPDATE api_keys SET billing_state = ? WHERE id = ?");
+        defer self.db.finalize(s);
+        try db.bindText(s, 1, state);
+        try db.bindInt(s, 2, key_id);
+        if (db.c.sqlite3_step(s) != db.c.SQLITE_DONE) return error.ExecFailed;
+        return true;
+    }
+
     /// Obtiene una clave candidata para un proveedor (parámetros enlazados).
     ///
     /// E1.14 — selección multi-cuenta, conservando el reparto round-robin que ya
@@ -310,17 +340,27 @@ pub const CredentialManager = struct {
     ///  - Una clave `rotated` vuelve a ser candidata pasado `rotation_cooldown_s`
     ///    (backoff: no muere para siempre, se reincorpora sola al pool).
     pub fn getKey(self: *CredentialManager, provider_name: []const u8) !?[]const u8 {
+        return self.getKeyEx(provider_name, false);
+    }
+
+    /// C4 (21-nov): `skip_daily_limited` excluye las claves cuyo cupo diario de
+    /// modelos GRATUITOS sigue vigente (`rate_limited_until > ahora`). Solo se
+    /// pide para candidatos gratuitos: un 429 «free-models-per-day» no afecta a
+    /// los modelos de pago de la misma cuenta, que deben seguir usandola.
+    pub fn getKeyEx(self: *CredentialManager, provider_name: []const u8, skip_daily_limited: bool) !?[]const u8 {
         const sql = "SELECT k.key_ciphertext, k.id FROM api_keys k JOIN providers p ON k.provider_id = p.id " ++
             "WHERE p.name = ? " ++
             "AND (k.status = 'active' " ++
             "     OR (k.status = 'rotated' AND k.last_rotated_at IS NOT NULL " ++
             "         AND CAST(k.last_rotated_at AS INTEGER) <= CAST(strftime('%s','now') AS INTEGER) - ?)) " ++
             "AND NOT (COALESCE(k.quota_limit,0) > 0 AND COALESCE(k.quota_used,0) >= COALESCE(k.quota_limit,0)) " ++
+            "AND (? = 0 OR COALESCE(k.rate_limited_until,0) <= CAST(strftime('%s','now') AS INTEGER)) " ++
             "ORDER BY k.last_used_at ASC, k.id ASC LIMIT 1";
         const stmt = try self.db.prepare(sql);
         defer self.db.finalize(stmt);
         try db.bindText(stmt, 1, provider_name);
         try db.bindInt(stmt, 2, self.rotation_cooldown_s);
+        try db.bindInt(stmt, 3, if (skip_daily_limited) 1 else 0);
         if (db.c.sqlite3_step(stmt) != db.c.SQLITE_ROW) return null;
         const blob = db.c.sqlite3_column_blob(stmt, 0);
         const len = db.c.sqlite3_column_bytes(stmt, 0);
@@ -360,6 +400,13 @@ pub const CredentialManager = struct {
     /// de cuota a la cuenta correcta — que es justo lo que hace falta cuando se
     /// tienen tres claves de Gemini con contadores separados.
     pub fn peekKeyLabel(self: *CredentialManager, provider_name: []const u8) !?[]const u8 {
+        return self.peekKeyLabelEx(provider_name, false);
+    }
+
+    /// C4 (21-nov): misma etiqueta que `getKeyEx` — el filtro diario debe ser
+    /// idéntico en ambos o la etiqueta anunciaría una cuenta que `getKey` no
+    /// va a usar (y viceversa).
+    pub fn peekKeyLabelEx(self: *CredentialManager, provider_name: []const u8, skip_daily_limited: bool) !?[]const u8 {
         // E1.14: mismo filtro de candidatas que getKey (cuota, backoff) para que
         // la etiqueta anunciada sea la que realmente se va a usar. Round-robin
         // intacto: sin priority en el ORDER BY.
@@ -369,11 +416,13 @@ pub const CredentialManager = struct {
             "     OR (k.status = 'rotated' AND k.last_rotated_at IS NOT NULL " ++
             "         AND CAST(k.last_rotated_at AS INTEGER) <= CAST(strftime('%s','now') AS INTEGER) - ?)) " ++
             "AND NOT (COALESCE(k.quota_limit,0) > 0 AND COALESCE(k.quota_used,0) >= COALESCE(k.quota_limit,0)) " ++
+            "AND (? = 0 OR COALESCE(k.rate_limited_until,0) <= CAST(strftime('%s','now') AS INTEGER)) " ++
             "ORDER BY k.last_used_at ASC, k.id ASC LIMIT 1";
         const stmt = try self.db.prepare(sql);
         defer self.db.finalize(stmt);
         try db.bindText(stmt, 1, provider_name);
         try db.bindInt(stmt, 2, self.rotation_cooldown_s);
+        try db.bindInt(stmt, 3, if (skip_daily_limited) 1 else 0);
         if (db.c.sqlite3_step(stmt) != db.c.SQLITE_ROW) return null;
         const ptr = db.c.sqlite3_column_text(stmt, 0);
         if (ptr == null) return null;
@@ -827,4 +876,54 @@ test "SEC-RED configurar proveedor rechaza HTTP remoto sin cambiar lo guardado" 
     try cm.addProvider("SecurityFixture", "http://127.42.0.1:8000/v1", "openai", true);
     try cm.addProvider("SecurityFixture", "http://localhost:11434/v1", "openai", true);
     try cm.addProvider("SecurityFixture", "http://LOCALHOST:11434/v1", "openai", true);
+}
+
+test "CK-PRV-013: setKeyBilling fija y valida el estado; keysJson lo expone" {
+    const allocator = std.testing.allocator;
+    var cm = try CredentialManager.init(allocator, ":memory:");
+    defer cm.deinit();
+    try cm.addProvider("P", "https://x/v1", "openai", true);
+    try cm.addKey("P", "una", "s-1");
+    // Defecto: 'unknown' en keysJson.
+    const j0 = try cm.keysJson(allocator);
+    defer allocator.free(j0);
+    try std.testing.expect(std.mem.indexOf(u8, j0, "\"billing_state\":\"unknown\"") != null);
+    // Valor inválido: error, sin escribir.
+    try std.testing.expectError(error.InvalidBillingState, cm.setKeyBilling("P", "una", "quizá"));
+    // Clave inexistente: false.
+    try std.testing.expect(!(try cm.setKeyBilling("P", "no-existe", "free")));
+    try std.testing.expect(try cm.setKeyBilling("P", "una", "billed"));
+    const j1 = try cm.keysJson(allocator);
+    defer allocator.free(j1);
+    try std.testing.expect(std.mem.indexOf(u8, j1, "\"billing_state\":\"billed\"") != null);
+    try std.testing.expect(try cm.setKeyBilling("P", "una", "free"));
+    try std.testing.expect(try cm.setKeyBilling("P", "una", "unknown"));
+}
+
+test "C4: getKeyEx/peekKeyLabelEx saltan la clave con cupo diario de gratis agotado" {
+    const allocator = std.testing.allocator;
+    var cm = try CredentialManager.init(allocator, ":memory:");
+    defer cm.deinit();
+    try cm.addProvider("P", "https://x/v1", "openai", true);
+    try cm.addKey("P", "limitada", "s-1");
+    try cm.addKey("P", "sana", "s-2");
+    // Sello de cupo diario vigente solo en «limitada» (como deja un 429
+    // free-models-per-day en api_keys.rate_limited_until).
+    {
+        const s = try cm.db.prepare("UPDATE api_keys SET rate_limited_until = CAST(strftime('%s','now') AS INTEGER) + 3600 WHERE label = 'limitada'");
+        defer cm.db.finalize(s);
+        try std.testing.expect(db.c.sqlite3_step(s) == db.c.SQLITE_DONE);
+    }
+    // Con skip (modelo gratuito): la limitada no es candidata ni en clave ni
+    // en etiqueta — ambas consultas llevan el MISMO filtro.
+    const label = (try cm.peekKeyLabelEx("P", true)).?;
+    defer allocator.free(label);
+    try std.testing.expectEqualStrings("sana", label);
+    const key = (try cm.getKeyEx("P", true)).?;
+    defer allocator.free(key);
+    try std.testing.expectEqualStrings("s-2", key);
+    // Sin skip (modelo de pago de la misma cuenta): la limitada vuelve a rotar.
+    const paid_label = try cm.peekKeyLabel("P");
+    try std.testing.expect(paid_label != null);
+    defer allocator.free(paid_label.?);
 }

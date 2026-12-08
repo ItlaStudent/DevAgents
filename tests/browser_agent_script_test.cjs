@@ -319,10 +319,15 @@ module.exports = async function browserAgentScript() {
       check('viewport mobile: pantalla 390x844 a 3x (sin meta viewport la página móvil se maqueta a 980)', same(await page('[screen.width, screen.height, devicePixelRatio, innerWidth]'), [390, 844, 3, 980]), await page('[screen.width, screen.height, devicePixelRatio, innerWidth]'));
       const mobileShot = Buffer.from((await send('Page.captureScreenshot', { format: 'png', captureBeyondViewport: false })).data, 'base64');
       check('captura de la vista emulada: 1170x2532 px', mobileShot.readUInt32BE(16) === 1170 && mobileShot.readUInt32BE(20) === 2532, [mobileShot.readUInt32BE(16), mobileShot.readUInt32BE(20)]);
+      // El tema del sistema depende de la máquina (Windows en modo oscuro da true): se mide antes de emular
+      // y «system» debe devolver ese mismo valor; light y dark se comprueban los dos para que el retorno se note.
+      const systemDark = await page("matchMedia('(prefers-color-scheme: dark)').matches");
       await send('Emulation.setEmulatedMedia', JSON.parse('{"features":[{"name":"prefers-color-scheme","value":"dark"}]}'));
       check('color_scheme dark', await page("matchMedia('(prefers-color-scheme: dark)').matches") === true);
+      await send('Emulation.setEmulatedMedia', JSON.parse('{"features":[{"name":"prefers-color-scheme","value":"light"}]}'));
+      check('color_scheme light', await page("matchMedia('(prefers-color-scheme: dark)').matches") === false);
       await send('Emulation.setEmulatedMedia', JSON.parse('{"features":[{"name":"prefers-color-scheme","value":""}]}'));
-      check('color_scheme system quita la emulación', await page("matchMedia('(prefers-color-scheme: dark)').matches") === false);
+      check('color_scheme system quita la emulación', typeof systemDark === 'boolean' && await page("matchMedia('(prefers-color-scheme: dark)').matches") === systemDark, systemDark);
       await send('Emulation.clearDeviceMetricsOverride', JSON.parse('{}'));
       const restored = await page('[innerWidth, devicePixelRatio]');
       check('viewport desktop quita la emulación', restored[0] !== 390 && restored[1] === 1, restored);

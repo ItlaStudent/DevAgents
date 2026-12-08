@@ -99,6 +99,7 @@ HRESULT Start(View *view, View2 *view2, Navigation *navigation,
 #include "shell_policy.hpp"
 #include "version_runtime.hpp"
 #include "webview_policy.hpp"
+#include <cstdlib>
 #include <fstream>
 #include <iostream>
 #include <locale>
@@ -1536,7 +1537,7 @@ HRESULT WebViewHost::InitializePreview(ICoreWebView2 *view, bool devTools) {
   return hr;
 }
 
-WebViewHost::WebViewHost() {}
+WebViewHost::WebViewHost() = default;
 
 // -- Recuperacion (22-09) ---------------------------------------------------
 // El temporizador de Win32 no lleva contexto: se resuelve el WebViewHost por

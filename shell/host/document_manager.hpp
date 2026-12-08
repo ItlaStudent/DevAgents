@@ -60,6 +60,9 @@ public:
   // unidad) no se conceden por defecto como raíz inicial: hay que elegirlos con
   // dialog.pickWorkspace.
   static bool IsBroadStartupRoot(const std::wstring &path);
+  // Carpeta neutra del primer arranque
+  // (%USERPROFILE%\DevAgents-proyectos).
+  static std::wstring NeutralStartupWorkspace();
   bool IsAuthorizedWorkspaceRoot(const std::wstring &root) const;
   // Search/hunks have workspace authority only, never a Save As token.
   bool WriteWorkspaceFile(const std::wstring &path, const std::string &content,

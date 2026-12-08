@@ -283,6 +283,7 @@ struct BrowserPanel::Impl : std::enable_shared_from_this<BrowserPanel::Impl> {
   static constexpr size_t MaxWaiters = 8;
   HWND parent = nullptr, hwnd = nullptr;
   bool alive = true, full = false, initializing = false, open = false;
+  double widthFraction = 0.5;
   ICoreWebView2Environment *env = nullptr;
   browser::Policy policy;
   std::wstring dataRoot, fixtureRoot, ledger;
@@ -4781,7 +4782,7 @@ void BrowserPanel::Resize(int width, int height) {
   const UINT dpi = GetDpiForWindow(s.parent);
   const int top = s.full ? 0 : MulDiv(TitlebarCssHeight, dpi ? dpi : 96, 96);
   const int bar = s.full ? 0 : MulDiv(BarCssHeight, dpi ? dpi : 96, 96);
-  const int w = s.full ? width : std::max(0, width / 2);
+  const int w = s.full ? width : PanelWidth(width, dpi, s.widthFraction);
   SetWindowPos(s.hwnd, HWND_TOP, width - w, top + bar, w,
                std::max(0, height - top - bar), SWP_NOACTIVATE);
   s.Refresh();
@@ -4840,6 +4841,32 @@ bool BrowserPanel::RegisterApp(const std::wstring &url) {
   return m_impl->DoRegisterApp(url);
 }
 bool BrowserPanel::SetCover(bool on) { return m_impl->DoCover(on); }
+int BrowserPanel::PanelWidth(int width, UINT dpi, double fraction) {
+  const int d = dpi ? static_cast<int>(dpi) : 96;
+  const int minPanel = MulDiv(MinPanelCss, d, 96);
+  const int minCabin = MulDiv(MinCabinCss, d, 96);
+  // Too narrow for both minimums: the old even split.
+  if (width < minPanel + minCabin)
+    return std::max(0, width / 2);
+  const int wanted = static_cast<int>(std::lround(width * fraction));
+  return std::clamp(wanted, minPanel, width - minCabin);
+}
+bool BrowserPanel::SetWidthFraction(double fraction) {
+  auto &s = *m_impl;
+  s.reason.clear();
+  if (!(fraction >= 0.15 && fraction <= 0.85)) {
+    s.reason = "El ancho del navegador debe estar entre el 15 % y el 85 % de "
+               "la ventana";
+    return false;
+  }
+  s.widthFraction = fraction;
+  if (s.hwnd && s.parent && !s.full) {
+    RECT rc{};
+    if (GetClientRect(s.parent, &rc))
+      Resize(rc.right - rc.left, rc.bottom - rc.top);
+  }
+  return true;
+}
 bool BrowserPanel::RetryBlocked() {
   auto &s = *m_impl;
   s.reason.clear();

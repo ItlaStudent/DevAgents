@@ -48,11 +48,9 @@ pub fn cached(a: std.mem.Allocator, conn: db.Connection, now: i64) !?[]u8 {
     return cachedImpl(a, conn, now, true);
 }
 
-/// QA primerizo (10-nov): la última detección conocida aunque haya pasado el
-/// TTL. Solo para AVISOS previos al envío (preflight, selectores): con
-/// `cached` el aviso decía «Suscripción no disponible» a los 5 minutos de
-/// detectar, sobre un agente que luego funcionaba. La ejecución sigue
-/// revalidando con `cached`/`refresh` antes de lanzar nada.
+/// Última detección conocida aunque haya pasado el TTL. Sirve para
+/// selectores, avisos y despachos durante un escaneo. El arranque de la CLI
+/// verifica de nuevo el binario y su política de cuenta.
 pub fn lastKnown(a: std.mem.Allocator, conn: db.Connection, now: i64) !?[]u8 {
     return cachedImpl(a, conn, now, false);
 }

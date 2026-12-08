@@ -20,6 +20,8 @@ const {
   skipExamResult,
   parseStoredExam,
   scanStudyFolder,
+  scanStudyFolderStats,
+  STUDY_READ,
 } = require('../src/student/student_exam.ts');
 
 // ---- Material de estudio de ejemplo (red neuronal, como la maqueta) ----
@@ -161,6 +163,67 @@ const listDir = async (p) => ({ entries: fakeFs[p] ?? [] });
     assert.match(r.plan[0].reason, /desde cero/);
     assert.equal(routeAllowed({ version: 1, result: r, answers: [] }), true, 'la ruta se abre sin examen');
     assert.equal(parseStoredExam({ result: r, answers: [] }).result.skipped, true, 'se guarda y se relee');
+  }
+  // Árbol sintético GRANDE y MIXTO — carpetas de build y
+  // dependencias, binarios, profundidad real y relevancia notas>código.
+  {
+    const big = {};
+    const add = (p, isDir, name) => { (big[p] = big[p] || []).push({ name, path: `${p}/${name}`, isDir }); };
+    add('estudio', false, 'portada.md');
+    add('estudio', true, 'src');
+    add('estudio/src', true, 'profundo');
+    add('estudio/src/profundo', true, 'mas');
+    add('estudio/src/profundo/mas', false, 'nivel7.py'); // profundidad 4 > maxDepth 3
+    for (let i = 0; i < 60; i++) add('estudio/src', false, `mod${String(i).padStart(2, '0')}.ts`);
+    add('estudio', true, 'docs');
+    for (let i = 0; i < 30; i++) add('estudio/docs', false, `nota${String(i).padStart(2, '0')}.md`);
+    for (const d of ['node_modules', '.git', 'zig-out', '.zig-cache', '.student', '.venv', 'target', '__pycache__']) {
+      add('estudio', true, d);
+      add(`estudio/${d}`, false, 'trampa.md');
+    }
+    add('estudio', false, 'foto.png');
+    add('estudio', false, 'datos.bin');
+    const bigList = async (p) => ({ entries: big[p] ?? [] });
+    const scan = await scanStudyFolderStats(bigList, 'estudio', { maxDepth: 8, maxFiles: 400 });
+    // 1 portada + 60 código + 30 notas + 1 nivel7 = 92 legibles; ni una trampa.
+    assert.equal(scan.total, 92, `total encontrado: ${scan.total}`);
+    assert.equal(scan.rels.length, 92);
+    assert(scan.rels.includes('src/profundo/mas/nivel7.py'), 'profundidad 8 alcanza lo que 3 no veía');
+    assert(!scan.rels.some((f) => /node_modules|\.git|zig-out|\.zig-cache|\.student|\.venv|target|__pycache__|trampa/.test(f)), 'ignorados fuera');
+    assert(!scan.rels.some((f) => /\.(png|bin)$/.test(f)), 'binarios fuera');
+    // Relevancia: las notas van ANTES que el código aunque 'docs/' ordene después.
+    const firstCode = scan.rels.findIndex((f) => f.endsWith('.ts'));
+    const lastNote = scan.rels.map((f, i) => (f.endsWith('.md') ? i : -1)).filter((i) => i >= 0).pop();
+    assert(firstCode > lastNote, 'notas antes que código');
+    // Tope de tiempo: presupuesto 0 → no recorre nada pero responde.
+    const fast = await scanStudyFolderStats(bigList, 'estudio', { maxDepth: 8, maxFiles: 400, timeBudgetMs: 0 });
+    assert.equal(fast.rels.length, 0);
+    assert.equal(fast.total, 0);
+    // Y la envoltura antigua sigue devolviendo solo rutas.
+    const relsOnly = await scanStudyFolder(bigList, 'estudio', { maxDepth: 8, maxFiles: 5 });
+    assert.equal(relsOnly.length, 5);
+    assert(relsOnly.every((f) => typeof f === 'string'));
+    // La ruta empieza por lo más general: a igual relevancia, menos carpetas
+    // primero (antes, por ruta completa, «a/b/c/tema.md» iba delante de «tema.md»).
+    const rutaTree = { ruta: [{ name: 'a', path: 'ruta/a', isDir: true }, { name: 'tema.md', path: 'ruta/tema.md', isDir: false }], 'ruta/a': [{ name: 'b', path: 'ruta/a/b', isDir: true }], 'ruta/a/b': [{ name: 'tema.md', path: 'ruta/a/b/tema.md', isDir: false }] };
+    const order = await scanStudyFolderStats(async (p) => ({ entries: rutaTree[p] ?? [] }), 'ruta', { maxDepth: 8, maxFiles: 10 });
+    assert.deepEqual(order.rels, ['tema.md', 'a/b/tema.md'], 'lo general antes que lo profundo');
+    // Validación del 25-nov (Opus): el panel usa de verdad esta lectura. La
+    // entrega de D1 cambió la función pero dejó las llamadas en 3 niveles y
+    // 40 archivos.
+    const deep = await scanStudyFolderStats(bigList, 'estudio', STUDY_READ);
+    assert(deep.rels.includes('src/profundo/mas/nivel7.py'), 'STUDY_READ alcanza la profundidad real');
+    const panelSrc = fs.readFileSync(require.resolve('../src/student/student_panel.ts'), 'utf8');
+    const calls = panelSrc.match(/readStudyFiles\(s, \{[^}]*\}/g) || [];
+    // Solo el tutor (extractos cortos) y Empresa (selección propia) leen distinto.
+    const shallow = calls.filter((c) => !c.includes('...STUDY_READ') && !/maxDepth: 2, maxFiles: 20|pickEmpresaFiles/.test(c));
+    assert(calls.length >= 8, `llamadas encontradas: ${calls.length}`);
+    assert.deepEqual(shallow, [], 'toda lectura del estudio usa STUDY_READ');
+    // Tope duro: una carpeta enorme no se cuenta entera.
+    const huge = { estudio: Array.from({ length: 6000 }, (_, i) => ({ name: `f${i}.md`, path: `estudio/f${i}.md`, isDir: false })) };
+    const capped = await scanStudyFolderStats(async (p) => ({ entries: huge[p] ?? [] }), 'estudio', STUDY_READ);
+    assert.equal(capped.total, 5000, `total con tope: ${capped.total}`);
+    assert.equal(capped.rels.length, 400);
   }
   console.log('student_exam.test.cjs: TODO VERDE');
 })();

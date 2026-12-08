@@ -161,6 +161,30 @@ static bool Geometry(beats::AppWindow &aw, const std::wstring &filename) {
   return !file.fail();
 }
 int main() {
+  // Separador arrastrable del navegador (prueba de usuario, 25-nov): el panel
+  // nunca baja de 320 px CSS ni deja la cabina por debajo de 480; en una
+  // ventana donde no caben los dos mínimos se reparte a la mitad.
+  {
+    using Panel = beats::BrowserPanel;
+    const struct {
+      int width;
+      UINT dpi;
+      double fraction;
+      int expected;
+    } cases[] = {{1600, 96, 0.5, 800},   {1600, 96, 0.15, 320},
+                 {1600, 96, 0.85, 1120}, {1600, 192, 0.3, 640},
+                 {700, 96, 0.8, 350},    {2000, 0, 0.25, 500}};
+    for (const auto &c : cases) {
+      const int got = Panel::PanelWidth(c.width, c.dpi, c.fraction);
+      if (got != c.expected) {
+        std::fprintf(stderr,
+                     "FAIL: PanelWidth(%d, %u, %.2f) = %d, se esperaba %d\n",
+                     c.width, c.dpi, c.fraction, got, c.expected);
+        return 1;
+      }
+    }
+    std::puts("PASS browser splitter widths");
+  }
   const auto fixture = Env(L"BEATS_BROWSER_FIXTURE_DIR"),
              bundle = Env(L"BEATS_WEBUI_DIR");
   const auto app = Env(L"BEATS_BROWSER_APP_URL");

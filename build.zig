@@ -537,6 +537,10 @@ pub fn build(b: *std.Build) void {
         .root_module = test_webview_mod,
         .win32_manifest = b.path("shell/host/devagents.manifest"),
     });
+    // Subsistema Windows: el driver crea ventanas de verdad y las pruebas de
+    // ciclo de vida las cierran con WM_CLOSE (taskkill sin /F); con subsistema
+    // de consola taskkill no tiene ventana a la que enviar el cierre.
+    test_webview_exe.subsystem = .Windows;
     const test_webview_step = b.step("webview-security-driver", "Build the isolated real-WebView CDP driver");
     test_webview_step.dependOn(&b.addInstallArtifact(test_webview_exe, .{}).step);
 
@@ -890,6 +894,8 @@ pub fn build(b: *std.Build) void {
     b.installArtifact(test_bridge_exe);
 
     const run_test_bridge = b.addRunArtifact(test_bridge_exe);
+    run_test_bridge.addArgs(&.{"--core-client-source"});
+    run_test_bridge.addFileArg(b.path("shell/host/core_client.cpp"));
     const test_bridge_step = b.step("test-bridge", "Run C++ bridge IPC unit tests");
     test_bridge_step.dependOn(&run_test_bridge.step);
 
@@ -1272,6 +1278,7 @@ pub fn build(b: *std.Build) void {
         "tests/student_views.test.cjs",
         "tests/student_route.test.cjs",
         "tests/student_panel_ui.test.cjs",
+        "tests/student_i18n.test.cjs",
         "tests/components_state.test.cjs",
         "tests/defaults_r3.test.cjs",
         "tests/prueba_dueno_24nov.test.cjs",
@@ -1597,6 +1604,28 @@ pub fn build(b: *std.Build) void {
     const webui_step = b.step("webui", "Bundle the WebUI surface and install it next to the host");
     webui_step.dependOn(&webui_install.step);
 
+    // ── Bateria E2E de la cabina (C1-C13) ────────────────────────────────
+    // CDP sobre la cabina Debug (BEATS_DEVTOOLS_PORT), datos temporales y
+    // dobles loopback. La instalación de desarrollo aporta el host Debug
+    // de shell-host-only, el motor, la WebUI y los dobles del mismo build.
+    const e2e_cabina_step = b.step("test-e2e-cabina", "Bateria E2E C1-C13 de la cabina de depuracion (CDP + fixtures loopback)");
+    if (optimize == .Debug) {
+        const run_e2e_cabina = b.addSystemCommand(&.{ "node", "tools/e2e_cabina_battery.mjs" });
+        run_e2e_cabina.has_side_effects = true;
+        run_e2e_cabina.step.dependOn(b.getInstallStep());
+        run_e2e_cabina.addFileInput(b.path("tools/e2e_cabina_battery.mjs"));
+        run_e2e_cabina.addFileInput(b.path("tools/cabina_cdp.mjs"));
+        run_e2e_cabina.addFileInput(b.path("tools/e2e_cabina_fixtures.py"));
+        run_e2e_cabina.addFileInput(b.path("tools/codex_app_server_mock.zig"));
+        run_e2e_cabina.addArg("--host");
+        run_e2e_cabina.addArg(b.getInstallPath(.bin, "devagents-host.exe"));
+        run_e2e_cabina.addArg("--out");
+        run_e2e_cabina.addArg(b.pathJoin(&.{ b.install_prefix, "e2e-cabina-out" }));
+        e2e_cabina_step.dependOn(&run_e2e_cabina.step);
+    } else {
+        e2e_cabina_step.dependOn(&b.addFail("test-e2e-cabina necesita -Doptimize=Debug para habilitar BEATS_DEVTOOLS_PORT").step);
+    }
+
     // El paso era OPT-IN y la cabina servia el bundle de hace dias: `zig build`
     // solo recompilaba el host y la UI quedaba congelada en el tiempo. Una
     // cabina que no refleja el source es un espejismo de "funciona". El build
@@ -1728,6 +1757,18 @@ pub fn build(b: *std.Build) void {
         .root_module = acp_mock_mod,
     });
     b.installArtifact(acp_mock_exe);
+
+    // Doble de `codex app-server` (JSON-RPC stdio) para la bateria E2E.
+    const codex_mock_mod = b.createModule(.{
+        .root_source_file = b.path("tools/codex_app_server_mock.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    const codex_mock_exe = b.addExecutable(.{
+        .name = "codex-app-server-mock",
+        .root_module = codex_mock_mod,
+    });
+    b.installArtifact(codex_mock_exe);
     // These tests execute real synthetic helpers, so a plain `build test`
     // must build its own helpers instead of depending on another checkout.
     for ([_]*std.Build.Step.Compile{ acp_mock_exe, cli_worker_mock_exe, mcp_mock_exe, mcp_server_exe, engine_exe }) |fixture| {

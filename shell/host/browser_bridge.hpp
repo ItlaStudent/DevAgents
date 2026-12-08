@@ -129,6 +129,14 @@ inline void RegisterBrowserBridge(Bridge &bridge, BrowserPanel &panel) {
       return Fail(m.id, "browser.cover requiere on booleano");
     return Result(m.id, panel, panel.SetCover(v.object.at("on").number == 1));
   });
+  bridge.RegisterHandler("browser.width", [&panel](const BridgeMessage &m) {
+    preview::Value v;
+    if (!Object(m, v, {"fraction"}) ||
+        !preview::Number(v, "fraction", 0.15, 0.85))
+      return Fail(m.id, "browser.width requiere fraction entre 0.15 y 0.85");
+    return Result(m.id, panel,
+                  panel.SetWidthFraction(v.object.at("fraction").number));
+  });
   bridge.RegisterHandler(
       "browser.blocked.retry", [&panel](const BridgeMessage &m) {
         preview::Value v;

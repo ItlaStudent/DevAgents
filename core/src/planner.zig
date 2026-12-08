@@ -72,16 +72,46 @@ pub const ConversationHistory = struct {
     }
 };
 
-pub fn dupeTruncated(allocator: std.mem.Allocator, text: []const u8, max_bytes: usize) ![]const u8 {
-    if (text.len <= max_bytes) return allocator.dupe(u8, text);
-    // Evita cortar un carácter UTF-8 por la mitad retrocediendo hasta el inicio
-    // de un code point (byte que NO es continuación, es decir, top bits != 10).
+/// Fin seguro para recortar `text` a `max_bytes`: nunca parte un carácter
+/// UTF-8, prefiere cerrar en el último salto de línea o espacio de la
+/// segunda mitad de la ventana y, si el corte caería dentro de un enlace
+/// markdown (`[texto](destino)`) o de una etiqueta `[` sin cerrar, retira el
+/// constructo entero. Devuelve un índice ≤ max_bytes.
+pub fn safeTruncateEnd(text: []const u8, max_bytes: usize) usize {
+    if (text.len <= max_bytes) return text.len;
     var end = max_bytes;
-    while (end > 0) : (end -= 1) {
-        if ((text[end] & 0xc0) != 0x80) break;
-    }
+    while (end > 0 and (text[end] & 0xc0) == 0x80) : (end -= 1) {}
     if (end == 0) end = max_bytes;
-    return allocator.dupe(u8, text[0..end]);
+    const half = end / 2;
+    if (std.mem.lastIndexOfScalar(u8, text[0..end], '\n')) |nl| {
+        if (nl >= half) end = nl;
+    } else if (std.mem.lastIndexOfScalar(u8, text[0..end], ' ')) |sp| {
+        if (sp >= half) end = sp;
+    }
+    while (end > 0) {
+        const kept = text[0..end];
+        const rb = std.mem.lastIndexOfScalar(u8, kept, '[');
+        const re = std.mem.lastIndexOfScalar(u8, kept, ']');
+        if (rb != null and (re == null or rb.? > re.?)) {
+            end = rb.?;
+            continue;
+        }
+        if (std.mem.lastIndexOf(u8, kept, "](")) |p| {
+            const closed = if (std.mem.lastIndexOfScalar(u8, kept, ')')) |cp| cp > p else false;
+            if (!closed) {
+                if (std.mem.lastIndexOfScalar(u8, kept[0..p], '[')) |open| {
+                    end = open;
+                    continue;
+                }
+            }
+        }
+        break;
+    }
+    return end;
+}
+
+pub fn dupeTruncated(allocator: std.mem.Allocator, text: []const u8, max_bytes: usize) ![]const u8 {
+    return allocator.dupe(u8, text[0..safeTruncateEnd(text, max_bytes)]);
 }
 
 /// Pregunta estructurada de clarificación (espejo de `/speckit.clarify`, FR-004).
@@ -900,6 +930,50 @@ test "ConversationHistory truncates turn text to max bytes" {
     try h.push(allocator, long, "short", 8, 2048);
     try std.testing.expectEqual(@as(usize, 2048), h.turns.items[0].user.len);
     try std.testing.expectEqualStrings("short", h.turns.items[0].agent);
+}
+
+test "dupeTruncated closes at a line boundary instead of splitting a link" {
+    const allocator = std.testing.allocator;
+    var buf = std.ArrayList(u8).empty;
+    defer buf.deinit(allocator);
+    try buf.appendNTimes(allocator, 'a', 2000);
+    try buf.appendSlice(allocator, "\n[enlace](https://example.com/");
+    try buf.appendNTimes(allocator, 'b', 500);
+    const kept = try dupeTruncated(allocator, buf.items, 2048);
+    defer allocator.free(kept);
+    try std.testing.expect(kept.len <= 2048);
+    try std.testing.expect(std.mem.indexOf(u8, kept, "[enlace]") == null);
+    try std.testing.expect(std.mem.indexOf(u8, kept, "https://") == null);
+    try std.testing.expect(std.unicode.utf8ValidateSlice(kept));
+}
+
+test "dupeTruncated pulls out whole a link the byte cap would cut in half" {
+    const allocator = std.testing.allocator;
+    var buf = std.ArrayList(u8).empty;
+    defer buf.deinit(allocator);
+    try buf.appendNTimes(allocator, 'a', 1900);
+    try buf.appendSlice(allocator, "[enlace](https://example.com/");
+    try buf.appendNTimes(allocator, 'b', 400);
+    try buf.append(allocator, ')');
+    const kept = try dupeTruncated(allocator, buf.items, 2048);
+    defer allocator.free(kept);
+    try std.testing.expect(kept.len <= 2048);
+    try std.testing.expect(std.mem.indexOf(u8, kept, "[enlace]") == null);
+    try std.testing.expect(std.mem.indexOf(u8, kept, "https://") == null);
+    try std.testing.expect(std.unicode.utf8ValidateSlice(kept));
+}
+
+test "dupeTruncated never ends inside a UTF-8 code point" {
+    const allocator = std.testing.allocator;
+    const text = try allocator.alloc(u8, 2049);
+    defer allocator.free(text);
+    @memset(text[0..2047], 'a');
+    text[2047] = 0xC3;
+    text[2048] = 0xA9;
+    const kept = try dupeTruncated(allocator, text, 2048);
+    defer allocator.free(kept);
+    try std.testing.expectEqual(@as(usize, 2047), kept.len);
+    try std.testing.expect(std.unicode.utf8ValidateSlice(kept));
 }
 
 test "P09: mock planner detects design intent for 'diseña un logo'" {

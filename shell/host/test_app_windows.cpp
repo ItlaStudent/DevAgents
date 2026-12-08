@@ -593,6 +593,26 @@ static void PreviewTests() {
            "E5.23/E5.25 cota bytes antes de encolar petición motor");
   }
   {
+    // D2/H1 (25-nov): core.complete puede tardar ~280 s; debe ir a su propio
+    // carril antes que al lento, o una llamada larga al modelo deja sin
+    // respuesta a todo lo demás que sale a la red (health, MCP, git, ledger).
+    std::ifstream mainSource(SourcePath("shell/host/main.cpp"));
+    std::ostringstream mainContents;
+    mainContents << mainSource.rdbuf();
+    const std::string src = CompactSource(mainContents.str());
+    const size_t pred = src.find(CompactSource("msgKind == \"core.complete\""));
+    const size_t pushC =
+        src.find(CompactSource("completeQueue.push_back({rawJson"));
+    const size_t pushS =
+        src.find(CompactSource("slowQueue.push_back({rawJson"));
+    const size_t worker =
+        src.find(CompactSource("runLane(completeQueue, completeCv"));
+    Expect(mainSource.is_open() && pred != std::string::npos &&
+               pushC != std::string::npos && pushS != std::string::npos &&
+               worker != std::string::npos && pred < pushC && pushC < pushS,
+           "D2/H1 core.complete va a carril propio antes que al lento");
+  }
+  {
     const auto r = beats::ParseOpenWindow(
         "{\"vista\":\"preview\",\"order_id\":23,\"path\":\"page/index.html\"}");
     Expect(r.valid && r.vista == "preview" && r.orderId == 23,

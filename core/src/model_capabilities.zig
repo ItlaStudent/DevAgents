@@ -7,7 +7,7 @@ const non_chat_patterns = [_][]const u8{
     "veo-",             "-veo",          "music",        "-ocr",   "dall-e",  "flux",
     "stable-diffusion", "sdxl",          "image",        "video",  "-audio",  "audio-",
     "robotics",         "deep-research", "computer-use", "-aqa",   "/aqa",    "bge-",
-    "studiovoice",
+    "studiovoice",      "all-minilm",
 };
 
 // Capability labels are complete tokens, not incidental substrings of a chat
@@ -80,4 +80,9 @@ pub fn fromMetadata(name: []const u8, value: std.json.Value) ?bool {
         return false;
     }
     return null;
+}
+
+test "G4i local embedding families cannot plan" {
+    for ([_][]const u8{ "all-minilm:latest", "nomic-embed-text", "some-embed-v2" }) |name| try std.testing.expect(nonChat(name));
+    try std.testing.expect(!nonChat("smollm2:135m"));
 }

@@ -21,6 +21,7 @@ browser.stop
 browser.tab.close
 browser.tab.new
 browser.tab.select
+browser.width
 cdp.dump
 checkpoint.create
 checkpoint.restore
@@ -78,6 +79,7 @@ core.issues.read
 core.keys.add
 core.keys.list
 core.keys.remove
+core.keys.setBilling
 core.keys.setMeta
 core.ledger
 core.mcp.authToken
@@ -304,6 +306,7 @@ export const kindComparisonAllowlist = {
   'main.cpp|core.budget.set': 'routing only: broadcasts engine.changed after the registered handler ran, no side effect on the request',
   'main.cpp|core.theme.set': 'routing only: broadcast trigger, there is no handler and the request is not acted upon',
   'main.cpp|core.update.state': 'routing only (T5): after the registered core.update.* handler ran in the slow/discovery lane, every kind but the read-only state broadcasts update.changed; no side effect on the request',
+  'main.cpp|core.complete': 'routing only (D2/H1): sends the message to its own complete lane, whose worker calls Bridge::HandleMessage; the registered handler still runs and no side effect happens before it',
 };
 export function kindComparisons(source) {
   const clean = stripComments(source);

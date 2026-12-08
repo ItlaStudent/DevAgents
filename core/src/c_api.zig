@@ -441,6 +441,7 @@ const AutoVerifyProbeFn = *const fn (
 
 const CoreState = struct {
     browser_registry: browser_service.Registry = .{},
+    http_connections: @import("remote_server.zig").ConnectionGroup = .{},
     browser_workspace_mutex: sync.Mutex = .init(),
     webhook_dispatcher: ?*webhooks.Dispatcher = null,
     arena: std.heap.ArenaAllocator,
@@ -487,6 +488,8 @@ const CoreState = struct {
     // Async plan state (F7-ASYNC-PLAN): evita bloqueo de UI durante LLM calls de planificación.
     plan_mutex: sync.Mutex,
     plan_thread: ?std.Thread,
+    plan_closing: std.atomic.Value(bool) = .init(false),
+    plan_thread_exited: std.atomic.Value(bool) = .init(false),
     plan_done: bool,
     plan_ok: bool,
     plan_order_id: i64,
@@ -598,6 +601,24 @@ const CoreState = struct {
     direct_roots_mutex: sync.Mutex = .init(),
     direct_roots: std.AutoHashMapUnmanaged(i64, []u8) = .empty,
     external_detection_thread: ?std.Thread = null,
+    /// true mientras `externalDetectionThread` detecta: evita segundas
+    /// detecciones simultáneas y permite a las lecturas saber que hay una en
+    /// curso sin esperarla.
+    external_detect_running: std.atomic.Value(bool) = .init(false),
+    /// Refrescos explícitos en curso, bajo external_mutex.
+    external_refresh_count: usize = 0,
+    /// G5-13: mutex dedicado al handle, al cierre y a la generación del
+    /// detector. NO es external_mutex: el hilo lo necesita para publicar en
+    /// catalog.db y deinit no puede sostenerlo mientras joinea.
+    external_detect_mutex: sync.Mutex = .init(),
+    /// G5-13: al empezar deinit se cierra la creación de detectores; un hilo
+    /// que arrancara después usaría CoreState y catalog.db ya liberados.
+    external_detect_closed: bool = false,
+    /// G5-14: generación del escaneo vigente. Cada detección nueva la
+    /// incrementa; publicar exige seguir siendo la actual, así un escaneo
+    /// viejo no resucita el catálogo después de un refresh o de invalidar
+    /// las rutas.
+    external_detect_gen: std.atomic.Value(u64) = .init(0),
     external_run_fn: ?external_agents.RunFn = null,
     /// Seam de prueba: sustituye el despacho real de cada hija en el
     /// reintento de auditoría de una vuelta que delegó (retryDelegatedAudits).
@@ -627,6 +648,7 @@ const CoreState = struct {
     /// runtime_path; en ":memory:" no se lanza (BD independiente = no veria
     /// nada). Se joinea en deinit.
     ship_poll_thread: ?std.Thread,
+    ship_poll_finished: std.atomic.Value(bool) = .init(false),
     ship_poll_stop: std.atomic.Value(bool),
     /// B3: runner gh/git inyectable para el ship flow. Produccion: null =
     /// runCmdCaptureWin32 real. SOLO tests lo fijan (mismo patron que
@@ -656,31 +678,69 @@ const CoreState = struct {
     test_llm_fn: ?worker_backend.NativeWorker.LlmFn = null,
     test_llm_ctx: ?*anyopaque = null,
 
+    fn planCancelSlot(self: *CoreState) live_planner.PlanCancelSlot {
+        return .{ .mutex = &self.plan_mutex, .slot = &self.plan_cancel_token, .closing = &self.plan_closing };
+    }
+
+    fn requestShutdown(self: *CoreState) void {
+        self.plan_closing.store(true, .release);
+
+        self.external_detect_mutex.lock();
+        self.external_detect_closed = true;
+        self.external_detect_mutex.unlock();
+
+        self.ship_poll_stop.store(true, .release);
+        if (self.webhook_dispatcher) |dispatcher| dispatcher.stop.store(true, .release);
+        self.dispatch_registry.requestShutdown();
+        self.browser_registry.requestShutdown();
+        self.http_connections.requestDrain();
+    }
+
+    fn reapPlanThreadLocked(self: *CoreState) bool {
+        if (self.plan_thread) |thread| {
+            if (!@import("platform.zig").threadExited(thread, self.plan_thread_exited.load(.acquire))) return false;
+            thread.join();
+            self.plan_thread = null;
+        }
+        return true;
+    }
+
+    fn shutdownDrained(self: *CoreState) bool {
+        {
+            // A concurrent order can hold this lock during a SQLite write.
+            if (!self.plan_mutex.tryLock()) return false;
+            defer self.plan_mutex.unlock();
+            self.plan_cancel_requested = true;
+            if (self.plan_cancel_token) |token| token.cancel();
+            if (!self.reapPlanThreadLocked()) return false;
+        }
+        if (!self.dispatch_registry.shutdownDrained()) return false;
+        if (!self.http_connections.drained()) return false;
+        if (!self.browser_registry.shutdownDrained()) return false;
+        if (self.external_detection_thread) |thread| {
+            if (!@import("platform.zig").threadExited(thread, !self.external_detect_running.load(.acquire))) return false;
+            thread.join();
+            self.external_detection_thread = null;
+        }
+        if (self.webhook_dispatcher) |dispatcher| {
+            if (!dispatcher.shutdownDrained()) return false;
+        }
+        if (self.ship_poll_thread) |thread| {
+            if (!@import("platform.zig").threadExited(thread, self.ship_poll_finished.load(.acquire))) return false;
+            thread.join();
+            self.ship_poll_thread = null;
+        }
+        return true;
+    }
+
     fn deinit(self: *CoreState) void {
-        if (self.external_detection_thread) |thread| thread.join();
         if (self.webhook_dispatcher) |dispatcher| dispatcher.deinit();
-        // C3-REGISTRY: marca closing (nuevos da_order_dispatch_async se rechazan),
-        // joinea TODOS los hilos en vuelo (uno o varios — nunca detach, ver
-        // C3-DECISIONS-MULTISESSION-2026-07-12.md punto 3) y libera cada
-        // contexto exactamente una vez.
-        self.browser_registry.cancelAll();
         self.dispatch_registry.deinit();
-        self.browser_registry.deinit(self.arena.child_allocator);
+        self.browser_registry.deinit();
         {
             var it = self.direct_roots.valueIterator();
             while (it.next()) |root| self.arena.child_allocator.free(root.*);
             self.direct_roots.deinit(self.arena.child_allocator);
-        }
-        // Phase 1: evitar use-after-free si el IDE se cierra con planificación activa.
-        if (self.plan_thread) |t| {
-            self.plan_mutex.lock();
-            const done = self.plan_done;
-            self.plan_mutex.unlock();
-            if (!done) {
-                // El hilo puede estar bloqueado en I/O; join() espera a que termine.
-            }
-            t.join();
-            self.plan_thread = null;
         }
         for (self.orders.items) |r| {
             r.deinit(self.arena.child_allocator);
@@ -709,14 +769,6 @@ const CoreState = struct {
         for (self.audit_queue.items) |e| e.deinit(self.arena.child_allocator);
         self.audit_queue.deinit(self.arena.child_allocator);
         self.escalated_usage_ids.deinit(self.arena.child_allocator);
-        // B3: el poller de PRs usa su propia Connection — parar y joinear
-        // antes de cerrar nada para no soltarle runtime.db debajo.
-        self.ship_poll_stop.store(true, .release);
-        if (self.ship_poll_thread) |t| {
-            t.join();
-            self.ship_poll_thread = null;
-        }
-        // E5.26: the poller borrows the catalog for configured forge hosts.
         self.catalog.deinit();
         self.ledger.close();
         self.db_conn.close();
@@ -3052,22 +3104,6 @@ pub export fn da_core_init(out_handle: *?*anyopaque, db_path: [*:0]const u8) cal
     // MCP-AUTH: asegurar el token del servidor MCP — el archivo `mcp_token` junto
     // a runtime.db es la credencial que el usuario copia a clientes externos.
     state.mcp_token = ensureMcpToken(aa, runtime_path);
-    // B3/B4: poller de GitHub en hilo de fondo — non-blocking para la
-    // conversacion (intervalo adaptativo del propio poller). En ":memory:" no
-    // se lanza: su Connection nueva veria una BD vacia independiente.
-    if (!std.mem.eql(u8, runtime_path, ":memory:")) {
-        state.ship_poll_stop.store(false, .release);
-        state.ship_poll_thread = std.Thread.spawn(.{}, shipPollThreadFn, .{state}) catch null;
-    }
-    // Detection runs in background to preserve native cold startup.
-    // QA-B H11: el servidor MCP no la lanza (`startup_external_detection`).
-    if (!builtin.is_test and startup_external_detection and !std.mem.eql(u8, runtime_path, ":memory:")) {
-        state.external_detection_thread = std.Thread.spawn(.{}, externalDetectionThread, .{state}) catch |e| blk: {
-            std.debug.print("external CLI discovery thread failed: {s}; retry agents_external_refresh\n", .{@errorName(e)});
-            break :blk null;
-        };
-    }
-    out_handle.* = state;
     if (!std.mem.eql(u8, runtime_path, ":memory:")) {
         const s = conn.prepare("SELECT 1 FROM webhooks WHERE direction='out' AND active=1 LIMIT 1") catch {
             state.deinit();
@@ -3084,6 +3120,38 @@ pub export fn da_core_init(out_handle: *?*anyopaque, db_path: [*:0]const u8) cal
             };
         }
     }
+    state.browser_registry.connections = &state.http_connections;
+    // B3/B4: poller de GitHub en hilo de fondo — non-blocking para la
+    // conversacion (intervalo adaptativo del propio poller). En ":memory:" no
+    // se lanza: su Connection nueva veria una BD vacia independiente.
+    if (!std.mem.eql(u8, runtime_path, ":memory:")) {
+        state.ship_poll_stop.store(false, .release);
+        state.ship_poll_thread = std.Thread.spawn(.{}, shipPollThreadFn, .{state}) catch null;
+    }
+    // Detection runs in background to preserve native cold startup.
+    // QA-B H11: el servidor MCP no la lanza (`startup_external_detection`).
+    if (!builtin.is_test and startup_external_detection and !std.mem.eql(u8, runtime_path, ":memory:")) {
+        state.external_detect_running.store(true, .release);
+        const dctx = state.arena.child_allocator.create(ExternalDetectCtx) catch null;
+        if (dctx) |ctx| {
+            ctx.* = .{
+                .st = state,
+                .gen = state.external_detect_gen.fetchAdd(1, .acq_rel) + 1,
+                .prev = null,
+            };
+            state.external_detection_thread = std.Thread.spawn(.{}, externalDetectionThread, .{ctx}) catch |e| blk: {
+                state.arena.child_allocator.destroy(ctx);
+                state.external_detect_running.store(false, .release);
+                state.external_detection_thread = null;
+                std.debug.print("external CLI discovery thread failed: {s}; retry agents_external_refresh\n", .{@errorName(e)});
+                break :blk null;
+            };
+        } else {
+            state.external_detect_running.store(false, .release);
+            std.debug.print("external CLI discovery context failed\n", .{});
+        }
+    }
+    out_handle.* = state;
     // T7 (e): reglas del proyecto abierto (o las de DevAgents).
 
     return @intFromEnum(ok());
@@ -3094,6 +3162,7 @@ pub export fn da_core_init(out_handle: *?*anyopaque, db_path: [*:0]const u8) cal
 /// (5s con PRs activas, 30s en reposo) y la espera es interrumpible para que
 /// deinit no se quede colgado hasta 30s detras de un sueño.
 fn shipPollThreadFn(st: *CoreState) void {
+    defer st.ship_poll_finished.store(true, .release);
     var conn = db.Connection.open(std.heap.page_allocator, st.runtime_path) catch return;
     defer conn.close();
     var poller = github_poller.GitHubPoller.init(std.heap.page_allocator, conn, null);
@@ -3274,11 +3343,46 @@ fn ensureInventory(st: *CoreState) struct { dbk: tool_discovery.DiscoveryBackend
     return .{ .dbk = dbk, .inv = inv_ptr };
 }
 
-pub export fn da_core_shutdown(handle: ?*anyopaque) callconv(.c) c_int {
-    if (handle == null) return @intFromEnum(err(.invalid_arg, "da_core_shutdown: null handle"));
+pub fn coreConnections(handle: *anyopaque) *@import("remote_server.zig").ConnectionGroup {
     const state: *CoreState = @ptrCast(@alignCast(handle));
-    state.deinit();
-    return @intFromEnum(ok());
+    return &state.http_connections;
+}
+
+pub export fn da_core_shutdown(handle: ?*anyopaque) callconv(.c) c_int {
+    return shutdownCore(handle, true);
+}
+
+/// A host that is about to exit may still have callers using this state.
+/// Drain the engine, leaving the state owned by the process until exit.
+pub export fn da_core_shutdown_for_exit_v1(handle: ?*anyopaque) callconv(.c) c_int {
+    return shutdownCore(handle, false);
+}
+
+fn shutdownCore(handle: ?*anyopaque, release_state: bool) c_int {
+    const state: *CoreState = @ptrCast(@alignCast(handle orelse
+        return @intFromEnum(err(.invalid_arg, "da_core_shutdown: null handle"))));
+    const deadline = GetTickCount64() +| 2_000;
+    state.requestShutdown();
+    while (GetTickCount64() < deadline) {
+        if (state.shutdownDrained()) {
+            if (GetTickCount64() >= deadline) break;
+            if (release_state) state.deinit();
+            return @intFromEnum(ok());
+        }
+        Sleep(5);
+    }
+    return @intFromEnum(err(.internal, "da_core_shutdown: workers or HTTP listeners are still active; keep the DLL loaded"));
+}
+
+test "G4f exit shutdown leaves the state valid for an outstanding host caller" {
+    var handle: ?*anyopaque = null;
+    try std.testing.expectEqual(@as(c_int, 0), da_core_init(&handle, ":memory:"));
+    try std.testing.expectEqual(@as(c_int, 0), da_core_shutdown_for_exit_v1(handle));
+    const state: *CoreState = @ptrCast(@alignCast(handle.?));
+    try std.testing.expect(state.plan_closing.load(.acquire));
+    const stmt = try state.db_conn.prepare("SELECT 1");
+    state.db_conn.finalize(stmt);
+    try std.testing.expectEqual(@as(c_int, 0), da_core_shutdown(handle));
 }
 
 pub export fn da_order_submit(handle: ?*anyopaque, order_text: [*:0]const u8, project_id: [*:0]const u8, conversation_id: ?[*:0]const u8, out_order: *?*anyopaque) callconv(.c) c_int {
@@ -3313,13 +3417,13 @@ fn submitSync(handle: ?*anyopaque, order_text: [*:0]const u8, project_id: [*:0]c
     llm_planner.forced_model = forced_selection.model;
     llm_planner.deterministic = st.plan_deterministic;
     llm_planner.event_conn = st.db_conn;
-    llm_planner.cancel_slot = .{ .mutex = &st.plan_mutex, .slot = &st.plan_cancel_token };
+    llm_planner.cancel_slot = st.planCancelSlot();
     // event_order_id = 0: tryLlmPlan will query SELECT MAX(id) FROM orders,
     // which returns the order just inserted by processOrder.insertOrder.
     llm_planner.event_order_id = 0;
     var sub_planning = direct_mode.SubscriptionPlanning.init(aa);
     defer sub_planning.deinit();
-    wireSubscriptionPlanning(st, &sub_planning, &llm_planner, 0);
+    wireSubscriptionPlanning(st, &sub_planning, &llm_planner, 0, false);
     // E5.13 (D-C3): mapa del repositorio en el prompt del planner (~2k
     // tokens), sembrado por el texto de la orden. La caché por
     // (raíz, HEAD, config) abarata el build de los workers al despachar;
@@ -3470,11 +3574,11 @@ pub export fn da_order_answer(handle: ?*anyopaque, order: ?*anyopaque, answers_j
     llm_planner.deterministic = st.plan_deterministic;
     llm_planner.event_conn = st.db_conn;
     llm_planner.event_order_id = rec.db_id orelse rec.id;
-    llm_planner.cancel_slot = .{ .mutex = &st.plan_mutex, .slot = &st.plan_cancel_token };
+    llm_planner.cancel_slot = st.planCancelSlot();
     llm_planner.clarify_rounds_used = @intCast(@max(0, rec.clarify_rounds));
     var sub_planning = direct_mode.SubscriptionPlanning.init(aa);
     defer sub_planning.deinit();
-    wireSubscriptionPlanning(st, &sub_planning, &llm_planner, rec.db_id orelse rec.id);
+    wireSubscriptionPlanning(st, &sub_planning, &llm_planner, rec.db_id orelse rec.id, false);
     // E5.13 (D-C3): mismo mapa que en el submit — en re-plan la orden ya
     // existe y el evento lleva su id real.
     {
@@ -3628,7 +3732,8 @@ pub export fn da_order_replan_async(handle: ?*anyopaque, order: ?*anyopaque, cha
     const rec = findOrder(st, id) orelse return @intFromEnum(err(.not_found, "replan: order not found"));
     st.plan_mutex.lock();
     defer st.plan_mutex.unlock();
-    if (!st.plan_done or (rec.status != .planned and rec.status != .clarifying)) return @intFromEnum(err(.invalid_state, "replan: order must await plan approval or clarification"));
+    if (st.plan_closing.load(.acquire)) return @intFromEnum(err(.invalid_state, "core is shutting down"));
+    if (!st.plan_done or !st.reapPlanThreadLocked() or (rec.status != .planned and rec.status != .clarifying)) return @intFromEnum(err(.invalid_state, "replan: order must await plan approval or clarification"));
     const previous_plan = rec.plan_json orelse if (rec.outcome) |outcome| outcome.plan.understanding else "";
     if (rec.text.len + request.len + previous_plan.len > 128 * 1024) return @intFromEnum(err(.invalid_arg, "replan: accumulated context too large"));
     const answers_copy = blk: {
@@ -3683,8 +3788,7 @@ pub export fn da_order_replan_async(handle: ?*anyopaque, order: ?*anyopaque, cha
     st.plan_cancel_requested = false;
     st.plan_cancel_token = null;
     ctx.* = .{ .st = st, .order_id = id, .answers_json = answers_copy, .previous_plan_json = previous_copy, .replan_changes = changes_copy };
-    // Un hilo terminado anterior se recoge antes de reemplazar su handle.
-    if (st.plan_thread) |thread| thread.join();
+    st.plan_thread_exited.store(false, .release);
     st.plan_thread = std.Thread.spawn(.{}, planAnswerThreadFn, .{ctx}) catch {
         st.plan_done = true;
         rec.status = .failed;
@@ -3700,12 +3804,12 @@ pub export fn da_order_replan_async(handle: ?*anyopaque, order: ?*anyopaque, cha
 /// Automático en Directo: mismo catálogo de agentes (carga perezosa), misma
 /// cuenta elegida y rotación, mismos seams de prueba. Una orden que llega por
 /// MCP no la lanza (sigue la vía de siempre).
-fn wireSubscriptionPlanning(st: *CoreState, sub: *direct_mode.SubscriptionPlanning, lp: *live_planner.LlmPlanner, order_id: i64) void {
+fn wireSubscriptionPlanning(st: *CoreState, sub: *direct_mode.SubscriptionPlanning, lp: *live_planner.LlmPlanner, order_id: i64, cancelable: bool) void {
     sub.external.catalog_conn = st.catalog.db;
     sub.external.event_conn = st.db_conn;
     sub.external.run_fn = st.external_run_fn;
     sub.external.run_ctx = st.external_run_ctx;
-    sub.external.load_fn = directCatalogLoad;
+    sub.external.load_fn = if (cancelable) planningCatalogLoad else directCatalogLoad;
     sub.external.load_ctx = @ptrCast(st);
     sub.event_order_id = order_id;
     if (st.mcp_surface) sub.origin = .mcp;
@@ -3714,6 +3818,7 @@ fn wireSubscriptionPlanning(st: *CoreState, sub: *direct_mode.SubscriptionPlanni
 
 fn planThreadFn(ctx: *PlanContext) void {
     const st = ctx.st;
+    defer st.plan_thread_exited.store(true, .release);
     const order_id = ctx.order_id;
     const aa = st.arena.child_allocator;
     defer aa.destroy(ctx);
@@ -3758,10 +3863,10 @@ fn planThreadFn(ctx: *PlanContext) void {
     llm_planner.forced_model = forced_selection.model;
     llm_planner.deterministic = st.plan_deterministic;
     llm_planner.event_conn = st.db_conn;
-    llm_planner.cancel_slot = .{ .mutex = &st.plan_mutex, .slot = &st.plan_cancel_token };
+    llm_planner.cancel_slot = st.planCancelSlot();
     var sub_planning = direct_mode.SubscriptionPlanning.init(aa);
     defer sub_planning.deinit();
-    wireSubscriptionPlanning(st, &sub_planning, &llm_planner, rec.?.db_id orelse order_id);
+    wireSubscriptionPlanning(st, &sub_planning, &llm_planner, rec.?.db_id orelse order_id, true);
     // en Directo la orden no se planifica; el modelo elegido
     // responde y trabaja con las herramientas gobernadas y la política de
     // permisos viva. El resto del hilo (persistencia, historial, mensajes)
@@ -3796,7 +3901,7 @@ fn planThreadFn(ctx: *PlanContext) void {
     direct_planner.forced_provider = forced_selection.exec_provider orelse forced_selection.provider;
     direct_planner.forced_model = forced_selection.exec_model orelse forced_selection.model;
     direct_planner.event_order_id = rec.?.db_id orelse order_id;
-    direct_planner.cancel_slot = .{ .mutex = &st.plan_mutex, .slot = &st.plan_cancel_token };
+    direct_planner.cancel_slot = st.planCancelSlot();
     if (direct_perms) |snap| direct_planner.permission_config = snap.permissionConfig();
     if (st.mcp_surface) direct_planner.origin = .mcp;
     // 10-nov: navegador integrado también en Directo (mismo registro que el
@@ -3833,9 +3938,10 @@ fn planThreadFn(ctx: *PlanContext) void {
     var direct_external_cat: ?[]u8 = null;
     defer if (direct_external_cat) |cat| aa.free(cat);
     if (direct_agent) {
-        st.external_mutex.lock();
-        direct_external_cat = if (builtin.is_test and st.external_capture_fn == null) null else externalCatalog(st, aa, false) catch null;
-        st.external_mutex.unlock();
+        direct_external_cat = if (builtin.is_test and st.external_capture_fn == null) null else dispatchExternalCatalog(st, aa, .{ .plan = st }) catch |e| blk: {
+            std.debug.print("external CLI catalog unavailable for direct dispatch: {s}\n", .{@errorName(e)});
+            break :blk null;
+        };
         direct_planner.external = .{
             .catalog_json = direct_external_cat,
             .catalog_conn = st.catalog.db,
@@ -3851,7 +3957,7 @@ fn planThreadFn(ctx: *PlanContext) void {
             .event_conn = st.db_conn,
             .run_fn = st.external_run_fn,
             .run_ctx = st.external_run_ctx,
-            .load_fn = directCatalogLoad,
+            .load_fn = planningCatalogLoad,
             .load_ctx = @ptrCast(st),
         };
     }
@@ -3978,6 +4084,7 @@ const AnswerContext = struct {
 
 fn planAnswerThreadFn(ctx: *AnswerContext) void {
     const st = ctx.st;
+    defer st.plan_thread_exited.store(true, .release);
     const order_id = ctx.order_id;
     const answers_json = ctx.answers_json;
     const aa = st.arena.child_allocator;
@@ -4052,11 +4159,11 @@ fn planAnswerThreadFn(ctx: *AnswerContext) void {
     // (clarifying→planned): los eventos deben atribuirse a la fila real, no al
     // id interno del handle.
     llm_planner.event_order_id = rec.?.db_id orelse order_id;
-    llm_planner.cancel_slot = .{ .mutex = &st.plan_mutex, .slot = &st.plan_cancel_token };
+    llm_planner.cancel_slot = st.planCancelSlot();
     llm_planner.clarify_rounds_used = @intCast(@max(0, rec.?.clarify_rounds));
     var sub_planning = direct_mode.SubscriptionPlanning.init(aa);
     defer sub_planning.deinit();
-    wireSubscriptionPlanning(st, &sub_planning, &llm_planner, rec.?.db_id orelse order_id);
+    wireSubscriptionPlanning(st, &sub_planning, &llm_planner, rec.?.db_id orelse order_id, true);
     const backend = llm_planner.backend();
     const memory = st.memory.backend();
 
@@ -4206,8 +4313,9 @@ fn submitAsyncWithIssue(handle: ?*anyopaque, order_text: [*:0]const u8, project_
 
     st.plan_mutex.lock();
     defer st.plan_mutex.unlock();
+    if (st.plan_closing.load(.acquire)) return @intFromEnum(err(.invalid_state, "core is shutting down"));
 
-    if (!st.plan_done) return @intFromEnum(err(.invalid_state, "da_order_submit_async: plan already in progress"));
+    if (!st.plan_done or !st.reapPlanThreadLocked()) return @intFromEnum(err(.invalid_state, "da_order_submit_async: plan already in progress"));
 
     // la fila se reserva AQUÍ y su rowid es el id que se devuelve. Antes
     // era `last_order_id + 1`, un contador por proceso: con host y MCP a la vez
@@ -4300,6 +4408,7 @@ fn submitAsyncWithIssue(handle: ?*anyopaque, order_text: [*:0]const u8, project_
     };
     ctx.* = .{ .st = st, .order_id = order_id };
 
+    st.plan_thread_exited.store(false, .release);
     st.plan_thread = std.Thread.spawn(.{}, planThreadFn, .{ctx}) catch {
         st.plan_done = true;
         aa.destroy(ctx);
@@ -4335,8 +4444,9 @@ pub export fn da_order_answer_async(handle: ?*anyopaque, order: ?*anyopaque, ans
 
     st.plan_mutex.lock();
     defer st.plan_mutex.unlock();
+    if (st.plan_closing.load(.acquire)) return @intFromEnum(err(.invalid_state, "core is shutting down"));
 
-    if (!st.plan_done) return @intFromEnum(err(.invalid_state, "da_order_answer_async: plan already in progress"));
+    if (!st.plan_done or !st.reapPlanThreadLocked()) return @intFromEnum(err(.invalid_state, "da_order_answer_async: plan already in progress"));
 
     const answers_copy = aa.dupe(u8, json_str) catch return @intFromEnum(err(.oom, "da_order_answer_async: OOM duplicating answers"));
 
@@ -4354,6 +4464,7 @@ pub export fn da_order_answer_async(handle: ?*anyopaque, order: ?*anyopaque, ans
     };
     ctx.* = .{ .st = st, .order_id = order_id, .answers_json = answers_copy };
 
+    st.plan_thread_exited.store(false, .release);
     st.plan_thread = std.Thread.spawn(.{}, planAnswerThreadFn, .{ctx}) catch {
         st.plan_done = true;
         aa.free(answers_copy);
@@ -4373,14 +4484,9 @@ pub export fn da_order_plan_poll(handle: ?*anyopaque, out_done: *c_int, out_ok: 
     st.plan_mutex.lock();
     defer st.plan_mutex.unlock();
 
-    out_done.* = if (st.plan_done) 1 else 0;
-    out_ok.* = if (st.plan_done and st.plan_ok) 1 else 0;
-
-    if (st.plan_done and st.plan_thread != null) {
-        const t = st.plan_thread.?;
-        st.plan_thread = null;
-        t.join();
-    }
+    const done = st.plan_done and st.reapPlanThreadLocked();
+    out_done.* = @intFromBool(done);
+    out_ok.* = @intFromBool(done and st.plan_ok);
     return @intFromEnum(ok());
 }
 
@@ -4404,12 +4510,8 @@ fn setModelPin(st: *CoreState, slot_p: *?[:0]const u8, slot_m: *?[:0]const u8, p
     }
 
     if (!builtin.is_test and external_agents.isAgentProvider(prov.?)) {
-        st.external_mutex.lock();
-        const catalog = externalCatalog(st, aa, false) catch {
-            st.external_mutex.unlock();
+        const catalog = dispatchExternalCatalog(st, aa, null) catch
             return @intFromEnum(err(.internal, "external CLI catalog unavailable"));
-        };
-        st.external_mutex.unlock();
         defer aa.free(catalog);
         const pin = external_registry.resolvePin(aa, st.catalog.db, catalog, prov.?, mod.?) catch
             return @intFromEnum(err(.invalid_arg, "modelo externo no disponible; la facturación API está bloqueada"));
@@ -4683,7 +4785,7 @@ pub export fn da_external_agents_json(handle: ?*anyopaque, out_json: ?*?[*:0]con
     const aa = st.arena.child_allocator;
     st.external_mutex.lock();
     defer st.external_mutex.unlock();
-    const body = externalCatalog(st, aa, false) catch
+    const body = externalCatalog(st, aa, true) catch
         return @intFromEnum(err(.internal, "da_external_agents_json: detección o caché falló"));
     defer aa.free(body);
     out.* = ownedCStr(body) orelse return @intFromEnum(err(.oom, "OOM"));
@@ -4703,7 +4805,7 @@ pub export fn da_doctor_json(handle: ?*anyopaque, out_json: ?*?[*:0]const u8) ca
         if (builtin.is_test and st.external_capture_fn == null) break :blk null;
         st.external_mutex.lock();
         defer st.external_mutex.unlock();
-        break :blk externalCatalog(st, aa, false) catch null;
+        break :blk externalCatalog(st, aa, true) catch null;
     };
     defer if (agents_json) |j| aa.free(j);
     var saved_keys: usize = 0;
@@ -4714,13 +4816,14 @@ pub export fn da_doctor_json(handle: ?*anyopaque, out_json: ?*?[*:0]const u8) ca
     const in_memory = std.mem.eql(u8, st.runtime_path, ":memory:");
     const data_dir: ?[]const u8 = if (in_memory) null else std.fs.path.dirname(st.runtime_path);
     var ws_buf: [4096]u8 = undefined;
-    const ws = workspace.effectiveRoot(&ws_buf);
+    const ws = workspace.projectOrEffectiveRoot(&ws_buf);
     var report = doctor.run(aa, .{
         .data_dir = data_dir,
         .data_dir_error = if (in_memory) "base en memoria (sesión de prueba)" else null,
         .workspace = if (ws.len > 0) ws else null,
         .agents_json = agents_json,
         .saved_keys = saved_keys,
+        .inherit_context = @import("external_context.zig").load(st.catalog.db) catch null,
         .probes = if (builtin.is_test) doctor_test_probes orelse doctor.realProbes() else doctor.realProbes(),
     }) catch return @intFromEnum(err(.oom, "da_doctor_json: OOM"));
     defer report.deinit();
@@ -5248,35 +5351,199 @@ test "T5 update: pending_apply no da ruta con una orden en curso del motor" {
 /// el MCP necesite del catálogo lo carga perezoso (`externalCatalog`, caché).
 pub var startup_external_detection: bool = true;
 
-fn externalDetectionThread(st: *CoreState) void {
-    st.external_mutex.lock();
-    defer st.external_mutex.unlock();
-    const body = externalCatalog(st, st.arena.child_allocator, true) catch |e| {
+const ExternalDetectCtx = struct {
+    st: *CoreState,
+    /// Generación con la que se lanzó este escaneo (G5-14).
+    gen: u64,
+    /// Handle del detector anterior: se joinea DENTRO del hilo nuevo, fuera
+    /// de external_mutex — si se joinare aquí y aquel estuviera esperando el
+    /// candado para publicar, ambos esperarían para siempre (G5-13).
+    prev: ?std.Thread,
+};
+
+/// G5-14: publica el catálogo crudo solo si su generación sigue vigente.
+/// Llamar con external_mutex tomado; devuelve false si quedó obsoleto.
+fn storeDetectionIfCurrent(st: *CoreState, gen: u64, raw: []const u8) bool {
+    if (st.external_detect_gen.load(.acquire) != gen) return false;
+    external_registry.store(st.catalog.db, raw, health.nowSeconds(st.catalog.db)) catch return false;
+    return true;
+}
+
+fn externalDetectionThread(ctx: *ExternalDetectCtx) void {
+    const st = ctx.st;
+    const aa = st.arena.child_allocator;
+    defer st.external_detect_running.store(false, .release);
+    defer aa.destroy(ctx);
+    if (ctx.prev) |t| t.join();
+    // La detección lanza cada CLI instalada (~13 s medidos): corre SIN el
+    // candado de agentes externos, igual que `da_external_agents_refresh`.
+    // Solo la lectura de rutas y el guardado lo toman, para no bloquear al
+    // resto de llamadas de la cabina durante la enumeración.
+    const agent_paths = blk: {
+        st.external_mutex.lock();
+        defer st.external_mutex.unlock();
+        break :blk external_registry.readSetting(aa, st.catalog.db, "external_agent_paths") catch |e| {
+            std.debug.print("external CLI discovery failed: {s}; retry agents_external_refresh\n", .{@errorName(e)});
+            return;
+        };
+    };
+    defer aa.free(agent_paths);
+    const raw = external_registry.detectBody(aa, agent_paths, st.external_capture_fn, st.external_resolve_fn) catch |e| {
         std.debug.print("external CLI discovery failed: {s}; retry agents_external_refresh\n", .{@errorName(e)});
         return;
     };
-    st.arena.child_allocator.free(body);
+    defer aa.free(raw);
+    st.external_mutex.lock();
+    defer st.external_mutex.unlock();
+    // G5-14: si un refresh o un cambio de rutas llegó mientras detectábamos,
+    // esta generación ya no es la vigente y el resultado se descarta.
+    if (!storeDetectionIfCurrent(st, ctx.gen, raw)) {
+        if (st.external_detect_gen.load(.acquire) != ctx.gen)
+            std.debug.print("external CLI discovery stale generation discarded; retry agents_external_refresh\n", .{})
+        else
+            std.debug.print("external CLI discovery store failed: retry agents_external_refresh\n", .{});
+        return;
+    }
+}
+
+/// Pide una detección en segundo plano si no hay una en curso. Devuelve sin
+/// esperar: quien llama sigue con el último catálogo conocido (o «[]»).
+/// G5-13: todo el traspaso del handle va bajo external_detect_mutex y el
+/// cierre (external_detect_closed) impide crear detectores durante deinit.
+/// Los llamadores llegan siempre con external_mutex tomado (externalCatalog).
+fn ensureExternalDetection(st: *CoreState) void {
+    st.external_detect_mutex.lock();
+    defer st.external_detect_mutex.unlock();
+    if (st.external_detect_closed) return;
+    if (builtin.is_test and st.external_capture_fn == null) return;
+    if (st.external_detect_running.swap(true, .acq_rel)) return;
+    const prev = st.external_detection_thread;
+    st.external_detection_thread = null;
+    // La generación se reclama aquí: cualquier refresh o cambio de rutas
+    // posterior la invalida y este escaneo no publicará (G5-14).
+    const gen = st.external_detect_gen.fetchAdd(1, .acq_rel) + 1;
+    const dctx = st.arena.child_allocator.create(ExternalDetectCtx) catch {
+        st.external_detect_running.store(false, .release);
+        st.external_detection_thread = prev;
+        return;
+    };
+    dctx.* = .{ .st = st, .gen = gen, .prev = prev };
+    st.external_detection_thread = std.Thread.spawn(.{}, externalDetectionThread, .{dctx}) catch {
+        st.arena.child_allocator.destroy(dctx);
+        st.external_detect_running.store(false, .release);
+        st.external_detection_thread = prev;
+        return;
+    };
 }
 
 /// Carga perezosa del catálogo de agentes para Directo en Automático.
 fn directCatalogLoad(ctx: ?*anyopaque, a: std.mem.Allocator) ?[]u8 {
     const st: *CoreState = @ptrCast(@alignCast(ctx orelse return null));
     if (builtin.is_test and st.external_capture_fn == null) return null;
-    st.external_mutex.lock();
-    defer st.external_mutex.unlock();
-    return externalCatalog(st, a, false) catch null;
+    return dispatchExternalCatalog(st, a, null) catch null;
 }
 
-fn externalCatalog(st: *CoreState, a: std.mem.Allocator, force: bool) ![]u8 {
-    if (!force) {
-        if (try external_registry.cached(a, st.catalog.db, health.nowSeconds(st.catalog.db))) |text| {
-            defer a.free(text);
-            return external_registry.withOptions(a, st.catalog.db, text);
-        }
+fn planningCatalogLoad(ctx: ?*anyopaque, a: std.mem.Allocator) ?[]u8 {
+    const st: *CoreState = @ptrCast(@alignCast(ctx orelse return null));
+    if (builtin.is_test and st.external_capture_fn == null) return null;
+    return dispatchExternalCatalog(st, a, .{ .plan = st }) catch null;
+}
+
+const CatalogCancellation = union(enum) {
+    plan: *CoreState,
+    dispatch: *const live_worker.CancellationToken,
+
+    fn requested(self: CatalogCancellation) bool {
+        return switch (self) {
+            .plan => |st| delegationCancelRequested(st),
+            .dispatch => |token| token.isCancelled(),
+        };
     }
-    const raw = try external_registry.refresh(a, st.catalog.db, st.external_capture_fn, st.external_resolve_fn);
+};
+
+/// Compartido por los workers de un despacho. Solo una selección externa
+/// necesita resolver el catálogo, aunque haya varios workers nativos.
+const DispatchCatalog = struct {
+    state: *CoreState,
+    allocator: std.mem.Allocator,
+    token: ?*const live_worker.CancellationToken,
+    mutex: sync.Mutex = .init(),
+    loaded: bool = false,
+    json: ?[]u8 = null,
+
+    fn attach(self: *DispatchCatalog, sa: *superagent.Superagent) void {
+        sa.external_catalog_load = load;
+        sa.external_catalog_ctx = self;
+    }
+
+    fn load(ctx: *anyopaque) ?[]const u8 {
+        const self: *DispatchCatalog = @ptrCast(@alignCast(ctx));
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        if (self.loaded) return self.json;
+        self.loaded = true;
+        if (builtin.is_test and self.state.external_capture_fn == null) return null;
+        const cancellation: ?CatalogCancellation = if (self.token) |t| .{ .dispatch = t } else null;
+        self.json = dispatchExternalCatalog(self.state, self.allocator, cancellation) catch |e| {
+            if (e != error.Cancelled)
+                std.debug.print("external CLI catalog unavailable for dispatch: {s}; retry agents_external_refresh\n", .{@errorName(e)});
+            return null;
+        };
+        return self.json;
+    }
+
+    fn deinit(self: *DispatchCatalog) void {
+        if (self.json) |json| self.allocator.free(json);
+    }
+};
+
+fn externalCachedCatalog(st: *CoreState, a: std.mem.Allocator, stale_ok: bool) !?[]u8 {
+    const now = health.nowSeconds(st.catalog.db);
+    const raw = (if (stale_ok) try external_registry.lastKnown(a, st.catalog.db, now) else try external_registry.cached(a, st.catalog.db, now)) orelse return null;
     defer a.free(raw);
-    return external_registry.withOptions(a, st.catalog.db, raw);
+    return try external_registry.withOptions(a, st.catalog.db, raw);
+}
+
+/// Despachar requiere un resultado real. Un catálogo validado puede estar
+/// vacío; la ausencia de catálogo durante un escaneo es otro estado.
+fn dispatchExternalCatalog(st: *CoreState, a: std.mem.Allocator, cancellation: ?CatalogCancellation) ![]u8 {
+    const deadline = GetTickCount64() +| 30_000;
+    var requested = false;
+    while (true) {
+        if (cancellation) |cancel| if (cancel.requested()) return error.Cancelled;
+        {
+            st.external_mutex.lock();
+            defer st.external_mutex.unlock();
+            if (try externalCachedCatalog(st, a, false)) |catalog| return catalog;
+            if (!requested) {
+                if (st.external_refresh_count == 0) ensureExternalDetection(st);
+                requested = true;
+            }
+            if (try externalCachedCatalog(st, a, true)) |catalog| return catalog;
+            if (st.external_refresh_count == 0 and !st.external_detect_running.load(.acquire)) return error.ExternalCatalogUnavailable;
+        }
+        // El detector necesita el candado para publicar antes de avisar del fin.
+        if (GetTickCount64() >= deadline) return error.ExternalDetectionTimedOut;
+        Sleep(10);
+    }
+}
+
+/// Catálogo de agentes externos para lectura. NUNCA detecta en la petición:
+/// lanzar cada CLI tarda ~13 s y lo que espera detrás se congelaba (atasco del
+/// primer arranque). Con caché fresca la sirve; con `stale_ok` sirve además la
+/// última detección conocida (aviso/selector); si no hay nada, devuelve «[]»
+/// y `ensureExternalDetection` deja la enumeración corriendo en segundo plano.
+/// Los tests conservan la detección síncrona (fixtures de `capture_fn`).
+fn externalCatalog(st: *CoreState, a: std.mem.Allocator, stale_ok: bool) ![]u8 {
+    const scanning = st.external_refresh_count != 0 or st.external_detect_running.load(.acquire);
+    if (try externalCachedCatalog(st, a, stale_ok or scanning)) |catalog| return catalog;
+    if (builtin.is_test) {
+        const raw = try external_registry.refresh(a, st.catalog.db, st.external_capture_fn, st.external_resolve_fn);
+        defer a.free(raw);
+        return external_registry.withOptions(a, st.catalog.db, raw);
+    }
+    if (!scanning) ensureExternalDetection(st);
+    return try a.dupe(u8, "[]");
 }
 
 /// E5.55: explicit quota-free refresh; additive C ABI.
@@ -5360,23 +5627,49 @@ pub export fn da_external_agents_refresh(handle: ?*anyopaque, out_json: ?*?[*:0]
     const st: *CoreState = @ptrCast(@alignCast(handle orelse return @intFromEnum(err(.invalid_arg, "null core"))));
     const out = out_json orelse return @intFromEnum(err(.invalid_arg, "null out"));
     const aa = st.arena.child_allocator;
-    // QA primerizo (11-nov): la detección (lanzar cada CLI) corre SIN el
-    // candado; solo leer las rutas y guardar el resultado lo toman.
-    const agent_paths = blk: {
-        st.external_mutex.lock();
-        defer st.external_mutex.unlock();
-        break :blk external_registry.readSetting(aa, st.catalog.db, "external_agent_paths") catch |e| return @intFromEnum(err(.internal, @import("external_cli_policy.zig").rejectionReason(e)));
+    const body = refreshExternalCatalog(st, aa) catch |e| return switch (e) {
+        error.ExternalRefreshSuperseded => @intFromEnum(err(.invalid_state, "las rutas o la detección cambiaron durante el refresco; vuelve a detectar")),
+        else => @intFromEnum(err(.internal, @import("external_cli_policy.zig").rejectionReason(e))),
     };
-    defer aa.free(agent_paths);
-    const raw = external_registry.detectBody(aa, agent_paths, st.external_capture_fn, st.external_resolve_fn) catch |e| return @intFromEnum(err(.internal, @import("external_cli_policy.zig").rejectionReason(e)));
-    defer aa.free(raw);
-    st.external_mutex.lock();
-    defer st.external_mutex.unlock();
-    external_registry.store(st.catalog.db, raw, health.nowSeconds(st.catalog.db)) catch |e| return @intFromEnum(err(.internal, @import("external_cli_policy.zig").rejectionReason(e)));
-    const body = external_registry.withOptions(aa, st.catalog.db, raw) catch |e| return @intFromEnum(err(.internal, @import("external_cli_policy.zig").rejectionReason(e)));
     defer aa.free(body);
     out.* = ownedCStr(body) orelse return @intFromEnum(err(.oom, "OOM"));
     return @intFromEnum(ok());
+}
+
+fn refreshExternalCatalog(st: *CoreState, a: std.mem.Allocator) ![]u8 {
+    st.external_mutex.lock();
+    st.external_refresh_count += 1;
+    st.external_mutex.unlock();
+    defer {
+        st.external_mutex.lock();
+        st.external_refresh_count -= 1;
+        st.external_mutex.unlock();
+    }
+    for (0..3) |_| {
+        const snapshot = blk: {
+            st.external_mutex.lock();
+            defer st.external_mutex.unlock();
+            const agent_paths = try external_registry.readSetting(a, st.catalog.db, "external_agent_paths");
+            break :blk .{ .paths = agent_paths, .gen = st.external_detect_gen.fetchAdd(1, .acq_rel) + 1 };
+        };
+        defer a.free(snapshot.paths);
+        const raw = try external_registry.detectBody(a, snapshot.paths, st.external_capture_fn, st.external_resolve_fn);
+        defer a.free(raw);
+
+        st.external_mutex.lock();
+        defer st.external_mutex.unlock();
+        const current = try external_registry.readSetting(a, st.catalog.db, "external_agent_paths");
+        defer a.free(current);
+        // La validación y la publicación comparten el bloqueo de las rutas
+        // y del detector. Un refresco viejo jamás reclama otra generación
+        // para sobrescribir un escaneo más reciente.
+        if (st.external_detect_gen.load(.acquire) != snapshot.gen)
+            return (try externalCachedCatalog(st, a, false)) orelse error.ExternalRefreshSuperseded;
+        if (!std.mem.eql(u8, current, snapshot.paths)) continue;
+        try external_registry.store(st.catalog.db, raw, health.nowSeconds(st.catalog.db));
+        return external_registry.withOptions(a, st.catalog.db, raw);
+    }
+    return error.ExternalRefreshSuperseded;
 }
 
 pub export fn da_external_paths_json(handle: ?*anyopaque, out_json: ?*?[*:0]const u8) callconv(.c) c_int {
@@ -5476,9 +5769,13 @@ pub export fn da_external_paths_set(handle: ?*anyopaque, json: ?[*:0]const u8) c
         st.catalog.db.exec("COMMIT") catch
             return @intFromEnum(err(.internal, "da_external_paths_set: no se pudo confirmar"));
         committed = true;
+        // G5-14: rutas nuevas = generación nueva; un escaneo en vuelo con las
+        // rutas viejas no puede publicar después.
+        _ = st.external_detect_gen.fetchAdd(1, .acq_rel);
         return @intFromEnum(ok());
     }
     external_registry.setPaths(st.arena.child_allocator, st.catalog.db, std.mem.span(text)) catch |e| return @intFromEnum(err(.invalid_arg, @import("external_cli_policy.zig").rejectionReason(e)));
+    _ = st.external_detect_gen.fetchAdd(1, .acq_rel);
     return @intFromEnum(ok());
 }
 
@@ -8989,10 +9286,21 @@ fn bonAbort(st: *CoreState, rec: *OrderRecord, conn: db.Connection, parent_id: i
     return err(.invalid_state, detail);
 }
 
+fn bonCancel(rec: *OrderRecord, conn: db.Connection, parent_id: i64) DaResult {
+    const committed = conn.tryCommitTerminal(parent_id, "cancelled", "order_cancelled", "superagente", "{\"cause\":\"best_of_n_cancelled\"}", health.nowMillis(conn)) catch |failure|
+        return err(.internal, @errorName(failure));
+    if (committed) bonEvent(conn, parent_id, "best_of_n_aborted", "{\"cause\":\"cancelled\"}");
+    syncRecStatusFromDb(conn, rec);
+    return ok();
+}
+
 fn runBestOfN(st: *CoreState, rec: *OrderRecord, conn: db.Connection, outcome: *superagent.OrderOutcome, n_req: u32, members_json: ?[]const u8) DaResult {
     const aa = st.arena.child_allocator;
     const parent_id = rec.db_id orelse rec.id;
     const now = health.nowSeconds(conn);
+    const parent_token: ?*const live_worker.CancellationToken = st.dispatch_registry.retainCancellationToken(rec.id) orelse
+        live_worker.CancellationToken.create(std.heap.page_allocator) catch null;
+    defer if (parent_token) |t| @constCast(t).release();
 
     rec.status = .running;
     bonSetStatus(conn, parent_id, "running");
@@ -9007,14 +9315,9 @@ fn runBestOfN(st: *CoreState, rec: *OrderRecord, conn: db.Connection, outcome: *
     var sup = superagent.Superagent.init(aa, conn, router_ptr, memory_backend, now);
     sup.rules_catalog = st.catalog.db;
     sup.browser_registry = &st.browser_registry;
-    st.external_mutex.lock();
-    const external_cat = if (builtin.is_test and st.external_capture_fn == null) null else externalCatalog(st, aa, false) catch |e| blk: {
-        std.debug.print("external CLI catalog unavailable for dispatch: {s}; agent tasks fail explicitly, retry agents_external_refresh\n", .{@errorName(e)});
-        break :blk null;
-    };
-    st.external_mutex.unlock();
-    defer if (external_cat) |cat| aa.free(cat);
-    sup.external_catalog_json = external_cat;
+    var external_cat = DispatchCatalog{ .state = st, .allocator = aa, .token = parent_token };
+    defer external_cat.deinit();
+    external_cat.attach(&sup);
     sup.external_limits = st.external_limits;
     sup.external_run_fn = st.external_run_fn;
     sup.external_run_ctx = st.external_run_ctx;
@@ -9036,6 +9339,14 @@ fn runBestOfN(st: *CoreState, rec: *OrderRecord, conn: db.Connection, outcome: *
     if (cands.len == 0) {
         const members = sup.pickBestOfNMembers(aa, n_req, members_json) catch
             return bonAbort(st, rec, conn, parent_id, "members_pick_failed", "best_of_n: OOM eligiendo miembros");
+        defer {
+            for (members) |member| {
+                aa.free(member.provider);
+                aa.free(member.model);
+            }
+            aa.free(members);
+        }
+        if (parent_token) |token| if (token.isCancelled()) return bonCancel(rec, conn, parent_id);
         if (members.len < n_req) {
             var dbuf: [256]u8 = undefined;
             const d = std.fmt.bufPrint(&dbuf, "best_of_n pidió {d} candidatas pero solo hay {d} miembros usables con proveedor distinto (enjambre o lista explícita)", .{ n_req, members.len }) catch "best_of_n: proveedores distintos insuficientes";
@@ -9098,12 +9409,6 @@ fn runBestOfN(st: *CoreState, rec: *OrderRecord, conn: db.Connection, outcome: *
         bonEvent(conn, parent_id, "best_of_n_started", out.written());
     }
 
-    // Token de cancelación de la PADRE — se adjunta a cada hija para que
-    // cancelar la orden cancele la candidata en vuelo.
-    const parent_token: ?*const live_worker.CancellationToken = st.dispatch_registry.retainCancellationToken(parent_id) orelse
-        live_worker.CancellationToken.create(std.heap.page_allocator) catch null;
-    defer if (parent_token) |t| @constCast(t).release();
-
     // Worktree de la padre (si la raíz es git): donde cae la fusión aprobada.
     var base_buf: [4096]u8 = undefined;
     const base = workspace.effectiveRoot(&base_buf);
@@ -9117,14 +9422,8 @@ fn runBestOfN(st: *CoreState, rec: *OrderRecord, conn: db.Connection, outcome: *
         };
     }
 
-    var cancelled = false;
     for (cands) |*c| {
-        if (parent_token) |t| {
-            if (t.isCancelled()) {
-                cancelled = true;
-                break;
-            }
-        }
+        if (parent_token) |token| if (token.isCancelled()) break;
         // Reanudación: candidata ya terminada → conserva métricas, no recorre.
         if (std.mem.eql(u8, c.status, "done") or std.mem.eql(u8, c.status, "failed") or std.mem.eql(u8, c.status, "audit_unavailable")) continue;
 
@@ -9320,17 +9619,14 @@ fn runBestOfN(st: *CoreState, rec: *OrderRecord, conn: db.Connection, outcome: *
         bonEvent(conn, parent_id, "best_of_n_candidate_finished", ev2.written());
     }
 
-    if (cancelled) {
+    if (parent_token) |token| if (token.isCancelled()) {
         for (cands) |*c| {
             if (!std.mem.eql(u8, c.status, "done") and !std.mem.eql(u8, c.status, "failed") and !std.mem.eql(u8, c.status, "audit_unavailable")) {
                 best_of_n.updateResult(conn, c.id, c.child_order_id, c.space_id, c.plan_id, "cancelled", c.metrics) catch {};
             }
         }
-        bonEvent(conn, parent_id, "best_of_n_aborted", "{\"cause\":\"cancelled\"}");
-        _ = conn.tryCommitTerminal(parent_id, "cancelled", "order_cancelled", "superagente", "{\"cause\":\"best_of_n_cancelled\"}", health.nowMillis(conn)) catch false;
-        syncRecStatusFromDb(conn, rec);
-        return ok();
-    }
+        return bonCancel(rec, conn, parent_id);
+    };
 
     // ── Ranking determinista: ordenar por ranksAbove (estable por member_idx)
     // y asignar rank de competición (empate total = mismo rank → el usuario
@@ -9510,14 +9806,9 @@ fn dispatchApprovedOrder(st: *CoreState, rec: *OrderRecord, conn: db.Connection,
         sup.permission_config = order_snapshot.permissionConfig();
         // E5.08 — GOBIERNO ENCIMA: límites de agentes externos y seams de
         // ejecución/detección (los seams de test se propagan; null = real).
-        st.external_mutex.lock();
-        const external_cat = if (builtin.is_test and st.external_capture_fn == null) null else externalCatalog(st, aa, false) catch |e| blk: {
-            std.debug.print("external CLI catalog unavailable for dispatch: {s}; agent tasks fail explicitly, retry agents_external_refresh\n", .{@errorName(e)});
-            break :blk null;
-        };
-        st.external_mutex.unlock();
-        defer if (external_cat) |cat| aa.free(cat);
-        sup.external_catalog_json = external_cat;
+        var external_cat = DispatchCatalog{ .state = st, .allocator = aa, .token = cancel_token };
+        defer external_cat.deinit();
+        external_cat.attach(&sup);
         sup.external_limits = st.external_limits;
         sup.external_run_fn = st.external_run_fn;
         sup.external_run_ctx = st.external_run_ctx;
@@ -10143,13 +10434,12 @@ pub export fn da_order_dispatch_async(handle: ?*anyopaque, order: ?*anyopaque) c
         return @intFromEnum(err(.oom, "da_order_dispatch_async: OOM copying runtime path"));
     };
     ctx.* = .{ .st = st, .order_id = order_id, .runtime_path_owned = runtime_path_owned, .is_resume = false };
-    const thread = std.Thread.spawn(.{}, dispatchThreadFn, .{ctx}) catch {
+    st.dispatch_registry.spawnThread(order_id, dispatchThreadFn, .{ctx}) catch {
         st.arena.child_allocator.free(runtime_path_owned);
         st.arena.child_allocator.destroy(ctx);
         st.dispatch_registry.abortNeverStarted(order_id);
         return @intFromEnum(err(.internal, "da_order_dispatch_async: failed to spawn thread"));
     };
-    st.dispatch_registry.setThread(order_id, thread);
     return @intFromEnum(ok());
 }
 
@@ -10236,14 +10526,13 @@ pub export fn da_order_resume_async(handle: ?*anyopaque, order: ?*anyopaque) cal
         return @intFromEnum(err(.oom, "da_order_resume_async: OOM copying runtime path"));
     };
     ctx.* = .{ .st = st, .order_id = order_id, .runtime_path_owned = runtime_path_owned, .is_resume = true, .delegation_retry = delegation_retry };
-    const thread = std.Thread.spawn(.{}, dispatchThreadFn, .{ctx}) catch {
+    st.dispatch_registry.spawnThread(order_id, dispatchThreadFn, .{ctx}) catch {
         st.arena.child_allocator.free(runtime_path_owned);
         st.arena.child_allocator.destroy(ctx);
         st.dispatch_registry.abortNeverStarted(order_id);
         return @intFromEnum(err(.internal, "da_order_resume_async: failed to spawn thread"));
     };
     retry_handed_off = true;
-    st.dispatch_registry.setThread(order_id, thread);
     return @intFromEnum(ok());
 }
 
@@ -10431,14 +10720,9 @@ pub export fn da_plan_cancel(
         }
     }
     st.plan_cancel_requested = true;
-    const token = st.plan_cancel_token;
+    if (st.plan_cancel_token) |token| token.cancel();
     const victim = st.plan_order_id;
     st.plan_mutex.unlock();
-
-    // El token aborta la E/S HTTP del planner (transporte la mira cada 100 ms).
-    // Puede ser null en la ventana entre spawn del hilo y la 1ª llamada LLM —
-    // el flag basta: el hilo lo comprueba al entrar y tras processOrder.
-    if (token) |t| t.cancel();
 
     // Si el hilo ya marcó la orden por su cuenta el UPDATE es no-op
     // (tryCommitTerminal es condicional); si aún no llegó, esto la deja
@@ -10793,6 +11077,8 @@ fn dispatchThreadFn(ctx: *DispatchContext) void {
     const st = ctx.st;
     const order_id = ctx.order_id;
     const aa = st.arena.child_allocator;
+    var success = false;
+    defer st.dispatch_registry.finish(order_id, success);
     // MULTISESSION-P0: orden de defer importa — LIFO significa que el ÚLTIMO
     // `defer` escrito corre PRIMERO. destroy(ctx) debe ejecutarse AL FINAL (así
     // que se escribe PRIMERO aquí); si corriera antes, el free() de abajo leería
@@ -10804,10 +11090,7 @@ fn dispatchThreadFn(ctx: *DispatchContext) void {
 
     // Recuperar el registro de orden (puede haberse movido tras realloc, así que buscamos de nuevo)
     const rec = findOrder(st, order_id);
-    if (rec == null) {
-        st.dispatch_registry.finish(order_id, false);
-        return;
-    }
+    if (rec == null) return;
 
     // MULTISESSION-P0 (2026-07-12): este hilo NUNCA comparte el sqlite3* del hilo
     // principal (st.db_conn). Abre su PROPIA Connection al mismo archivo DENTRO
@@ -10837,7 +11120,6 @@ fn dispatchThreadFn(ctx: *DispatchContext) void {
             // sin tocar ningún handle compartido (nunca se llegó a abrir uno).
             // Solo afecta la entrada de ESTA orden en el registro; otras órdenes
             // en vuelo (con su propia Connection) no se ven afectadas.
-            st.dispatch_registry.finish(order_id, false);
             return;
         };
         // Defensivo/idempotente: el archivo YA está migrado (da_core_init lo hizo);
@@ -10845,7 +11127,6 @@ fn dispatchThreadFn(ctx: *DispatchContext) void {
         var migrator = db.Migrator.init(aa);
         migrator.migrate(conn, &db.runtime_schema) catch {
             conn.close();
-            st.dispatch_registry.finish(order_id, false);
             return;
         };
         owned_conn = conn;
@@ -10865,9 +11146,6 @@ fn dispatchThreadFn(ctx: *DispatchContext) void {
     // que termine. Esto es seguro porque el hilo solo accede a CoreState, que sigue
     // vivo mientras deinit no haya retornado.
     //
-    // Limitación conocida: si el hilo truly cuelga para siempre, deinit bloquea
-    // (join de esa entrada específica). Esto es preferible a un use-after-free
-    // silencioso o a un detach que dejaría punteros colgando (ver C3-DECISIONS).
     const result = if (ctx.delegation_retry) |retry|
         retryDelegatedAudits(st, rec.?, thread_conn, retry)
     else
@@ -10878,7 +11156,7 @@ fn dispatchThreadFn(ctx: *DispatchContext) void {
     // barrida final deduplicada contra lo ya emitido tras la planificación.
     emitAuxEscalations(st, thread_conn, aa, order_id);
 
-    st.dispatch_registry.finish(order_id, result == .ok);
+    success = result == .ok;
 }
 
 /// Consulta si un despacho async iniciado por da_order_dispatch_async ha terminado.
@@ -13995,7 +14273,7 @@ pub export fn da_order_ship_json(handle: ?*anyopaque, order: ?*anyopaque, out_js
         js.objectField("error") catch return @intFromEnum(err(.internal, "da_order_ship_json: OOM"));
         js.write(@errorName(e)) catch return @intFromEnum(err(.internal, "da_order_ship_json: OOM"));
         js.objectField("detail") catch return @intFromEnum(err(.internal, "da_order_ship_json: OOM"));
-        const err_detail = if (gitea.last_error.items.len > 0) gitea.last_error.items else gh.last_error.items;
+        const err_detail = if (e == error.GitCredentialTimeout) ship_flow.git_credential_timeout_message else if (gitea.last_error.items.len > 0) gitea.last_error.items else gh.last_error.items;
         js.write(err_detail) catch return @intFromEnum(err(.internal, "da_order_ship_json: OOM"));
         js.endObject() catch return @intFromEnum(err(.internal, "da_order_ship_json: OOM"));
         insertShipEvent(st.db_conn, order_db_id, "ship_failed", out.written());
@@ -14027,6 +14305,10 @@ pub export fn da_order_ship_json(handle: ?*anyopaque, order: ?*anyopaque, out_js
     js.write(res.manual) catch return @intFromEnum(err(.internal, "da_order_ship_json: OOM"));
     js.objectField("branch") catch return @intFromEnum(err(.internal, "da_order_ship_json: OOM"));
     js.write(res.branch) catch return @intFromEnum(err(.internal, "da_order_ship_json: OOM"));
+    if (res.note) |note| {
+        js.objectField("note") catch return @intFromEnum(err(.internal, "da_order_ship_json: OOM"));
+        js.write(note) catch return @intFromEnum(err(.internal, "da_order_ship_json: OOM"));
+    }
     js.endObject() catch return @intFromEnum(err(.internal, "da_order_ship_json: OOM"));
     js.endObject() catch return @intFromEnum(err(.internal, "da_order_ship_json: OOM"));
     const json = out.written();
@@ -14145,6 +14427,7 @@ pub export fn da_pr_merge(handle: ?*anyopaque, pr_id: i64, out_json: *[*:0]u8) c
     gh.forge_hosts = forge_hosts;
 
     const state = ship_flow.mergePr(st.db_conn, &gh, &gitea, pr_id) catch |e| {
+        if (e == error.GitCredentialTimeout) return @intFromEnum(err(.internal, ship_flow.git_credential_timeout_message));
         const detail = if (gitea.last_error.items.len > 0) gitea.last_error.items else if (gh.last_error.items.len > 0) gh.last_error.items else @errorName(e);
         const msg = std.fmt.allocPrint(aa, "pr_merge: {s}", .{detail}) catch "pr_merge fallo";
         return @intFromEnum(if (e == error.NotFound) err(.not_found, msg) else err(.internal, msg));
@@ -17572,6 +17855,7 @@ test "TERMINAL-P0 c_api: dispatch_poll timeout watchdog never stomps an already-
     // C3-REGISTRY: simula un despacho en vuelo (sin hilo real) directamente vía
     // el registro, igual que da_order_dispatch_async lo haría salvo por el spawn.
     try st.dispatch_registry.begin(order_id, false, GetTickCount64() - DISPATCH_TIMEOUT_MS - 1000);
+    defer st.dispatch_registry.abortNeverStarted(order_id);
 
     var done: c_int = 0;
     var ok_flag: c_int = -1;
@@ -17606,6 +17890,7 @@ test "TERMINAL-P0 c_api: dispatch watchdog cancels the live worker so a timed ou
     const st: *CoreState = @ptrCast(@alignCast(handle));
     const order_id = orderHandleToId(order).?;
     try st.dispatch_registry.begin(order_id, false, GetTickCount64() - DISPATCH_TIMEOUT_MS - 1000);
+    defer st.dispatch_registry.abortNeverStarted(order_id);
 
     const token = try live_worker.CancellationToken.create(std.testing.allocator);
     defer token.release();
@@ -18355,6 +18640,14 @@ pub export fn da_key_add(handle: ?*anyopaque, provider: [*:0]const u8, label: [*
     // Que esto haga red no congela la cabina: `core.*` va por la cola del hilo
     // del motor (shell/host/main.cpp), no por el hilo de UI.
     const prov_name = std.mem.span(provider);
+    // OpenRouter expone el estado de la cuenta en GET /api/v1/key
+    // (`data.is_free_tier`). Se detecta al registrar la clave; el resto de
+    // proveedores solo admite el estado a mano (Configuración › Claves).
+    // Best-effort: si la red falla, la clave queda en 'unknown'.
+    if (std.ascii.eqlIgnoreCase(prov_name, "OpenRouter")) {
+        detectOpenRouterBilling(aa, st.catalog_path, prov_name, std.mem.span(label), std.mem.span(key));
+    }
+
     for (providers.providers.ALL_PROVIDERS) |cfg| {
         if (!std.mem.eql(u8, cfg.name, prov_name)) continue;
         var dcm = credentials.CredentialManager.init(aa, st.catalog_path) catch break;
@@ -18431,6 +18724,24 @@ pub export fn da_key_set_meta(handle: ?*anyopaque, provider: [*:0]const u8, labe
     return @intFromEnum(ok());
 }
 
+/// Fija a mano el estado de facturación de una clave
+/// ('unknown' | 'free' | 'billed'). Es la vía manual para los proveedores
+/// que no lo exponen (todos menos OpenRouter, que se autodetecta al alta).
+pub export fn da_key_set_billing(handle: ?*anyopaque, provider: [*:0]const u8, label: [*:0]const u8, state: [*:0]const u8) callconv(.c) c_int {
+    if (handle == null) return @intFromEnum(err(.invalid_arg, "da_key_set_billing: null handle"));
+    const st: *CoreState = @ptrCast(@alignCast(handle));
+    const aa = st.arena.child_allocator;
+    var cm = credentials.CredentialManager.init(aa, st.catalog_path) catch {
+        return @intFromEnum(err(.internal, "da_key_set_billing: failed to init credential manager"));
+    };
+    defer cm.deinit();
+    const found = cm.setKeyBilling(std.mem.span(provider), std.mem.span(label), std.mem.span(state)) catch |e| {
+        return @intFromEnum(err(.invalid_arg, @errorName(e)));
+    };
+    if (!found) return @intFromEnum(err(.not_found, "da_key_set_billing: key not found"));
+    return @intFromEnum(ok());
+}
+
 pub export fn da_model_register(handle: ?*anyopaque, provider: [*:0]const u8, model: [*:0]const u8, context: c_int, is_free: c_int) callconv(.c) c_int {
     if (handle == null) return @intFromEnum(err(.invalid_arg, "da_model_register: null handle"));
     const st: *CoreState = @ptrCast(@alignCast(handle));
@@ -18490,6 +18801,37 @@ pub export fn da_model_prioritize(handle: ?*anyopaque, provider: [*:0]const u8, 
 /// Best-effort por diseño: cualquier tropiezo (sin clave, HTTP caído, JSON
 /// ilegible) devuelve 0 y NO es un error del llamador. Registrar una clave debe
 /// funcionar aunque el proveedor esté caído en ese momento.
+/// Consulta GET {base}/key de OpenRouter con la clave recién
+/// guardada y fija billing_state ('free' si data.is_free_tier, 'billed' si
+/// no). Best-effort: cualquier fallo deja la clave en 'unknown'.
+fn detectOpenRouterBilling(aa: std.mem.Allocator, catalog_path: []const u8, provider: []const u8, label: []const u8, key: []const u8) void {
+    var base_url: []const u8 = "https://openrouter.ai/api/v1";
+    for (providers.providers.ALL_PROVIDERS) |cfg| {
+        if (std.ascii.eqlIgnoreCase(cfg.name, provider)) {
+            base_url = cfg.base_url;
+            break;
+        }
+    }
+    const url = std.fmt.allocPrint(aa, "{s}/key", .{base_url}) catch return;
+    defer aa.free(url);
+    var http = providers.http_client.HttpClient.init(aa) catch return;
+    defer http.deinit();
+    const body = http.getAuth(url, key) catch return;
+    defer aa.free(body);
+    const parsed = std.json.parseFromSlice(std.json.Value, aa, body, .{}) catch return;
+    defer parsed.deinit();
+    const root = parsed.value;
+    if (root != .object) return;
+    const data = root.object.get("data") orelse return;
+    if (data != .object) return;
+    const is_free = data.object.get("is_free_tier") orelse return;
+    if (is_free != .bool) return;
+    const state: []const u8 = if (is_free.bool) "free" else "billed";
+    var cm = credentials.CredentialManager.init(aa, catalog_path) catch return;
+    defer cm.deinit();
+    _ = cm.setKeyBilling(provider, label, state) catch {};
+}
+
 fn discoverOneProvider(
     st: *CoreState,
     aa: std.mem.Allocator,
@@ -20107,7 +20449,7 @@ fn restoreOrderWorkspacePermissions(st: *CoreState, order_id: i64, requested_by:
     defer current.deinit(a);
     if (!std.ascii.eqlIgnoreCase(current.canonical, root) or !std.mem.eql(u8, current.id, event.value.workspace_id)) return error.WorkspaceRootChanged;
     // Revalidate the current gate; never repair another cause.
-    if (@import("external_cli_policy.zig").checkAcl(retained.dir().handle)) |_| {
+    if (@import("external_cli_policy.zig").checkWorkspaceAcl(retained.dir().handle, null)) |_| {
         return error.WorkspacePermissionsAlreadyPrivate;
     } else |e| if (e != error.CliWritableByOthers) return e;
     var snapshot = try acl.Snapshot.init(a, root);
@@ -23634,6 +23976,7 @@ test "TERMINAL-P0 c_api: A6 — dispatch_poll timeout detection without detached
     // C3-REGISTRY: simula un despacho en vuelo (sin hilo real) directamente vía
     // el registro, igual que da_order_dispatch_async lo haría salvo por el spawn.
     try st.dispatch_registry.begin(order_id, false, GetTickCount64() - DISPATCH_TIMEOUT_MS - 1000);
+    defer st.dispatch_registry.abortNeverStarted(order_id);
 
     // dispatch_poll debe detectar el timeout y reportar done=1, ok=0 — su PROPIO
     // contrato — sin necesidad de tocar orders.status para lograrlo.
@@ -24640,6 +24983,7 @@ test "DISPATCH-V1 multi-task watchdog does not expire at old four-minute limit" 
     defer _ = da_core_shutdown(handle);
     const st: *CoreState = @ptrCast(@alignCast(handle));
     try st.dispatch_registry.beginWithTimeout(991, false, GetTickCount64() - 241_000, 900_000);
+    defer st.dispatch_registry.abortNeverStarted(991);
     var done: c_int = -1;
     var succeeded: c_int = -1;
     try std.testing.expectEqual(@as(c_int, 0), da_order_dispatch_poll(handle, @ptrFromInt(991), &done, &succeeded));
@@ -25530,6 +25874,7 @@ const ForgeShutdownObserver = struct {
         self.ready.store(true, .release);
         while (!self.state.ship_poll_stop.load(.acquire)) Sleep(1);
         self.catalog_alive.store(self.state.catalog.db.db != null, .release);
+        self.state.ship_poll_finished.store(true, .release);
     }
 };
 
@@ -26613,7 +26958,7 @@ fn browserAttach(st: *CoreState, raw: []const u8) ![]u8 {
     // Dispatch can win the preparation race after initial root validation.
     trusted_root = orderWorktree(st, order_id, &root_buf);
     space_id = try browserOrderSpaceId(st, order_id);
-    const service = try st.browser_registry.acquire(st.arena.child_allocator, .{ .order_id = order_id, .space_id = space_id, .workspace_root = trusted_root });
+    const service = try st.browser_registry.acquire(.{ .order_id = order_id, .space_id = space_id, .workspace_root = trusted_root });
     defer service.release();
     return service.attachHost(a, instance);
 }
@@ -26747,7 +27092,7 @@ test "E2P2 C ABI trusted host attaches before executor dispatch and isolates ord
     defer a.free(cap_a);
     const cap_b = try a.dupeZ(u8, try browser_service.stringField(attached_b.value, "host_capability"));
     defer a.free(cap_b);
-    const service = try st.browser_registry.acquire(st.arena.child_allocator, .{ .order_id = 41, .space_id = 0, .workspace_root = root });
+    const service = try st.browser_registry.acquire(.{ .order_id = 41, .space_id = 0, .workspace_root = root });
     defer service.release();
     try std.testing.expectEqualStrings(try browser_service.stringField(attached_a.value, "session_id"), service.session_id);
     const args = try std.json.Stringify.valueAlloc(a, .{ .session_id = service.session_id, .action = "list" }, .{});
@@ -26851,7 +27196,7 @@ test "E2P2 attach before git dispatch prepares authoritative worktree without ap
     var after_buf: [4096]u8 = undefined;
     const after_root = orderSpacePath(st.db_conn, order_id, &after_buf) orelse return error.TestUnexpectedResult;
     try std.testing.expectEqualStrings(after_root, authoritative);
-    const service = try st.browser_registry.acquire(st.arena.child_allocator, .{ .order_id = order_id, .space_id = try browserOrderSpaceId(st, order_id), .workspace_root = after_root });
+    const service = try st.browser_registry.acquire(.{ .order_id = order_id, .space_id = try browserOrderSpaceId(st, order_id), .workspace_root = after_root });
     defer service.release();
     try std.testing.expectEqualStrings(service.owner.workspace_root, authoritative);
     try std.testing.expectEqual(original_status, rec.status);
@@ -27899,4 +28244,533 @@ test "F2.3 repoExplainResultJson: citas validas ok, sin citas y citas rotas no" 
         try std.testing.expect(std.mem.indexOf(u8, j, "citas no verificadas") != null);
         try std.testing.expect(std.mem.indexOf(u8, j, "\"fallidas\":2") != null);
     }
+}
+
+/// G5-13/14: captura que hace fallar todo `--version` — la detección
+/// recorre los CLIs conocidos y publica un catálogo vacío, en milisegundos
+/// y sin lanzar procesos reales.
+fn g5DetectCapture(allocator: std.mem.Allocator, argv: []const []const u8, cwd: ?[]const u8) anyerror!providers.github.CmdCapture {
+    _ = argv;
+    _ = cwd;
+    return .{
+        .exit_code = 1,
+        .stdout = try allocator.dupe(u8, ""),
+        .stderr = try allocator.dupe(u8, ""),
+    };
+}
+
+test "G5-13 tras el cierre del detector no se crean nuevos hilos" {
+    var handle: ?*anyopaque = null;
+    try std.testing.expectEqual(@as(c_int, 0), da_core_init(&handle, ":memory:"));
+    defer {
+        if (handle != null) _ = da_core_shutdown(handle);
+    }
+    const st: *CoreState = @ptrCast(@alignCast(handle.?));
+    st.external_capture_fn = g5DetectCapture;
+    // Simula el inicio de deinit: a partir de aquí ensure no crea nada.
+    st.external_detect_mutex.lock();
+    st.external_detect_closed = true;
+    st.external_detect_mutex.unlock();
+    ensureExternalDetection(st);
+    try std.testing.expect(st.external_detection_thread == null);
+    try std.testing.expect(!st.external_detect_running.load(.acquire));
+}
+
+test "G5-13/G5-14 detector en segundo plano publica y el siguiente recoge el handle" {
+    var handle: ?*anyopaque = null;
+    try std.testing.expectEqual(@as(c_int, 0), da_core_init(&handle, ":memory:"));
+    const st: *CoreState = @ptrCast(@alignCast(handle.?));
+    st.external_capture_fn = g5DetectCapture;
+    const aa = st.arena.child_allocator;
+    ensureExternalDetection(st);
+    try std.testing.expect(st.external_detection_thread != null);
+    try std.testing.expect(st.external_detect_running.load(.acquire));
+    var spins: usize = 0;
+    while (st.external_detect_running.load(.acquire) and spins < 4000) : (spins += 1) Sleep(5);
+    try std.testing.expect(!st.external_detect_running.load(.acquire));
+    // El escaneo publicó aunque el catálogo quedara vacío.
+    const now = health.nowSeconds(st.catalog.db);
+    const first = (try external_registry.lastKnown(aa, st.catalog.db, now)).?;
+    defer aa.free(first);
+    // Segunda pasada: el hilo nuevo hereda el handle anterior y lo joinea
+    // por dentro, fuera de external_mutex.
+    ensureExternalDetection(st);
+    try std.testing.expect(st.external_detection_thread != null);
+    spins = 0;
+    while (st.external_detect_running.load(.acquire) and spins < 4000) : (spins += 1) Sleep(5);
+    try std.testing.expect(!st.external_detect_running.load(.acquire));
+    // Shutdown real: deinit cierra la creación y espera al último detector.
+    try std.testing.expectEqual(@as(c_int, 0), da_core_shutdown(handle));
+    handle = null;
+}
+
+test "G5-14 una deteccion de generacion vieja no publica sobre la vigente" {
+    var handle: ?*anyopaque = null;
+    try std.testing.expectEqual(@as(c_int, 0), da_core_init(&handle, ":memory:"));
+    defer {
+        if (handle != null) _ = da_core_shutdown(handle);
+    }
+    const st: *CoreState = @ptrCast(@alignCast(handle.?));
+    const aa = st.arena.child_allocator;
+    const old_payload = "[{\"provider\":\"agent:viejo\",\"cli\":\"viejo\",\"exe\":\"C:/app/viejo.exe\",\"version\":\"1\",\"session\":\"suscripcion\",\"models\":[{\"slug\":\"m\"}]}]";
+    const new_payload = "[{\"provider\":\"agent:nuevo\",\"cli\":\"nuevo\",\"exe\":\"C:/app/nuevo.exe\",\"version\":\"1\",\"session\":\"suscripcion\",\"models\":[{\"slug\":\"m\"}]}]";
+    st.external_mutex.lock();
+    const gen_old = st.external_detect_gen.fetchAdd(1, .acq_rel) + 1;
+    const gen_new = st.external_detect_gen.fetchAdd(1, .acq_rel) + 1;
+    const old_ok = storeDetectionIfCurrent(st, gen_old, old_payload);
+    const new_ok = storeDetectionIfCurrent(st, gen_new, new_payload);
+    st.external_mutex.unlock();
+    try std.testing.expect(!old_ok);
+    try std.testing.expect(new_ok);
+    const now = health.nowSeconds(st.catalog.db);
+    const stored = (try external_registry.lastKnown(aa, st.catalog.db, now)).?;
+    defer aa.free(stored);
+    try std.testing.expect(std.mem.indexOf(u8, stored, "agent:nuevo") != null);
+    try std.testing.expect(std.mem.indexOf(u8, stored, "agent:viejo") == null);
+}
+
+test "G5-14 con deteccion en curso el despacho conserva el ultimo catalogo" {
+    var handle: ?*anyopaque = null;
+    try std.testing.expectEqual(@as(c_int, 0), da_core_init(&handle, ":memory:"));
+    defer {
+        if (handle != null) _ = da_core_shutdown(handle);
+    }
+    const st: *CoreState = @ptrCast(@alignCast(handle.?));
+    const aa = st.arena.child_allocator;
+    // Caché vencida (detected_at = 0) con un catálogo válido: TTL cumplido.
+    const payload = "[{\"provider\":\"agent:codex\",\"cli\":\"codex\",\"exe\":\"C:/app/codex.exe\",\"version\":\"1\",\"session\":\"suscripcion\",\"models\":[{\"slug\":\"m\"}]}]";
+    try external_registry.store(st.catalog.db, payload, 0);
+    st.external_detect_running.store(true, .release);
+    defer st.external_detect_running.store(false, .release);
+    // Camino del despacho (stale_ok = false): «detectando» no es «sin agentes».
+    const body = try externalCatalog(st, aa, false);
+    defer aa.free(body);
+    try std.testing.expect(std.mem.indexOf(u8, body, "agent:codex") != null);
+}
+
+var g5b_paths_mutated = std.atomic.Value(u32).init(0);
+var g5b_refresh_state: ?*CoreState = null;
+
+/// Resolver sintético: detectAll lo usa en lugar de buscar el exe real, así
+/// la captura se invoca siempre (un candidato por CLI conocida) sin depender
+/// de los binarios instalados en el equipo.
+fn g5bResolve(allocator: std.mem.Allocator, exe: []const u8) anyerror!?[]u8 {
+    return try allocator.dupe(u8, exe);
+}
+
+/// Captura del refresh G5-14b: en CADA sonda reescribe `external_agent_paths`
+/// con un valor distinto y ya no JSON. Si el refresh publica el escaneo
+/// hecho con la foto vieja, el catálogo queda instalado sobre rutas que ya
+/// no existen; con el arreglo los tres intentos ven un cambio y falla.
+fn g5bRefreshCapture(allocator: std.mem.Allocator, argv: []const []const u8, cwd: ?[]const u8) anyerror!providers.github.CmdCapture {
+    _ = argv;
+    _ = cwd;
+    if (g5b_refresh_state) |st| {
+        const n = g5b_paths_mutated.fetchAdd(1, .acq_rel) + 1;
+        const sql = std.fmt.allocPrint(allocator, "UPDATE settings SET value='rutas-cambiadas-{d}' WHERE key='external_agent_paths'", .{n}) catch null;
+        if (sql) |s| {
+            _ = st.catalog.db.exec(s) catch {};
+            allocator.free(s);
+        }
+    }
+    return .{
+        .exit_code = 1,
+        .stdout = try allocator.dupe(u8, ""),
+        .stderr = try allocator.dupe(u8, ""),
+    };
+}
+
+test "G5-14 (G3): refresh con rutas cambiadas a mitad de escaneo no publica la foto vieja" {
+    var handle: ?*anyopaque = null;
+    try std.testing.expectEqual(@as(c_int, 0), da_core_init(&handle, ":memory:"));
+    defer {
+        g5b_refresh_state = null;
+        g5b_paths_mutated.store(0, .release);
+        if (handle != null) _ = da_core_shutdown(handle);
+    }
+    const st: *CoreState = @ptrCast(@alignCast(handle.?));
+    g5b_refresh_state = st;
+    st.external_capture_fn = g5bRefreshCapture;
+    st.external_resolve_fn = g5bResolve;
+    var out: ?[*:0]const u8 = null;
+    defer if (out) |o| da_string_free(@constCast(o));
+    // Escenario de la revision: detectBody escanea y a mitad de cada sonda
+    // las rutas cambian a un valor nuevo. El refresh debe agotar los tres
+    // reintentos y fallar, nunca publicar el "[]" de una foto ya vieja.
+    try std.testing.expect(da_external_agents_refresh(handle, &out) != 0);
+}
+
+const G4DetectionFixture = struct {
+    var entered = std.atomic.Value(bool).init(false);
+    var complete = std.atomic.Value(bool).init(false);
+    var refresh_state: ?*CoreState = null;
+    var nested = false;
+    var newer_published = false;
+
+    fn resolve(a: std.mem.Allocator, exe: []const u8) !?[]u8 {
+        if (!std.mem.eql(u8, exe, "claude")) return null;
+        return try a.dupe(u8, if (builtin.os.tag == .windows) "C:\\mock\\claude.exe" else "/mock/claude");
+    }
+
+    fn version(a: std.mem.Allocator) !providers.github.CmdCapture {
+        const stdout = try a.dupe(u8, "2.1.221 (Claude Code)");
+        errdefer a.free(stdout);
+        return .{ .exit_code = 0, .stdout = stdout, .stderr = try a.dupe(u8, "") };
+    }
+
+    fn blockedCapture(a: std.mem.Allocator, _: []const []const u8, _: ?[]const u8) !providers.github.CmdCapture {
+        entered.store(true, .release);
+        const deadline = GetTickCount64() +| 5_000;
+        while (!complete.load(.acquire) and GetTickCount64() < deadline) Sleep(5);
+        if (!complete.load(.acquire)) return error.FixtureTimedOut;
+        return version(a);
+    }
+
+    fn overlappingRefresh(a: std.mem.Allocator, argv: []const []const u8, cwd: ?[]const u8) !providers.github.CmdCapture {
+        if (nested) return version(a);
+        if (refresh_state) |st| {
+            nested = true;
+            defer nested = false;
+            const newer = try refreshExternalCatalog(st, a);
+            defer a.free(newer);
+            newer_published = std.mem.indexOf(u8, newer, "agent:claude-code") != null;
+        }
+        return g5DetectCapture(a, argv, cwd);
+    }
+};
+
+test "G4 detección: despacho en frío espera el catálogo publicado por el escaneo en curso" {
+    var handle: ?*anyopaque = null;
+    try std.testing.expectEqual(@as(c_int, 0), da_core_init(&handle, ":memory:"));
+    defer _ = da_core_shutdown(handle);
+    const st: *CoreState = @ptrCast(@alignCast(handle.?));
+    const Fixture = G4DetectionFixture;
+    Fixture.entered.store(false, .release);
+    Fixture.complete.store(false, .release);
+    defer Fixture.complete.store(true, .release);
+    st.external_capture_fn = Fixture.blockedCapture;
+    st.external_resolve_fn = Fixture.resolve;
+    st.external_mutex.lock();
+    ensureExternalDetection(st);
+    st.external_mutex.unlock();
+    const start_deadline = GetTickCount64() +| 2_000;
+    while (!Fixture.entered.load(.acquire) and GetTickCount64() < start_deadline) Sleep(5);
+    try std.testing.expect(Fixture.entered.load(.acquire));
+    const Dispatch = struct {
+        result: anyerror![]u8 = error.NotStarted,
+        returned: std.atomic.Value(bool) = .init(false),
+
+        fn run(self: *@This(), state: *CoreState) void {
+            self.result = dispatchExternalCatalog(state, std.testing.allocator, null);
+            self.returned.store(true, .release);
+        }
+    };
+    var dispatch: Dispatch = .{};
+    const thread = try std.Thread.spawn(.{}, Dispatch.run, .{ &dispatch, st });
+    Sleep(75);
+    const returned_before_publication = dispatch.returned.load(.acquire);
+    Fixture.complete.store(true, .release);
+    thread.join();
+    const result = try dispatch.result;
+    defer std.testing.allocator.free(result);
+    try std.testing.expect(!returned_before_publication);
+    try std.testing.expect(std.mem.indexOf(u8, result, "agent:claude-code") != null);
+}
+
+test "G4 detección: un refresco tardío conserva una detección más reciente con las mismas rutas" {
+    var handle: ?*anyopaque = null;
+    try std.testing.expectEqual(@as(c_int, 0), da_core_init(&handle, ":memory:"));
+    defer _ = da_core_shutdown(handle);
+    const st: *CoreState = @ptrCast(@alignCast(handle.?));
+    const Fixture = G4DetectionFixture;
+    Fixture.refresh_state = st;
+    defer Fixture.refresh_state = null;
+    Fixture.newer_published = false;
+    st.external_capture_fn = Fixture.overlappingRefresh;
+    st.external_resolve_fn = Fixture.resolve;
+    var out: ?[*:0]const u8 = null;
+    defer if (out) |body| da_string_free(@constCast(body));
+    try std.testing.expectEqual(@as(c_int, 0), da_external_agents_refresh(handle, &out));
+    try std.testing.expect(Fixture.newer_published);
+    try std.testing.expect(std.mem.indexOf(u8, std.mem.span(out.?), "agent:claude-code") != null);
+    const stored = (try external_registry.lastKnown(std.testing.allocator, st.catalog.db, health.nowSeconds(st.catalog.db))).?;
+    defer std.testing.allocator.free(stored);
+    try std.testing.expect(std.mem.indexOf(u8, stored, "agent:claude-code") != null);
+}
+
+test "G4c I2: native dispatch skips a cold CLI catalog and an external wait observes cancellation" {
+    const a = std.testing.allocator;
+    var handle: ?*anyopaque = null;
+    try std.testing.expectEqual(@as(c_int, 0), da_core_init(&handle, ":memory:"));
+    defer _ = da_core_shutdown(handle);
+    const st: *CoreState = @ptrCast(@alignCast(handle.?));
+    st.external_capture_fn = G4DetectionFixture.blockedCapture;
+    st.external_refresh_count = 1;
+    var token = live_worker.CancellationToken{};
+    const Release = struct {
+        fn run(state: *CoreState, cancel: *live_worker.CancellationToken) void {
+            Sleep(100);
+            cancel.cancel();
+            // Acota el control negativo y evita iniciar una detección real.
+            Sleep(900);
+            state.external_mutex.lock();
+            defer state.external_mutex.unlock();
+            state.external_refresh_count = 0;
+        }
+    };
+    const release = try std.Thread.spawn(.{}, Release.run, .{ st, &token });
+    defer release.join();
+
+    var catalog = DispatchCatalog{ .state = st, .allocator = a, .token = &token };
+    defer catalog.deinit();
+    var sup = superagent.Superagent.init(a, st.db_conn, null, st.memory.backend(), health.nowSeconds(st.db_conn));
+    catalog.attach(&sup);
+    const native = try sup.pickBestOfNMembers(a, 2, "[{\"provider\":\"Cohere\",\"model\":\"command-a\"},{\"provider\":\"Ollama\",\"model\":\"local\"}]");
+    defer {
+        for (native) |member| {
+            a.free(member.provider);
+            a.free(member.model);
+        }
+        a.free(native);
+    }
+    try std.testing.expectEqual(@as(usize, 2), native.len);
+    try std.testing.expect(!catalog.loaded);
+    try std.testing.expectError(error.Cancelled, dispatchExternalCatalog(st, a, .{ .dispatch = &token }));
+}
+
+test "G4d G5R5-01: shutdown cancels an active Direct browser request and retains the registry until the planner exits" {
+    if (builtin.os.tag != .windows) return @import("platform.zig").skip("external CLI dispatch in Direct requires Windows");
+    const Fixture = struct {
+        state: *CoreState,
+        resume_agent: std.atomic.Value(bool) = .init(false),
+        saw_cancel: std.atomic.Value(bool) = .init(false),
+
+        fn run(ctx: ?*anyopaque, a: std.mem.Allocator, _: std.Io, _: planner.PlannedTask, req: external_agents.RunRequest, _: sandbox.Sandbox) !external_agents.RunOutcome {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            const bridge = req.order_bridge orelse return error.MissingOrderBridge;
+            const registry = &self.state.browser_registry;
+            registry.mutex.lock();
+            const service = registry.services.items[0];
+            registry.mutex.unlock();
+            const attachment = try service.attachHost(a, "g4d-fixture");
+            defer a.free(attachment);
+            const args = try std.json.Stringify.valueAlloc(a, .{ .session_id = service.session_id, .action = "list" }, .{});
+            defer a.free(args);
+            if (@import("order_tool_bridge.zig").postTool(a, bridge.url, bridge.token, "browser_tabs", args, false)) |response| {
+                a.free(response);
+            } else |e| {
+                // Shutdown interrupts the socket as well as the browser request.
+                if (req.is_cancelled_fn == null or !req.is_cancelled_fn.?(req.cancelled_ctx)) return e;
+            }
+            self.saw_cancel.store(req.is_cancelled_fn != null and req.is_cancelled_fn.?(req.cancelled_ctx), .release);
+            const deadline = GetTickCount64() +| 7_000;
+            while (!self.resume_agent.load(.acquire) and GetTickCount64() < deadline) Sleep(5);
+            return error.Cancelled;
+        }
+    };
+    var handle: ?*anyopaque = null;
+    try std.testing.expectEqual(@as(c_int, 0), da_core_init(&handle, ":memory:"));
+    const st: *CoreState = @ptrCast(@alignCast(handle.?));
+    var fixture = Fixture{ .state = st };
+    defer {
+        fixture.resume_agent.store(true, .release);
+        if (handle != null) _ = da_core_shutdown(handle);
+    }
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(std.testing.io, ".", std.testing.allocator);
+    defer std.testing.allocator.free(root);
+    var previous_root_buf: [4096]u8 = undefined;
+    const previous_root = workspace.getWorkspaceRoot(&previous_root_buf);
+    try workspace.setWorkspaceRootChecked(root);
+    defer workspace.setWorkspaceRoot(previous_root);
+    try external_registry.store(st.catalog.db, "[{\"provider\":\"agent:codex\",\"cli\":\"codex\",\"exe\":\"C:/mock/codex.exe\",\"version\":\"0.170.0\",\"session\":\"suscripcion\",\"models\":[{\"slug\":\"default\"}]}]", health.nowSeconds(st.catalog.db));
+    st.external_capture_fn = G4DetectionFixture.blockedCapture;
+    st.external_run_fn = Fixture.run;
+    st.external_run_ctx = &fixture;
+    try std.testing.expectEqual(@as(c_int, 0), da_set_permission_config(handle, "{\"mode\":\"autonomous\"}"));
+    try std.testing.expectEqual(@as(c_int, 0), da_set_direct_mode(handle, 1));
+    try std.testing.expectEqual(@as(c_int, 0), da_exec_set_model(handle, "agent:codex", "default"));
+    var order: ?*anyopaque = null;
+    try std.testing.expectEqual(@as(c_int, 0), da_order_submit_async(handle, "Lista las pestañas", "g4d", null, &order));
+    const deadline = GetTickCount64() +| 3_000;
+    const service = while (GetTickCount64() < deadline) {
+        st.browser_registry.mutex.lock();
+        const found = for (st.browser_registry.services.items) |service| {
+            if (service.pendingCount() != 0) break service;
+        } else null;
+        st.browser_registry.mutex.unlock();
+        if (found) |service| break service;
+        Sleep(5);
+    } else return error.BrowserRequestNeverQueued;
+
+    const started = GetTickCount64();
+    const result = da_core_shutdown(handle);
+    if (result == 0) handle = null;
+    try std.testing.expectEqual(@as(c_int, 4), result);
+    try std.testing.expect(GetTickCount64() - started < 5_000);
+    try std.testing.expect(fixture.saw_cancel.load(.acquire));
+    try std.testing.expectEqual(@as(usize, 0), service.pendingCount());
+    try std.testing.expectEqual(@as(usize, 1), st.browser_registry.services.items.len);
+    try std.testing.expectError(error.Cancelled, st.browser_registry.acquire(service.owner));
+
+    fixture.resume_agent.store(true, .release);
+    try std.testing.expectEqual(@as(c_int, 0), da_core_shutdown(handle));
+    handle = null;
+}
+
+test "G4e G5R6-02: core shutdown expires while another call holds plan_mutex" {
+    const Fixture = struct {
+        entered: std.atomic.Value(bool) = .init(false),
+        release: std.atomic.Value(bool) = .init(false),
+
+        fn hold(self: *@This(), mutex: *sync.Mutex) void {
+            mutex.lock();
+            defer mutex.unlock();
+            const deadline = GetTickCount64() +| 4_000;
+            self.entered.store(true, .release);
+            while (!self.release.load(.acquire) and GetTickCount64() < deadline) Sleep(5);
+        }
+    };
+    var handle: ?*anyopaque = null;
+    try std.testing.expectEqual(@as(c_int, 0), da_core_init(&handle, ":memory:"));
+    defer if (handle != null) {
+        _ = da_core_shutdown(handle);
+    };
+    const state: *CoreState = @ptrCast(@alignCast(handle.?));
+    var fixture = Fixture{};
+    {
+        const holder = try std.Thread.spawn(.{}, Fixture.hold, .{ &fixture, &state.plan_mutex });
+        defer {
+            fixture.release.store(true, .release);
+            holder.join();
+        }
+        const ready_deadline = GetTickCount64() +| 1_000;
+        while (!fixture.entered.load(.acquire) and GetTickCount64() < ready_deadline) Sleep(5);
+        try std.testing.expect(fixture.entered.load(.acquire));
+
+        const started = GetTickCount64();
+        const rc = da_core_shutdown(handle);
+        const elapsed = GetTickCount64() - started;
+        if (rc == 0) handle = null;
+        try std.testing.expectEqual(@intFromEnum(DaResult.internal), rc);
+        try std.testing.expect(elapsed >= 2_000 and elapsed < 3_000);
+    }
+    var order: ?*anyopaque = null;
+    try std.testing.expectEqual(@intFromEnum(DaResult.invalid_state), da_order_submit_async(handle, "Plan", "g4e", null, &order));
+    try std.testing.expectEqual(@as(c_int, 0), da_core_shutdown(handle));
+    handle = null;
+}
+
+test "G4d G5R5-01: a stalled app server yields shutdown code 4 and is reclaimed on retry" {
+    const Fixture = struct {
+        var entered: std.atomic.Value(bool) = .init(false);
+        var release: std.atomic.Value(bool) = .init(false);
+
+        fn spawn(_: std.mem.Allocator, _: []const u8, _: []const []const u8, _: []const u8, _: u32, _: usize, _: ?executor.StreamSink, _: ?*anyopaque, _: []const u8) executor.ExecutorError!executor.RunResult {
+            entered.store(true, .release);
+            const deadline = GetTickCount64() +| 7_000;
+            while (!release.load(.acquire) and GetTickCount64() < deadline) Sleep(5);
+            return error.SpawnFailed;
+        }
+    };
+    Fixture.entered.store(false, .release);
+    Fixture.release.store(false, .release);
+    var handle: ?*anyopaque = null;
+    try std.testing.expectEqual(@as(c_int, 0), da_core_init(&handle, ":memory:"));
+    defer {
+        Fixture.release.store(true, .release);
+        if (handle != null) _ = da_core_shutdown(handle);
+    }
+    const st: *CoreState = @ptrCast(@alignCast(handle.?));
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(std.testing.io, ".", std.testing.allocator);
+    defer std.testing.allocator.free(root);
+    const a = st.arena.child_allocator;
+    const service = try st.browser_registry.acquire(.{ .order_id = 1, .space_id = 0, .workspace_root = root });
+    const app_server = @import("app_server.zig");
+    const config = try app_server.Config.forCommand(a, root, "node", &.{"server.js"}, root);
+    const server = try service.app_servers.start(config, .local, Fixture.spawn);
+    service.app_servers.done(server);
+    service.release();
+    const start_deadline = GetTickCount64() +| 2_000;
+    while (!Fixture.entered.load(.acquire) and GetTickCount64() < start_deadline) Sleep(5);
+    try std.testing.expect(Fixture.entered.load(.acquire));
+    const started = GetTickCount64();
+    const result = da_core_shutdown(handle);
+    if (result == 0) handle = null;
+    try std.testing.expectEqual(@as(c_int, 4), result);
+    try std.testing.expect(GetTickCount64() - started < 5_000);
+    try std.testing.expect(server.stop_requested.load(.acquire));
+    try std.testing.expect(!server.finished.load(.acquire));
+    Fixture.release.store(true, .release);
+    try std.testing.expectEqual(@as(c_int, 0), da_core_shutdown(handle));
+    handle = null;
+}
+
+test "G4d G5R5-02: cancelling Mejor de N during cold CLI selection persists cancelled" {
+    var handle: ?*anyopaque = null;
+    try std.testing.expectEqual(@as(c_int, 0), da_core_init(&handle, ":memory:"));
+    defer _ = da_core_shutdown(handle);
+    const st: *CoreState = @ptrCast(@alignCast(handle.?));
+    const text = "Implementa una función Zig";
+    const parent_id = try superagent.Superagent.insertOrderRow(st.db_conn, "g4d", text, "planned", 1);
+    var rec: OrderRecord = .{
+        .id = parent_id,
+        .db_id = parent_id,
+        .text = text,
+        .project_id = "g4d",
+        .status = .planned,
+        .plan_json = null,
+        .outcome = null,
+        .questions = &.{},
+        .created_at = 1,
+    };
+    const a = std.testing.allocator;
+    var mock = planner.MockPlanner.init(a);
+    var outcome: superagent.OrderOutcome = .{
+        .allocator = a,
+        .order_id = parent_id,
+        .plan_id = null,
+        .status = .planned,
+        .plan = try mock.backend().plan(a, text, &.{}, null),
+        .assignments = &.{},
+        .discovery_needed = &.{},
+        .discovery_missing = &.{},
+        .discovery_needed_resources = &.{},
+    };
+    defer outcome.deinit();
+    try st.dispatch_registry.begin(parent_id, true, GetTickCount64());
+    defer st.dispatch_registry.finish(parent_id, true);
+    const token = try live_worker.CancellationToken.create(std.heap.page_allocator);
+    defer token.release();
+    try std.testing.expect(st.dispatch_registry.attachCancellationToken(parent_id, token));
+    const Capture = struct {
+        var victim: ?*live_worker.CancellationToken = null;
+
+        fn run(allocator: std.mem.Allocator, argv: []const []const u8, cwd: ?[]const u8) !providers.github.CmdCapture {
+            victim.?.cancel();
+            return G4DetectionFixture.blockedCapture(allocator, argv, cwd);
+        }
+    };
+    G4DetectionFixture.entered.store(false, .release);
+    G4DetectionFixture.complete.store(false, .release);
+    defer G4DetectionFixture.complete.store(true, .release);
+    Capture.victim = token;
+    st.external_capture_fn = Capture.run;
+    st.external_resolve_fn = G4DetectionFixture.resolve;
+
+    const result = runBestOfN(st, &rec, st.db_conn, &outcome, 2, "[{\"provider\":\"Ollama\",\"model\":\"local\"},{\"provider\":\"agent:claude-code\",\"model\":\"sonnet\"}]");
+    try std.testing.expect(G4DetectionFixture.entered.load(.acquire));
+    try std.testing.expect(token.isCancelled());
+    if (result != .ok) std.debug.print("Best-of-N returned {s}: {s}\n", .{ @tagName(result), last_error_buf[0..last_error_len] });
+    try std.testing.expectEqual(superagent.OrderStatus.cancelled, rec.status);
+    try std.testing.expectEqual(DaResult.ok, result);
+    const stmt = try st.db_conn.prepare("SELECT count(*) FROM events WHERE order_id = ? AND (kind = 'order_failed' OR payload_json LIKE '%insufficient_distinct_providers%')");
+    defer st.db_conn.finalize(stmt);
+    try db.bindInt(stmt, 1, parent_id);
+    try std.testing.expectEqual(@as(c_int, db.c.SQLITE_ROW), db.c.sqlite3_step(stmt));
+    try std.testing.expectEqual(@as(i64, 0), db.c.sqlite3_column_int64(stmt, 0));
 }

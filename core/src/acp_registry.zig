@@ -342,8 +342,10 @@ fn installNpx(a: std.mem.Allocator, data_dir: []const u8, agent: *const Agent, n
     try std.Io.Dir.cwd().createDirPath(io, dir);
     errdefer std.Io.Dir.cwd().deleteTree(io, dir) catch {};
 
+    // En Windows `npx` es un .cmd y va tras `cmd.exe /d /s /c`; en POSIX el
+    // propio `npx` es argv[0] (antes se repetia: `npx npx -y paquete`).
     const use_cmd = builtin.os.tag == .windows;
-    const argc = (if (use_cmd) 4 else 1) + 3 + npx.args.len;
+    const argc = (if (use_cmd) 4 else 0) + 3 + npx.args.len;
     const argv = try a.alloc([]const u8, argc);
     var i: usize = 0;
     if (use_cmd) {
@@ -352,9 +354,6 @@ fn installNpx(a: std.mem.Allocator, data_dir: []const u8, agent: *const Agent, n
         argv[i + 2] = try a.dupe(u8, "/s");
         argv[i + 3] = try a.dupe(u8, "/c");
         i += 4;
-    } else {
-        argv[i] = try a.dupe(u8, "npx");
-        i += 1;
     }
     argv[i] = try a.dupe(u8, "npx");
     argv[i + 1] = try a.dupe(u8, "-y");

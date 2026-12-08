@@ -52,6 +52,7 @@ struct CoreApi {
   // --- Ciclo de vida ---
   int (*core_init)(void **, const char *) = nullptr;
   int (*core_shutdown)(void *) = nullptr;
+  int (*core_shutdown_for_exit_v1)(void *) = nullptr;
   const char *(*core_version)(void) = nullptr;
   const char *(*build_identity_v1)(void) = nullptr;
   int (*last_error)(char **) = nullptr;
@@ -191,6 +192,9 @@ struct CoreApi {
   // E1.13 multi-cuenta: edita prioridad/cuota/estado de una clave.
   int (*key_set_meta)(void *, const char *, const char *, int, int,
                       const char *) = nullptr;
+  // Estado de facturación por clave ('unknown'|'free'|'billed').
+  int (*key_set_billing)(void *, const char *, const char *,
+                         const char *) = nullptr;
   int (*models_list_json)(void *, char **) = nullptr;
   int (*models_discover)(void *, int *) = nullptr;
   int (*model_register)(void *, const char *, const char *, int, int) = nullptr;
@@ -313,7 +317,7 @@ public:
   ~CoreClient();
 
   bool StartCoreProcess();
-  void StopCoreProcess();
+  void StopCoreProcess(bool callers_still_running = false);
   bool RestartCoreProcess();
   void CheckProcessHealth();
   void SetRemoteStopHook(std::function<void()> hook) {
@@ -327,10 +331,13 @@ public:
   CoreStatus GetStatus() const;
 
   bool EngineReady() const {
-    return m_hCoreDll != nullptr && m_coreEngineHandle != nullptr;
+    return m_hCoreDll != nullptr && Handle() != nullptr;
   }
   const CoreApi &Api() const { return m_api; }
-  void *Handle() const { return m_coreEngineHandle; }
+  void *Handle() const {
+    return m_coreShutdown == EngineShutdown::active ? m_coreEngineHandle
+                                                    : nullptr;
+  }
 
   // Ruta del runtime.db en uso (catalog.db y ledger.db son hermanos suyos).
   const std::string &RuntimeDbPath() const { return m_runtimeDbPath; }
@@ -355,6 +362,7 @@ public:
   std::string LastEngineError() const;
 
 private:
+  enum class EngineShutdown { active, pending, complete };
   void ResolveApi();
   void LoadGovernanceMode();
 
@@ -365,6 +373,7 @@ private:
   std::wstring m_coreExePath;
   HMODULE m_hCoreDll = nullptr;
   void *m_coreEngineHandle = nullptr;
+  std::atomic<EngineShutdown> m_coreShutdown{EngineShutdown::active};
   CoreApi m_api;
   std::function<void()> m_remoteStopHook;
   std::function<void()> m_browserStopHook;

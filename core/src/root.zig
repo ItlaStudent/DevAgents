@@ -157,6 +157,9 @@ pub const pricing_revalidator = @import("pricing_revalidator.zig");
 /// C API exports (Fase 7 — frontera C pura entre núcleo Zig e IDE C++/Qt).
 pub const c_api = @import("c_api.zig");
 pub const remote_server = @import("remote_server.zig");
+/// A2: puente MCP por orden — las herramientas browser_*/de archivo de una CLI
+/// externa entran por el mismo ejecutor gobernado que las nativas.
+pub const order_tool_bridge = @import("order_tool_bridge.zig");
 pub const doctor = @import("doctor.zig");
 /// Tanda 5 (F0.4): actualizador «avisar y aplicar al cerrar».
 pub const updater = @import("updater.zig");
@@ -324,6 +327,7 @@ test {
     _ = @import("quality_pipeline.zig");
     _ = @import("cli_worker.zig");
     _ = @import("acp_client.zig");
+    _ = @import("codex_app_server.zig");
     _ = @import("acp_registry.zig");
     _ = @import("headless_adapter.zig");
     _ = @import("external_session.zig");
@@ -363,6 +367,7 @@ test {
     _ = @import("subagent.zig");
     _ = @import("engine_process.zig");
     _ = @import("remote_server.zig");
+    _ = @import("order_tool_bridge.zig");
     _ = @import("doctor.zig");
     _ = @import("updater.zig");
     _ = @import("github_poller.zig");

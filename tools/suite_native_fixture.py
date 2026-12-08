@@ -144,6 +144,7 @@ def main():
             print(f'TEST_RUNNER_LOG={log_path}', file=sys.stderr, flush=True)
         try:
             code = run(command, env, root, native, log_path)
+            echo_test_failures(log_path)
             print(f"TEST_CHILD_EXIT={code} ELAPSED_S={time.monotonic() - started:.3f} BIN={command[0]}", file=sys.stderr, flush=True)
             if "--listen=-" in command:
                 # The test executable has finished the protocol. Signal EOF
@@ -203,6 +204,32 @@ def remove_worktrees(root):
                 print(f"TEST_WORKTREE_REMOVED={worktree}", file=sys.stderr, flush=True)
         subprocess.run(["git", "-C", str(repo), "worktree", "prune"],
                        stdout=sys.stderr, stderr=sys.stderr, check=True)
+
+
+FAILURE_MARKERS = re.compile(r"expected .*, found|error: |panic|TestExpected|TestUnexpected|\.zig:\d+:\d+: 0x")
+ECHO_MAX_LINES = 120
+
+
+def echo_test_failures(log_path):
+    """Copies the failure lines of the test binary's log to the visible output.
+
+    The binary's stderr goes to the suite-cleanup log (see run_child); in CI that
+    log only travels as an artifact, so a failing test showed its name but not
+    its cause. Passing runs print nothing here.
+    """
+    if not log_path or not Path(log_path).is_file():
+        return
+    text = Path(log_path).read_text(encoding='utf-8', errors='replace')
+    if not FAILURE_MARKERS.search(text):
+        return
+    lines = text.splitlines()
+    shown = lines[:ECHO_MAX_LINES]
+    print("TEST_FAILURE_LOG_BEGIN", file=sys.stderr, flush=True)
+    for line in shown:
+        print("  " + line, file=sys.stderr)
+    if len(lines) > len(shown):
+        print(f"  ... {len(lines) - len(shown)} lineas mas en {log_path}", file=sys.stderr)
+    print("TEST_FAILURE_LOG_END", file=sys.stderr, flush=True)
 
 
 def run_child(command, env, root, log_path):

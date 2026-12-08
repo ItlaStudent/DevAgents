@@ -65,7 +65,7 @@ pub const GitHubPoller = struct {
             transport.http_fn = self.gitea.http_fn;
             transport.http_ctx = self.gitea.http_ctx;
             transport.auth_header = ship_flow.resolveForgeAuth(&self.gh, self.allocator, kind, host) catch |e| {
-                self.gh.setLastError(@errorName(e), "forge credential unavailable");
+                self.gh.setLastError(if (e == error.GitCredentialTimeout) ship_flow.git_credential_timeout_message else @errorName(e), "forge credential unavailable");
                 return null;
             };
             if (transport.auth_header == null) {
@@ -90,7 +90,7 @@ pub const GitHubPoller = struct {
         transport.http_fn = self.gitea.http_fn;
         transport.http_ctx = self.gitea.http_ctx;
         transport.auth_header = ship_flow.resolveGiteaAuth(&self.gh, self.allocator, host) catch |e| {
-            self.gh.setLastError(@errorName(e), "forge credential unavailable");
+            self.gh.setLastError(if (e == error.GitCredentialTimeout) ship_flow.git_credential_timeout_message else @errorName(e), "forge credential unavailable");
             return null;
         };
         if (transport.auth_header == null) {

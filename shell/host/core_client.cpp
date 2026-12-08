@@ -98,6 +98,7 @@ void CoreClient::ResolveApi() {
   Resolve(m, "da_browser_control_v1", m_api.browser_control_v1);
   Resolve(m, "da_process_control_v1", m_api.process_control_v1);
   Resolve(m, "da_core_shutdown", m_api.core_shutdown);
+  Resolve(m, "da_core_shutdown_for_exit_v1", m_api.core_shutdown_for_exit_v1);
   Resolve(m, "da_core_version", m_api.core_version);
   Resolve(m, "da_build_identity_v1", m_api.build_identity_v1);
   Resolve(m, "da_last_error", m_api.last_error);
@@ -202,6 +203,7 @@ void CoreClient::ResolveApi() {
   Resolve(m, "da_key_remove", m_api.key_remove);
   Resolve(m, "da_keys_json", m_api.keys_json);
   Resolve(m, "da_key_set_meta", m_api.key_set_meta);
+  Resolve(m, "da_key_set_billing", m_api.key_set_billing);
   Resolve(m, "da_models_list_json", m_api.models_list_json);
   Resolve(m, "da_models_selection_v1_json", m_api.models_selection_v1_json);
   Resolve(m, "da_model_preferences_set_v1_json",
@@ -284,7 +286,7 @@ void CoreClient::ResolveApi() {
 
 bool CoreClient::SetWorkspaceRoot(const std::wstring &root,
                                   std::string &error) {
-  if (!m_coreEngineHandle || !m_api.set_workspace_root) {
+  if (!Handle() || !m_api.set_workspace_root) {
     error = "El motor no está disponible.";
     return false;
   }
@@ -461,7 +463,7 @@ bool CoreClient::SetGovernanceMode(const std::string &mode) {
   // "Prioriza pago" cambiaba la etiqueta de la barra de estado y nada más — el
   // ruteo seguía en hybrid, con los modelos gratuitos por delante. El archivo
   // se conserva como espejo para poder pintar el estado sin llamar al motor.
-  if (m_api.set_governance_mode && m_coreEngineHandle) {
+  if (m_api.set_governance_mode && Handle()) {
     m_api.set_governance_mode(m_coreEngineHandle, mode.c_str());
   }
 
@@ -509,7 +511,7 @@ CoreResult CoreClient::CallJson(int (*fn)(void *, char **)) const {
         "La funcion solicitada no esta disponible en devagents_core.dll";
     return res;
   }
-  if (!m_coreEngineHandle) {
+  if (!Handle()) {
     res.error =
         m_initError.empty() ? "El motor no esta inicializado" : m_initError;
     return res;
@@ -530,7 +532,7 @@ CoreResult CoreClient::CallJson(int (*fn)(void *, const char *, char **),
         "La funcion solicitada no esta disponible en devagents_core.dll";
     return res;
   }
-  if (!m_coreEngineHandle) {
+  if (!Handle()) {
     res.error =
         m_initError.empty() ? "El motor no esta inicializado" : m_initError;
     return res;
@@ -585,7 +587,7 @@ bool CoreClient::StartCoreProcess() {
   return false;
 }
 
-void CoreClient::StopCoreProcess() {
+void CoreClient::StopCoreProcess(bool callers_still_running) {
   if (m_browserStopHook)
     m_browserStopHook();
   if (m_remoteStopHook)
@@ -595,15 +597,25 @@ void CoreClient::StopCoreProcess() {
     CloseHandle(m_hProcess);
     m_hProcess = nullptr;
   }
-  if (m_hCoreDll && m_coreEngineHandle) {
-    if (m_api.core_shutdown)
-      m_api.core_shutdown(m_coreEngineHandle);
-    m_coreEngineHandle = nullptr;
-  }
-  if (m_hCoreDll) {
-    FreeLibrary(m_hCoreDll);
-    m_hCoreDll = nullptr;
-    m_api = CoreApi{};
+  // Provider threads can outlive shutdown. Windows releases the module at
+  // process exit. Keep the handles and API so an incomplete shutdown can retry.
+  if (m_coreEngineHandle && m_coreShutdown != EngineShutdown::complete) {
+    m_coreShutdown = EngineShutdown::pending;
+    if (callers_still_running) {
+      const auto shutdown = m_api.core_shutdown_for_exit_v1;
+      int result = shutdown ? shutdown(m_coreEngineHandle) : -1;
+      // Retry the bounded drain without releasing state held by a live lane.
+      if (result == 4)
+        result = shutdown(m_coreEngineHandle);
+      if (result != 0)
+        std::cerr << "[DEVAGENTS_CORE] exit shutdown incomplete\n";
+      else
+        m_coreShutdown = EngineShutdown::complete;
+    } else if (m_api.core_shutdown &&
+               m_api.core_shutdown(m_coreEngineHandle) == 0)
+      m_coreShutdown = EngineShutdown::complete;
+    else
+      std::cerr << "[DEVAGENTS_CORE] shutdown incomplete; DLL kept loaded\n";
   }
   m_dwPid = 0;
   m_isSupervised = false;
@@ -675,7 +687,7 @@ CoreStatus CoreClient::GetStatus() const {
     status.lastError = m_lastError;
     status.initError = m_initError;
   }
-  status.coreHandle = m_coreEngineHandle;
+  status.coreHandle = Handle();
   status.lastError = m_lastError;
   status.governanceMode = m_governanceMode;
   // la version de producto la publica el propio motor
@@ -691,7 +703,7 @@ CoreStatus CoreClient::GetStatus() const {
       status.version = ver;
   }
 
-  if (!m_coreEngineHandle)
+  if (!Handle())
     return status;
 
   // QA 10-nov: el modelo que TRABAJA es el del ejecutor (Directo usa ese;

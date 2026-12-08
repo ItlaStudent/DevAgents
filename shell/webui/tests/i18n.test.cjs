@@ -18,6 +18,6 @@ assert.equal(translate('HOY · 19'), 'Today · 19');
 assert.equal(translate('Responde solo: tres'), null, 'el texto del usuario no tiene traducción');
 assert.equal(translate('gpt-6.1-sol'), null);
 assert(Object.keys(EN_EXACT).length > 400, 'el diccionario cubre la cabina');
-for (const [k, v] of Object.entries(EN_EXACT)) assert(v && v !== k || /^(Auto|Hooks|Manual|Monitor|Plan|Plugins|Skills|Terminal|Personal)$/.test(k), `traducción vacía o idéntica: ${k}`);
+for (const [k, v] of Object.entries(EN_EXACT)) assert(v && v !== k || /^(Auto|Hooks|Manual|Monitor|Plan|Plugins|Skills|Terminal|Personal|No|Tutor)$/.test(k), `traducción vacía o idéntica: ${k}`);
 for (const [re] of EN_PATTERNS) assert(re instanceof RegExp && re.source.startsWith('^') && re.source.endsWith('$'), `patrón sin anclar: ${re}`);
 console.log(`I18N: ${Object.keys(EN_EXACT).length} frases y ${EN_PATTERNS.length} patrones PASS`);

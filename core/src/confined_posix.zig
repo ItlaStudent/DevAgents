@@ -9,6 +9,16 @@ const std = @import("std");
 const builtin = @import("builtin");
 const c = std.c;
 const stat = @import("providers").posix_stat;
+const confined_fs = @import("confined_fs.zig");
+const siblingTemporary = confined_fs.siblingTemporary;
+extern "c" fn renameat(c.fd_t, [*:0]const u8, c.fd_t, [*:0]const u8) c_int;
+extern "c" fn fchown(c.fd_t, c.uid_t, c.gid_t) c_int;
+extern "c" fn flistxattr(c.fd_t, ?[*]u8, usize) isize;
+extern "c" fn fgetxattr(c.fd_t, [*:0]const u8, ?[*]u8, usize) isize;
+extern "c" fn fsetxattr(c.fd_t, [*:0]const u8, [*]const u8, usize, c_int) c_int;
+extern "c" fn flock(c.fd_t, c_int) c_int;
+
+const lock_exclusive_nonblocking = 2 | 4; // LOCK_EX | LOCK_NB
 
 pub const Identity = extern struct { volume: u64, file: [16]u8 };
 
@@ -39,6 +49,59 @@ pub fn identity(fd: c.fd_t) !Identity {
 
 fn sameIdentity(x: Identity, y: Identity) bool {
     return x.volume == y.volume and std.mem.eql(u8, &x.file, &y.file);
+}
+
+fn sameVersion(x: stat.Metadata, y: stat.Metadata) bool {
+    return sameFileSize(x, y) and x.mtime_sec == y.mtime_sec and x.mtime_nsec == y.mtime_nsec;
+}
+
+fn sameFileSize(x: stat.Metadata, y: stat.Metadata) bool {
+    return x.dev == y.dev and x.ino == y.ino and x.size == y.size;
+}
+
+const FileVersion = struct { stamp: stat.Metadata, digest: confined_fs.SaveDigest };
+
+fn captureVersion(fd: c.fd_t, before: stat.Metadata) !FileVersion {
+    if (before.size < 0 or c.lseek(fd, 0, c.SEEK.SET) < 0) return error.ReadFailed;
+    var hash = confined_fs.SaveHash.init(.{});
+    var buffer: [16 * 1024]u8 = undefined;
+    var remaining: u64 = @intCast(before.size);
+    while (remaining != 0) {
+        const count = c.read(fd, &buffer, @intCast(@min(remaining, buffer.len)));
+        if (count < 0 and isErr(.INTR)) continue;
+        if (count < 0) return error.ReadFailed;
+        if (count == 0) return error.FileChanged;
+        hash.update(buffer[0..@intCast(count)]);
+        remaining -= @intCast(count);
+    }
+    if (!sameVersion(before, try stat.get(fd, null))) return error.FileChanged;
+    var digest: confined_fs.SaveDigest = undefined;
+    hash.final(&digest);
+    return .{ .stamp = before, .digest = digest };
+}
+
+fn copyExtendedAttributes(a: std.mem.Allocator, from: c.fd_t, to: c.fd_t) !void {
+    const list_size = flistxattr(from, null, 0);
+    if (list_size < 0 and isErr(.OPNOTSUPP)) return;
+    if (list_size < 0) return error.MetadataCopyFailed;
+    if (list_size == 0) return;
+    const list = try a.alloc(u8, @intCast(list_size));
+    defer a.free(list);
+    const len = flistxattr(from, list.ptr, list.len);
+    if (len < 0) return error.MetadataCopyFailed;
+    var offset: usize = 0;
+    while (offset < len) {
+        const tail = list[offset..@intCast(len)];
+        const end = std.mem.indexOfScalar(u8, tail, 0) orelse return error.MetadataCopyFailed;
+        const name = tail[0..end :0];
+        offset += end + 1;
+        const value_size = fgetxattr(from, name, null, 0);
+        if (value_size < 0) return error.MetadataCopyFailed;
+        const value = try a.alloc(u8, @intCast(value_size));
+        defer a.free(value);
+        const count = fgetxattr(from, name, value.ptr, value.len);
+        if (count != value_size or fsetxattr(to, name, value.ptr, value.len, 0) != 0) return error.MetadataCopyFailed;
+    }
 }
 
 fn kind(fd: c.fd_t) !u32 {
@@ -218,6 +281,11 @@ pub const Root = struct {
         try validateRelative(relative);
         var result: Mutation = .{ .root = self };
         errdefer result.deinit();
+        var temporary_created = false;
+        errdefer if (temporary_created) {
+            if (c.unlinkat(result.parent, result.name.?, 0) != 0)
+                std.log.warn("no se pudo borrar el temporal confinado: errno={d}", .{errno()});
+        };
         var parts = std.mem.splitAny(u8, relative, "/\\");
         var parent = self.dir().handle;
         const exclusive = mode == .exclusive or mode == .exclusive_temporary;
@@ -225,6 +293,10 @@ pub const Root = struct {
         while (parts.next()) |part| {
             const last = parts.peek() == null;
             const directory = !last or mode == .directory or mode == .delete_directory;
+            if (last) {
+                result.name = try self.allocator.dupeZ(u8, part);
+                result.parent = parent;
+            }
             const fd = if (directory) blk: {
                 if (create) {
                     const z = try self.allocator.dupeZ(u8, part);
@@ -236,7 +308,11 @@ pub const Root = struct {
                 try openChild(self.allocator, parent, part, .{ .ACCMODE = .RDONLY, .NOFOLLOW = true, .CLOEXEC = true, .NONBLOCK = true }, 0)
             else
                 try openChild(self.allocator, parent, part, .{
-                    .ACCMODE = if (mode == .existing) .RDWR else .WRONLY,
+                    .ACCMODE = switch (mode) {
+                        .edit, .replace => .RDONLY,
+                        .existing => .RDWR,
+                        else => .WRONLY,
+                    },
                     .CREAT = create,
                     .EXCL = exclusive,
                     .NOFOLLOW = true,
@@ -244,17 +320,24 @@ pub const Root = struct {
                     .NONBLOCK = true,
                 }, 0o600);
             errdefer _ = c.close(fd);
+            errdefer if (last and mode == .exclusive_temporary) {
+                if (c.unlinkat(parent, result.name.?, 0) != 0)
+                    std.log.warn("no se pudo borrar el temporal confinado: errno={d}", .{errno()});
+            };
             const k = try kind(fd);
             if (directory != (k == c.S.IFDIR)) return error.SandboxDenied;
             if (!directory and k != c.S.IFREG) return error.SandboxDenied;
             // T9 fase B: borrar un enlace duro solo quita ese nombre (el
             // contenido del otro no cambia); leerlo o escribirlo sigue negado.
             if (!directory and mode != .delete_file) try rejectHardLinks(fd);
-            try result.handles.append(self.allocator, fd);
-            if (last) {
-                result.name = try self.allocator.dupeZ(u8, part);
-                result.parent = parent;
+            if (last and mode == .exclusive_temporary) {
+                if (flock(fd, lock_exclusive_nonblocking) != 0) return error.OpenFailed;
+                const opened = try stat.get(fd, null);
+                const named = try stat.get(parent, result.name.?);
+                if (!sameVersion(opened, named)) return error.FileChanged;
             }
+            try result.handles.append(self.allocator, fd);
+            temporary_created = last and mode == .exclusive_temporary;
             parent = fd;
         }
         result.object = try identity(result.handle());
@@ -263,9 +346,31 @@ pub const Root = struct {
     }
 
     pub fn writeFile(self: *const Root, relative: []const u8, data: []const u8) !void {
-        var file = try self.openMutation(relative, .open_or_create);
-        defer file.deinit();
-        try file.writeAll(data);
+        try self.replaceFile(relative, data, null);
+    }
+
+    fn openReplacement(self: *const Root, relative: []const u8) !?Mutation {
+        var file = self.openMutation(relative, .replace) catch |err| switch (err) {
+            error.FileNotFound => return null,
+            else => return err,
+        };
+        errdefer file.deinit();
+        file.version = try captureVersion(file.handle(), try stat.get(file.handle(), null));
+        return file;
+    }
+
+    pub fn replaceFile(self: *const Root, relative: []const u8, data: []const u8, existing: ?*Mutation) !void {
+        try validateRelative(relative);
+        var opened = if (existing == null) try self.openReplacement(relative) else null;
+        defer if (opened) |*file| file.deinit();
+        const target = existing orelse if (opened) |*file| file else null;
+        const sibling = try siblingTemporary(self.allocator, relative);
+        defer self.allocator.free(sibling);
+        var temporary = try self.openMutation(sibling, .exclusive_temporary);
+        defer temporary.deinit();
+        errdefer temporary.discardTemporary();
+        try temporary.writeAll(data);
+        try temporary.publish(relative, target);
     }
 
     pub fn createDirPath(self: *const Root, relative: []const u8) !void {
@@ -283,10 +388,14 @@ pub const Root = struct {
         const input = try source.open(from);
         defer _ = c.close(input.handle);
         if (try kind(input.handle) != c.S.IFREG) return error.SandboxDenied;
-        var output = try self.openMutation(to, .open_or_create);
+        try validateRelative(to);
+        var target = try self.openReplacement(to);
+        defer if (target) |*file| file.deinit();
+        const sibling = try siblingTemporary(self.allocator, to);
+        defer self.allocator.free(sibling);
+        var output = try self.openMutation(sibling, .exclusive_temporary);
         defer output.deinit();
-        try output.validate();
-        if (c.ftruncate(output.handle(), 0) != 0) return error.WriteFailed;
+        errdefer output.discardTemporary();
         var buffer: [65536]u8 = undefined;
         while (true) {
             const n = c.read(input.handle, &buffer, buffer.len);
@@ -294,6 +403,7 @@ pub const Root = struct {
             if (n == 0) break;
             try writeAllFd(output.handle(), buffer[0..@intCast(n)]);
         }
+        try output.publish(to, if (target) |*file| file else null);
     }
 
     pub fn readFileAlloc(self: *const Root, a: std.mem.Allocator, relative: []const u8, max: usize) ![]u8 {
@@ -352,6 +462,7 @@ pub const Mutation = struct {
     root: *const Root,
     handles: std.ArrayList(c.fd_t) = .empty,
     object: Identity = undefined,
+    version: ?FileVersion = null,
     /// Leaf name and its (retained) parent fd, for unlinkat.
     name: ?[:0]u8 = null,
     parent: c.fd_t = -1,
@@ -383,9 +494,16 @@ pub const Mutation = struct {
         if (!sameIdentity(now, self.object)) return error.RootChanged;
     }
 
-    pub fn readAlloc(self: *const Mutation, a: std.mem.Allocator, max: usize) ![]u8 {
+    pub fn readAlloc(self: *Mutation, a: std.mem.Allocator, max: usize) ![]u8 {
         try self.validate();
-        return readHandleAlloc(self.handle(), a, max);
+        const before = try stat.get(self.handle(), null);
+        const data = try readHandleAlloc(self.handle(), a, max);
+        errdefer a.free(data);
+        if (before.size != data.len or !sameVersion(before, try stat.get(self.handle(), null))) return error.FileChanged;
+        var digest: confined_fs.SaveDigest = undefined;
+        confined_fs.SaveHash.hash(data, &digest, .{});
+        self.version = .{ .stamp = before, .digest = digest };
+        return data;
     }
 
     pub fn writeAll(self: *const Mutation, data: []const u8) !void {
@@ -393,6 +511,59 @@ pub const Mutation = struct {
         if (c.ftruncate(self.handle(), 0) != 0) return error.WriteFailed;
         if (c.lseek(self.handle(), 0, c.SEEK.SET) < 0) return error.WriteFailed;
         try writeAllFd(self.handle(), data);
+    }
+
+    fn discardTemporary(self: *const Mutation) void {
+        self.remove() catch |err| std.log.warn("no se pudo borrar el temporal confinado: {s}", .{@errorName(err)});
+    }
+
+    fn publish(self: *const Mutation, relative: []const u8, target: ?*const Mutation) !void {
+        try self.validate();
+        const a = self.root.allocator;
+        if (target) |file| {
+            if (!sameIdentity(try identity(self.parent), try identity(file.parent))) return error.RootChanged;
+            const meta = try stat.get(file.handle(), null);
+            if (fchown(self.handle(), meta.uid, meta.gid) != 0 and !isErr(.PERM) and !isErr(.ACCES)) return error.MetadataCopyFailed;
+            if (c.fchmod(self.handle(), @intCast(meta.mode & 0o7777)) != 0) return error.MetadataCopyFailed;
+            if (builtin.os.tag == .linux) try copyExtendedAttributes(a, file.handle(), self.handle());
+        }
+
+        const leaf = if (std.mem.lastIndexOfAny(u8, relative, "/\\")) |i| relative[i + 1 ..] else relative;
+        const name = try a.dupeZ(u8, leaf);
+        defer a.free(name);
+        if (c.fsync(self.handle()) != 0) return error.WriteFailed;
+        if (builtin.is_test) if (@import("confined_fs.zig").atomic_publish_hook) |hook| try hook();
+        const current = try openChild(a, self.parent, self.name.?, .{ .ACCMODE = .RDONLY, .NOFOLLOW = true, .CLOEXEC = true, .NONBLOCK = true }, 0);
+        defer _ = c.close(current);
+        if (!sameIdentity(try identity(current), self.object)) return error.RootChanged;
+        if (target) |file| {
+            const expected = file.version orelse return error.FileChanged;
+            // Recheck effective write access by opening the confined destination.
+            const destination = openChild(a, self.parent, leaf, .{
+                .ACCMODE = .RDWR,
+                .NOFOLLOW = true,
+                .CLOEXEC = true,
+                .NONBLOCK = true,
+            }, 0) catch |err| switch (err) {
+                error.FileNotFound => return error.FileChanged,
+                else => return err,
+            };
+            defer _ = c.close(destination);
+            const now = try stat.get(destination, null);
+            if (!sameFileSize(expected.stamp, now)) return error.FileChanged;
+            if (now.mode & c.S.IFMT != c.S.IFREG or now.nlink != 1) return error.SandboxDenied;
+            if (now.mode & 0o222 == 0) return error.AccessDenied;
+            const version = try captureVersion(destination, now);
+            if (!std.mem.eql(u8, &expected.digest, &version.digest)) return error.FileChanged;
+            const named = stat.get(self.parent, name) catch if (isErr(.NOENT)) return error.FileChanged else return error.OpenFailed;
+            if (!sameVersion(now, named)) return error.FileChanged;
+            if (named.mode & 0o222 == 0) return error.AccessDenied;
+            if (named.nlink != 1) return error.SandboxDenied;
+        } else {
+            const dest = stat.get(self.parent, name) catch if (isErr(.NOENT)) null else return error.OpenFailed;
+            if (dest != null) return error.FileChanged;
+        }
+        if (renameat(self.parent, self.name.?, self.parent, name) != 0) return error.WriteFailed;
     }
 
     pub fn remove(self: *const Mutation) !void {
@@ -454,6 +625,76 @@ fn removeTreeContents(a: std.mem.Allocator, io: std.Io, fd: c.fd_t) anyerror!voi
         const z = try a.dupeZ(u8, entry.name);
         defer a.free(z);
         if (c.unlinkat(fd, z, if (k == c.S.IFDIR) c.AT.REMOVEDIR else 0) != 0) return error.DeleteFailed;
+    }
+}
+
+pub fn cleanupSaveTemporaries(a: std.mem.Allocator, io: std.Io, path: []const u8, budget: *confined_fs.CleanupBudget) !void {
+    var root = try Root.init(a, path);
+    defer root.deinit();
+    try cleanupDirectory(a, io, root.dir().handle, budget, 0);
+}
+
+fn cleanupDirectory(a: std.mem.Allocator, io: std.Io, dir: c.fd_t, budget: *confined_fs.CleanupBudget, depth: usize) anyerror!void {
+    var entries = (std.Io.Dir{ .handle = dir }).iterate();
+    while (true) {
+        try budget.check(io);
+        const entry = try entries.next(io) orelse break;
+        try budget.check(io);
+        budget.remaining -= 1;
+        if (std.ascii.eqlIgnoreCase(entry.name, ".git")) continue;
+        if (entry.kind == .directory) {
+            if (!budget.descend(depth)) continue;
+            const child = openChild(a, dir, entry.name, dir_flags, 0) catch continue;
+            defer _ = c.close(child);
+            cleanupDirectory(a, io, child, budget, depth + 1) catch |err| {
+                if (err == error.CleanupLimit) return err;
+                std.log.warn("no se pudieron revisar temporales de una carpeta: {s}", .{@errorName(err)});
+            };
+        } else if (entry.kind == .file and confined_fs.isSaveTemporaryName(entry.name)) {
+            const name = try a.dupeZ(u8, entry.name);
+            defer a.free(name);
+            const fd = c.openat(dir, name, .{ .ACCMODE = .RDONLY, .NOFOLLOW = true, .CLOEXEC = true, .NONBLOCK = true });
+            if (fd < 0) continue;
+            defer _ = c.close(fd);
+            if (flock(fd, lock_exclusive_nonblocking) != 0) continue;
+            const opened = stat.get(fd, null) catch continue;
+            if (opened.mode & c.S.IFMT != c.S.IFREG or opened.nlink != 1) continue;
+            const named = stat.get(dir, name) catch continue;
+            if (!sameVersion(opened, named)) continue;
+            if (c.unlinkat(dir, name, 0) != 0 and !isErr(.NOENT))
+                std.log.warn("no se pudo borrar el temporal huérfano: errno={d}", .{errno()});
+        }
+    }
+}
+
+pub fn testMetadata() !void {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "target.txt", .data = "original" });
+    const path = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(path);
+    var root = try Root.initMutation(a, path);
+    defer root.deinit();
+    var original = try root.openMutation("target.txt", .existing);
+    defer original.deinit();
+    const stream = "metadata";
+    try std.testing.expectEqual(@as(c_int, 0), c.fchmod(original.handle(), 0o4751));
+    if (builtin.os.tag == .linux)
+        try std.testing.expectEqual(@as(c_int, 0), fsetxattr(original.handle(), "user.g4g", stream, stream.len, 0));
+    const before = try stat.get(original.handle(), null);
+    try root.writeFile("target.txt", "replacement\r\n");
+    var replaced = try root.openMutation("target.txt", .edit);
+    defer replaced.deinit();
+    const after = try stat.get(replaced.handle(), null);
+    try std.testing.expectEqual(before.mode, after.mode);
+    try std.testing.expectEqual(before.uid, after.uid);
+    try std.testing.expectEqual(before.gid, after.gid);
+    if (builtin.os.tag == .linux) {
+        var value: [stream.len]u8 = undefined;
+        try std.testing.expectEqual(@as(isize, stream.len), fgetxattr(replaced.handle(), "user.g4g", &value, value.len));
+        try std.testing.expectEqualStrings(stream, &value);
     }
 }
 

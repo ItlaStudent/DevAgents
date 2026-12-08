@@ -182,6 +182,8 @@ pub const AcpClient = struct {
     next_id: i64,
     /// Deadline por espera de respuesta fuera del turno (initialize, session/new).
     timeout_ms: u64,
+    turn_deadline: ?u64 = null,
+    cancel_deadline: ?u64 = null,
     /// Raíz de confinamiento de fs/* = cwd de session/new (el worktree).
     fs_root: ?[]u8 = null,
     session_id: ?[]u8 = null,
@@ -199,6 +201,10 @@ pub const AcpClient = struct {
     cancel_sent: bool = false,
     /// Último error devuelto por el agente (owned, se sustituye en cada error).
     last_error: ?[]u8 = null,
+    /// A2: servidores MCP declarados en session/new (array JSON ya renderizado,
+    /// p. ej. el puente por orden). null/"[]" = comportamiento de siempre.
+    /// Prestado: no lo libera el cliente.
+    mcp_servers_json: ?[]const u8 = null,
 
     /// Cliente sobre un transporte ya construido (tests inyectan scripted).
     pub fn init(allocator: std.mem.Allocator, transport: mcp_client.McpTransport, timeout_ms: u64) AcpClient {
@@ -253,7 +259,20 @@ pub const AcpClient = struct {
     }
 
     fn writeLine(self: *AcpClient, bytes: []const u8) AcpError!void {
-        self.transport.writeFn(self.transport.ptr, bytes) catch |e| return transportErr(e);
+        if (self.isCancelled()) return error.Cancelled;
+        self.writeWithBudget(bytes, .{
+            .deadline = self.turn_deadline orelse (GetTickCount64() +| self.timeout_ms),
+            .is_cancelled_fn = self.is_cancelled_fn,
+            .cancelled_ctx = self.cancelled_ctx,
+        }) catch |e| return if (self.isCancelled()) error.Cancelled else e;
+    }
+
+    fn writeWithBudget(self: *AcpClient, bytes: []const u8, budget: mcp_client.WriteBudget) AcpError!void {
+        const result = if (self.transport.writeGuardedFn) |write|
+            write(self.transport.ptr, bytes, budget)
+        else
+            self.transport.writeFn(self.transport.ptr, bytes);
+        result catch |e| return transportErr(e);
     }
 
     /// initialize: protocolVersion=1, clientCapabilities fs r/w y terminal:false.
@@ -331,9 +350,10 @@ pub const AcpClient = struct {
         self.next_id += 1;
         const cwd_json = try self.stringifyValue(cwd);
         defer self.allocator.free(cwd_json);
+        const mcp = self.mcp_servers_json orelse "[]";
         const req = try self.jsonAlloc(
-            "{{\"jsonrpc\":\"2.0\",\"id\":{d},\"method\":\"session/new\",\"params\":{{\"cwd\":{s},\"mcpServers\":[]}}}}\n",
-            .{ id, cwd_json },
+            "{{\"jsonrpc\":\"2.0\",\"id\":{d},\"method\":\"session/new\",\"params\":{{\"cwd\":{s},\"mcpServers\":{s}}}}}\n",
+            .{ id, cwd_json, mcp },
         );
         defer self.allocator.free(req);
         try self.writeLine(req);
@@ -360,6 +380,8 @@ pub const AcpClient = struct {
     /// y se despachan las notificaciones session/update al sink.
     pub fn prompt(self: *AcpClient, session_id: []const u8, text: []const u8, deadline_ms: u64) AcpError!PromptResult {
         if (!self.initialized) return error.NotConnected;
+        self.turn_deadline = GetTickCount64() +| deadline_ms;
+        defer self.turn_deadline = null;
         const id = self.next_id;
         self.next_id += 1;
         const sid_json = try self.stringifyValue(session_id);
@@ -386,9 +408,8 @@ pub const AcpClient = struct {
     }
 
     /// Cancelación con token de la orden: marca local + notificación
-    /// session/cancel al agente (una sola vez). El agente debe responder al
-    /// prompt pendiente con stopReason "cancelled"; si no lo hace, el deadline
-    /// del turno vence y deinit mata el proceso (transport.close → child.kill).
+    /// session/cancel al agente (una sola vez), con una gracia corta para
+    /// escribir y recoger la respuesta. El adaptador cierra después el árbol.
     pub fn cancel(self: *AcpClient) void {
         self.cancelled_local = true;
         self.sendCancelOnce() catch {};
@@ -397,6 +418,8 @@ pub const AcpClient = struct {
     fn sendCancelOnce(self: *AcpClient) AcpError!void {
         if (self.cancel_sent) return;
         const sid = self.session_id orelse return;
+        const deadline = @min(self.turn_deadline orelse std.math.maxInt(u64), GetTickCount64() +| 250);
+        self.cancel_deadline = deadline;
         const sid_json = try self.stringifyValue(sid);
         defer self.allocator.free(sid_json);
         const notif = try self.jsonAlloc(
@@ -405,7 +428,11 @@ pub const AcpClient = struct {
         );
         defer self.allocator.free(notif);
         self.cancel_sent = true;
-        try self.writeLine(notif);
+        try self.writeWithBudget(notif, .{
+            .deadline = deadline,
+            .is_cancelled_fn = null,
+            .cancelled_ctx = null,
+        });
     }
 
     // ── Bomba de mensajes ────────────────────────────────────────────────
@@ -414,14 +441,17 @@ pub const AcpClient = struct {
     /// agente→cliente (fs/*, permisos) y despacha las notificaciones. El
     /// Timeout del transporte es un tick: el deadline real lo pone el llamador.
     fn pump(self: *AcpClient, want_id: i64, deadline_ms: u64) AcpError![]u8 {
-        const start = GetTickCount64();
+        const deadline = self.turn_deadline orelse (GetTickCount64() +| deadline_ms);
         while (true) {
-            if (self.isCancelled()) self.sendCancelOnce() catch {};
-            if (GetTickCount64() - start >= deadline_ms) return error.Timeout;
+            if (self.isCancelled()) {
+                self.sendCancelOnce() catch return error.Cancelled;
+                if (GetTickCount64() >= (self.cancel_deadline orelse return error.Cancelled)) return error.Cancelled;
+            }
+            if (GetTickCount64() >= deadline) return error.Timeout;
             const msg = self.transport.readFn(self.transport.ptr, self.allocator) catch |e| {
                 const ae = transportErr(e);
                 if (ae == error.Timeout) continue;
-                return ae;
+                return if (self.isCancelled()) error.Cancelled else ae;
             };
             defer self.allocator.free(msg);
 
@@ -1346,6 +1376,39 @@ fn connectMock(allocator: std.mem.Allocator, scenario: []const u8) !AcpClient {
     const bin = (try @import("headless_adapter.zig").defaultGetEnv(allocator, "BEATS_TEST_BIN_DIR")) orelse return error.MissingTestBinDir;
     defer allocator.free(bin);
     return AcpClient.connect(allocator, &argv, bin, 15000);
+}
+
+test "G4c I1: a blocked ACP prompt write stops at its deadline or cancellation" {
+    if (@import("builtin").os.tag != .windows) return @import("platform.zig").skip("ACP mock uses the Windows test binary");
+    const a = std.testing.allocator;
+    const root = try mkAcpTmpRoot(a);
+    defer a.free(root);
+    defer removeDirAbs(root);
+    const prompt_text = try a.alloc(u8, 1024 * 1024);
+    defer a.free(prompt_text);
+    @memset(prompt_text, 'x');
+    const Cancel = struct {
+        at: u64,
+        fn check(ctx: ?*anyopaque) bool {
+            const self: *const @This() = @ptrCast(@alignCast(ctx.?));
+            return GetTickCount64() >= self.at;
+        }
+    };
+    for ([_]bool{ false, true }) |cancel| {
+        var client = try connectMock(a, "no_read");
+        defer client.deinit();
+        try client.initialize();
+        const sid = try client.sessionNew(root);
+        const start = GetTickCount64();
+        var cancellation = Cancel{ .at = start +| 250 };
+        if (cancel) {
+            client.is_cancelled_fn = Cancel.check;
+            client.cancelled_ctx = &cancellation;
+        }
+        const result = client.prompt(sid, prompt_text, if (cancel) 10_000 else 250);
+        try std.testing.expectError(if (cancel) error.Cancelled else error.Timeout, result);
+        try std.testing.expect(GetTickCount64() -| start < 2_000);
+    }
 }
 
 test "E5.06 agente real: turno completo escribe dentro del worktree" {

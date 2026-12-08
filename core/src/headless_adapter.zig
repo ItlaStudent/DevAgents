@@ -11,6 +11,7 @@ const gh = providers.github;
 const external_session = @import("external_session.zig");
 const project_rules = @import("project_rules.zig");
 const external_context = @import("external_context.zig");
+const sync = @import("sync.zig");
 
 // E5.07 / D-C2 / ADR-B013 D3: adaptadores sin interfaz sobre ExternalCliWorker.
 //
@@ -67,6 +68,57 @@ pub const OutputMode = enum {
     stream_json_lines,
 };
 
+/// Puente MCP por orden (A2): el `devagents-mcp` efímero que la orden levanta
+/// en loopback. El Bearer dura lo que dura la orden. `read_only` hace que
+/// el puente sirva solo lectura.
+pub const OrderBridge = struct {
+    pub const token_env = "DEVAGENTS_ORDER_BRIDGE_TOKEN";
+    pub const token_reference = "${" ++ token_env ++ "}";
+
+    /// http://127.0.0.1:<puerto> del Bridge HTTP loopback de la orden.
+    url: []const u8,
+    /// Bearer de 64 hex minúsculas.
+    token: []const u8,
+    /// devagents-mcp.exe (mismo directorio que el motor en producción).
+    server_exe: []const u8,
+    read_only: bool = false,
+    /// N1: el puente vive toda la corrida; antes de cada intento se reabre
+    /// tras el «enmudecido» de la restauración anterior. Sin provider la
+    /// config es de un solo uso (tests y caminos sin sesión).
+    resume_ctx: ?*anyopaque = null,
+    resume_fn: ?*const fn (ctx: ?*anyopaque) void = null,
+    drain_fn: ?*const fn (ctx: ?*anyopaque) bool = null,
+
+    pub fn putToken(self: OrderBridge, child: *std.process.Environ.Map) !void {
+        try child.put(token_env, self.token);
+    }
+
+    pub fn resumeBridge(self: OrderBridge) void {
+        if (self.resume_fn) |f| f(self.resume_ctx);
+    }
+
+    pub fn guardRestore(self: OrderBridge, snapshot: *@import("workspace_acl.zig").Snapshot) void {
+        snapshot.before_restore_ctx = self.resume_ctx;
+        snapshot.before_restore = self.drain_fn;
+    }
+};
+
+test "SOL token: el entorno del hijo recibe el Bearer sin modificar el padre" {
+    const a = testing.allocator;
+    var parent = std.process.Environ.Map.init(a);
+    defer parent.deinit();
+    var child = try parent.clone(a);
+    defer child.deinit();
+    const bridge: OrderBridge = .{
+        .url = "http://127.0.0.1:4321",
+        .token = "0123456789abcdef" ** 4,
+        .server_exe = "devagents-mcp.exe",
+    };
+    try bridge.putToken(&child);
+    try testing.expectEqualStrings(bridge.token, child.get(OrderBridge.token_env) orelse return error.MissingBridgeToken);
+    try testing.expect(parent.get(OrderBridge.token_env) == null);
+}
+
 pub const CliProfile = struct {
     /// Identificador estable para pines/enjambre (`agent:<id>`, formato model_router).
     id: []const u8,
@@ -95,6 +147,10 @@ pub const CliProfile = struct {
     /// QA-B H7: ver `external_agents.RunRequest.read_only`.
     read_only: bool = false,
     context_settings: ?[]const u8 = null,
+    /// Argumentos extra del turno ya renderizados por el llamador (p. ej. la
+    /// config MCP del puente por orden). Se insertan antes del prompt; las
+    /// entradas son prestadas y deben vivir lo que dure la corrida.
+    extra_argv: ?[]const []const u8 = null,
 };
 
 pub const CLAUDE_CODE = CliProfile{
@@ -279,6 +335,7 @@ pub fn buildArgv(allocator: std.mem.Allocator, profile: CliProfile, worktree: []
         try argv.append(allocator, flag);
         try argv.append(allocator, id);
     }
+    if (profile.extra_argv) |extra| try argv.appendSlice(allocator, extra);
     switch (profile.prompt_channel) {
         .argv_tail => try argv.append(allocator, prompt),
         .argv_flag => {
@@ -343,6 +400,121 @@ pub const EventSink = struct {
     }
 };
 
+/// Codex `exec --json`: el objeto `item` lleva el tipo real de la pieza
+/// (agent_message, command_execution, file_change, mcp_tool_call,
+/// web_search, reasoning, todo_list, error…). Sin esta clasificación todo
+/// caía en `.content` sin texto y el turno del agente se veía muerto.
+fn codexItemKind(obj: std.json.ObjectMap) ?EventKind {
+    const item = obj.get("item") orelse return null;
+    if (item != .object) return null;
+    const ty_v = item.object.get("type") orelse return null;
+    if (ty_v != .string) return null;
+    const t = ty_v.string;
+    if (std.mem.eql(u8, t, "agent_message")) return .content;
+    if (std.mem.eql(u8, t, "reasoning")) return .reasoning;
+    if (std.mem.eql(u8, t, "error")) return .warning;
+    if (std.mem.eql(u8, t, "todo_list")) return .plan;
+    if (std.mem.eql(u8, t, "command_execution") or
+        std.mem.eql(u8, t, "file_change") or
+        std.mem.eql(u8, t, "mcp_tool_call") or
+        std.mem.eql(u8, t, "web_search")) return .tool;
+    // user_message y tipos futuros: señal de estado, nunca contenido.
+    return .status;
+}
+
+/// Etiqueta corta de una pieza de actividad de Codex para la burbuja en
+/// vivo. `item.updated` no repite la etiqueta (la pieza ya se anunció al
+/// started/completed): devuelve null y el evento queda como status vacío.
+fn codexItemText(allocator: std.mem.Allocator, item: std.json.ObjectMap, outer: std.json.ObjectMap) !?[]u8 {
+    const ty_v = item.get("type") orelse return null;
+    if (ty_v != .string) return null;
+    const t = ty_v.string;
+    if (std.mem.eql(u8, t, "agent_message")) return null;
+    const phase = if (outer.get("type")) |pt| (if (pt == .string) pt.string else "") else "";
+    if (std.mem.endsWith(u8, phase, ".updated")) return null;
+    if (std.mem.eql(u8, t, "reasoning")) {
+        if (item.get("summary")) |sum| if (sum == .array) {
+            var out = std.ArrayList(u8).empty;
+            defer out.deinit(allocator);
+            for (sum.array.items) |s| {
+                if (s == .object) {
+                    if (s.object.get("text")) |st| if (st == .string) {
+                        try out.appendSlice(allocator, st.string);
+                        try out.append(allocator, ' ');
+                    };
+                }
+            }
+            if (out.items.len > 0) return try clipItemText(allocator, out.items);
+        };
+        return try allocator.dupe(u8, "razonando");
+    }
+    if (std.mem.eql(u8, t, "todo_list")) return try allocator.dupe(u8, "actualizando el plan");
+    if (std.mem.eql(u8, t, "error")) {
+        if (item.get("message")) |m| if (m == .string and m.string.len > 0)
+            return try clipItemText(allocator, m.string);
+        return try allocator.dupe(u8, "error del agente");
+    }
+    if (std.mem.eql(u8, t, "command_execution")) {
+        if (item.get("command")) |c| {
+            if (c == .string) return try clipItemText(allocator, c.string);
+            if (c == .array) {
+                var out = std.ArrayList(u8).empty;
+                defer out.deinit(allocator);
+                for (c.array.items) |arg| {
+                    if (arg != .string) continue;
+                    if (out.items.len > 0) try out.append(allocator, ' ');
+                    try out.appendSlice(allocator, arg.string);
+                }
+                if (out.items.len > 0) return try clipItemText(allocator, out.items);
+            }
+        }
+        return try allocator.dupe(u8, "ejecutando un comando");
+    }
+    if (std.mem.eql(u8, t, "file_change")) {
+        if (item.get("changes")) |changes| if (changes == .array) {
+            for (changes.array.items) |ch| {
+                if (ch == .object) {
+                    if (ch.object.get("path")) |p| if (p == .string) {
+                        var buf: [320]u8 = undefined;
+                        const text = std.fmt.bufPrint(&buf, "editando {s}", .{p.string}) catch return try allocator.dupe(u8, "editando archivos");
+                        return try clipItemText(allocator, text);
+                    };
+                }
+            }
+        };
+        return try allocator.dupe(u8, "editando archivos");
+    }
+    if (std.mem.eql(u8, t, "mcp_tool_call")) {
+        const server = if (item.get("server")) |s| (if (s == .string) s.string else "") else "";
+        const tool = if (item.get("tool")) |s| (if (s == .string) s.string else "") else "";
+        var buf: [320]u8 = undefined;
+        const text = if (server.len > 0 and tool.len > 0)
+            std.fmt.bufPrint(&buf, "herramienta MCP {s}.{s}", .{ server, tool }) catch return try allocator.dupe(u8, "herramienta MCP")
+        else if (tool.len > 0)
+            std.fmt.bufPrint(&buf, "herramienta MCP {s}", .{tool}) catch return try allocator.dupe(u8, "herramienta MCP")
+        else
+            return try allocator.dupe(u8, "herramienta MCP");
+        return try clipItemText(allocator, text);
+    }
+    if (std.mem.eql(u8, t, "web_search")) {
+        if (item.get("query")) |q| if (q == .string and q.string.len > 0) {
+            var buf: [320]u8 = undefined;
+            const text = std.fmt.bufPrint(&buf, "buscando: {s}", .{q.string}) catch return try allocator.dupe(u8, "búsqueda web");
+            return try clipItemText(allocator, text);
+        };
+        return try allocator.dupe(u8, "búsqueda web");
+    }
+    return null;
+}
+
+/// Corta una etiqueta de actividad en un límite UTF-8 válido (~200 bytes).
+fn clipItemText(allocator: std.mem.Allocator, value: []const u8) ![]u8 {
+    const cap: usize = 200;
+    var end = @min(value.len, cap);
+    while (end > 0 and end < value.len and (value[end] & 0xC0) == 0x80) end -= 1;
+    return allocator.dupe(u8, std.mem.trimEnd(u8, value[0..end], " \t\r\n"));
+}
+
 fn classifyType(t: []const u8) EventKind {
     // rate_limit_event (claude 2.1.114 con --verbose, medido en la orden #891)
     // es un evento no textual: nunca debe llegar como contenido ni veredicto.
@@ -366,6 +538,7 @@ fn extractJsonText(allocator: std.mem.Allocator, obj: std.json.ObjectMap) !?[]u8
         const text_value = item.object.get("text");
         if (ty != null and ty.? == .string and std.mem.eql(u8, ty.?.string, "agent_message") and text_value != null and text_value.? == .string)
             return try allocator.dupe(u8, text_value.?.string);
+        if (try codexItemText(allocator, item.object, obj)) |t| return t;
     };
     if (obj.get("message")) |m| {
         if (m == .object) {
@@ -428,7 +601,7 @@ pub fn mapLineToEvent(allocator: std.mem.Allocator, mode: OutputMode, line: []co
     }
     const obj = parsed.value.object;
     const ty: []const u8 = if (obj.get("type")) |t| (if (t == .string) t.string else "") else "";
-    const kind = classifyType(ty);
+    const kind = codexItemKind(obj) orelse classifyType(ty);
     if (try extractJsonText(allocator, obj)) |text| {
         return HeadlessEvent{ .kind = kind, .text = text };
     }
@@ -572,7 +745,14 @@ pub fn recordBaseCommit(allocator: std.mem.Allocator, capture: CaptureFn, worktr
 /// árbol, igual que en una carpeta sin git (prueba del usuario 24-nov: Codex y
 /// OpenCode no arrancaban en «Experimentos» con «GitFailed»).
 pub fn recordBaseCommitOrUnborn(allocator: std.mem.Allocator, capture: CaptureFn, worktree: []const u8) AdapterError!?[]u8 {
-    if (!try gitRootMatches(allocator, capture, worktree)) return error.GitFailed;
+    return recordBaseCommitOrUnbornInner(allocator, capture, worktree, try gitRootMatches(allocator, capture, worktree));
+}
+
+/// Igual que `recordBaseCommitOrUnborn` pero con la comprobación de raíz git
+/// ya resuelta: una corrida headless la hace una vez y la reutiliza en la
+/// línea base y en la recolección (cada `git` es un proceso nuevo).
+fn recordBaseCommitOrUnbornInner(allocator: std.mem.Allocator, capture: CaptureFn, worktree: []const u8, is_git: bool) AdapterError!?[]u8 {
+    if (!is_git) return error.GitFailed;
     var cap = capture(allocator, &.{ "git", "rev-parse", "HEAD" }, worktree) catch return error.GitFailed;
     defer cap.deinit(allocator);
     if (cap.exit_code != 0) {
@@ -736,12 +916,21 @@ pub const ArtifactBaseline = struct {
     canonical_root: []const u8,
     retained_root: confined_fs.Root,
     git_commit: ?[]u8 = null,
+    /// La raíz canónica ES un repo git (con o sin commits). La recolección lo
+    /// reutiliza para no volver a preguntar a `git rev-parse`.
+    is_git: bool = false,
     entries: []TreeEntry = &.{},
+    /// Lo que git ignoraba ANTES del turno. Al recoger, solo cuenta como
+    /// dependencia ignorada lo que ya lo era aquí: si el agente añade reglas a
+    /// .gitignore o .git/info/exclude, sus archivos nuevos se revisan igual.
+    ignored: ?std.StringHashMap(void) = null,
 
     pub fn deinit(self: *ArtifactBaseline, allocator: std.mem.Allocator) void {
         self.retained_root.deinit();
         if (self.git_commit) |s| allocator.free(s);
         freeTree(allocator, self.entries);
+        freeIgnoredArtifactSet(allocator, self.ignored);
+        self.ignored = null;
     }
 };
 
@@ -876,7 +1065,92 @@ fn nextSnapshotEntry(a: std.mem.Allocator, io: std.Io, walker: *std.Io.Dir.Selec
     return null;
 }
 
-fn treeSnapshotInner(a: std.mem.Allocator, io: std.Io, safe: *const confined_fs.Root, ctx: SnapshotContext) ![]TreeEntry {
+/// Lo que git ignora (`ls-files --others --ignored
+/// --exclude-standard --directory`) entra en la foto como dependencia:
+/// metadata_only, sin hashear ni contar para las cotas, y un cambio de
+/// tamaño/fecha se sigue viendo. Las claves van en minúsculas y con `\`,
+/// como las rutas del walker; los directorios ignorados llegan sin la `/`
+/// final. Solo aplica en repos git cuya raíz canónica es el espacio.
+fn ignoredArtifactSet(a: std.mem.Allocator, capture: CaptureFn, worktree: []const u8, is_git: bool) AdapterError!?std.StringHashMap(void) {
+    if (!is_git) return null;
+    var cap = capture(a, &.{ "git", "ls-files", "--others", "--ignored", "--exclude-standard", "--directory", "-z" }, worktree) catch return error.GitFailed;
+    defer cap.deinit(a);
+    if (cap.exit_code != 0) return error.GitFailed;
+    var set = std.StringHashMap(void).init(a);
+    errdefer {
+        var keys = set.keyIterator();
+        while (keys.next()) |k| a.free(k.*);
+        set.deinit();
+    }
+    var it = std.mem.splitScalar(u8, cap.stdout, 0);
+    while (it.next()) |line| {
+        var end = line.len;
+        while (end > 0 and (line[end - 1] == '/' or line[end - 1] == '\\')) end -= 1;
+        if (end == 0) continue;
+        const owned = try a.alloc(u8, end);
+        for (line[0..end], 0..) |c, i| owned[i] = if (c == '/') '\\' else std.ascii.toLower(c);
+        set.put(owned, {}) catch |e| {
+            a.free(owned);
+            return e;
+        };
+    }
+    return set;
+}
+
+/// Ignorado ahora Y ya antes del turno (o sin línea base de ignorados, solo
+/// ahora). Consume `now`. Un archivo nuevo que el agente hace ignorar
+/// escribiendo reglas no cuenta como dependencia: se revisa como cambio suyo.
+fn ignoredBeforeAndNow(a: std.mem.Allocator, now: ?std.StringHashMap(void), before: ?*const std.StringHashMap(void)) !?std.StringHashMap(void) {
+    var current = now orelse return null;
+    const prev = before orelse return current;
+    var scratch: [4096]u8 = undefined;
+    var kept = std.StringHashMap(void).init(a);
+    errdefer freeIgnoredArtifactSet(a, kept);
+    var it = current.keyIterator();
+    while (it.next()) |k| {
+        if (ignoredArtifactPath(prev, k.*, &scratch)) {
+            const owned = try a.dupe(u8, k.*);
+            kept.put(owned, {}) catch |e| {
+                a.free(owned);
+                return e;
+            };
+        }
+    }
+    freeIgnoredArtifactSet(a, current);
+    current = undefined;
+    return kept;
+}
+
+fn freeIgnoredArtifactSet(a: std.mem.Allocator, set: ?std.StringHashMap(void)) void {
+    var owned = set orelse return;
+    var keys = owned.keyIterator();
+    while (keys.next()) |k| a.free(k.*);
+    owned.deinit();
+}
+
+/// `path` (o cualquiera de sus ancestros) está en el conjunto ignorado.
+fn ignoredArtifactPath(set: *const std.StringHashMap(void), path: []const u8, scratch: *[4096]u8) bool {
+    var end = path.len;
+    while (end > 0) {
+        if (end <= scratch.len) {
+            for (path[0..end], 0..) |c, i| scratch[i] = std.ascii.toLower(c);
+            if (set.contains(scratch[0..end])) return true;
+        }
+        const sep = std.mem.lastIndexOfAny(u8, path[0..end], "/\\") orelse return false;
+        end = sep;
+    }
+    return false;
+}
+
+fn treeSnapshotInner(a: std.mem.Allocator, io: std.Io, safe: *const confined_fs.Root, ctx: SnapshotContext, ignored: ?std.StringHashMap(void), reuse: ?*const std.StringHashMap(TreeEntry)) ![]TreeEntry {
+    // El camino paralelo no corre en tests ni con el gancho after_stat: la
+    // verificación E2E de carreras usa el orden secuencial determinista.
+    if (@import("builtin").is_test or ctx.after_stat != null)
+        return treeSnapshotSequential(a, io, safe, ctx, ignored, reuse);
+    return treeSnapshotSharded(a, io, safe, ctx, ignored, reuse, null);
+}
+
+fn treeSnapshotSequential(a: std.mem.Allocator, io: std.Io, safe: *const confined_fs.Root, ctx: SnapshotContext, ignored: ?std.StringHashMap(void), reuse: ?*const std.StringHashMap(TreeEntry)) ![]TreeEntry {
     const data_relative = protectedDataRelative(a, safe.canonical) catch |e| {
         ctx.reportRoot(a, safe.canonical, e);
         return e;
@@ -901,9 +1175,11 @@ fn treeSnapshotInner(a: std.mem.Allocator, io: std.Io, safe: *const confined_fs.
     }
     var visited: usize = 0;
     var bytes: u64 = 0;
+    var ignore_scratch: [4096]u8 = undefined;
     while (try nextSnapshotEntry(a, io, &walker, &entries, ctx)) |entry| {
         if (excludedArtifactPath(entry.path, data_relative) or generatedCachePath(entry.path)) continue;
-        const metadata_only = dependencyArtifactPath(entry.path);
+        const metadata_only = dependencyArtifactPath(entry.path) or
+            (ignored != null and ignoredArtifactPath(&ignored.?, entry.path, &ignore_scratch));
         if (!metadata_only) visited += 1;
         if (visited > SNAPSHOT_ENTRY_CAP) {
             ctx.report("limite", entry.path, error.TooManyFiles, false);
@@ -951,6 +1227,22 @@ fn treeSnapshotInner(a: std.mem.Allocator, io: std.Io, safe: *const confined_fs.
             ctx.report("limite", entry.path, error.SnapshotTooLarge, false);
             return error.SnapshotTooLarge;
         }
+        // Recolección sobre una línea base: tamaño y fecha idénticos ⇒ el
+        // contenido no cambió (misma garantía que la marca de git). Se
+        // reutilizan sha256 y huellas sin releer el archivo — en un árbol
+        // grande esto evita hashear todo el disco dos veces por turno.
+        if (reuse) |map| {
+            if (map.get(entry.path)) |old| {
+                if (old.readable and !old.metadata_only and old.size == stat.size and old.mtime == stat.mtime.nanoseconds) {
+                    const path = try a.dupe(u8, entry.path);
+                    errdefer a.free(path);
+                    const placeholders = try a.dupe(artifact_quality.LineHash, old.placeholders);
+                    errdefer a.free(placeholders);
+                    try entries.append(a, .{ .path = path, .size = stat.size, .sha256 = old.sha256, .placeholders = placeholders });
+                    continue;
+                }
+            }
+        }
         if (@import("builtin").is_test) if (ctx.after_stat) |hook| try hook(ctx.hook_ctx, io, file, entry.path);
         var hasher = std.crypto.hash.sha2.Sha256.init(.{});
         var buffer: [64 * 1024]u8 = undefined;
@@ -991,6 +1283,531 @@ fn treeSnapshotInner(a: std.mem.Allocator, io: std.Io, safe: *const confined_fs.
     return try entries.toOwnedSlice(a);
 }
 
+// ---------------------------------------------------------------------------
+// Instantánea paralela del árbol.
+//
+// `confined_fs` valida cada archivo abriendo y re-verificando cada componente
+// de su ruta (~11 syscalls por archivo); en un árbol de miles de archivos eso
+// domina el turno. La validación no se abarata: la fase de recorrido enumera
+// en un solo hilo (directorios, metadata_only y errores del walker se
+// procesan inline, en orden) y solo encola las rutas de los archivos
+// regulares. Un grupo de workers procesa la cola, cada uno con su propio
+// `confined_fs.Root` sobre la misma raíz canónica — misma validación por
+// archivo, cero estado compartido.
+//
+// El resultado es idéntico al secuencial: cada evento observable (entrada en
+// la lista, aviso o fallo) lleva su posición en el flujo del recorrido y la
+// mezcla los reemite en ese orden, con el mismo corte en el primer fallo.
+// ---------------------------------------------------------------------------
+
+/// Por debajo de este tamaño de cola no compensa crear hilos.
+const SNAPSHOT_PARALLEL_MIN: usize = 384;
+const SNAPSHOT_WORKERS_MAX: usize = 16;
+
+/// `std.mem.Allocator` con cerrojo: el allocator que llega hasta aquí suele
+/// ser el hijo de una arena, que no es thread-safe. Todos los alloc/free de
+/// los workers pasan por el mutex; el hilo principal no lo toca mientras los
+/// workers viven (solo hace join y luego mezcla en un solo hilo).
+const LockedAllocator = struct {
+    mutex: sync.Mutex = .init(),
+    child: std.mem.Allocator,
+
+    pub fn allocator(self: *LockedAllocator) std.mem.Allocator {
+        return .{ .ptr = self, .vtable = &.{
+            .alloc = allocFn,
+            .resize = resizeFn,
+            .remap = remapFn,
+            .free = freeFn,
+        } };
+    }
+
+    fn allocFn(ctx: *anyopaque, len: usize, alignment: std.mem.Alignment, ret_addr: usize) ?[*]u8 {
+        const self: *LockedAllocator = @ptrCast(@alignCast(ctx));
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        return self.child.rawAlloc(len, alignment, ret_addr);
+    }
+    fn resizeFn(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ret_addr: usize) bool {
+        const self: *LockedAllocator = @ptrCast(@alignCast(ctx));
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        return self.child.rawResize(memory, alignment, new_len, ret_addr);
+    }
+    fn remapFn(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ret_addr: usize) ?[*]u8 {
+        const self: *LockedAllocator = @ptrCast(@alignCast(ctx));
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        return self.child.rawRemap(memory, alignment, new_len, ret_addr);
+    }
+    fn freeFn(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, ret_addr: usize) void {
+        const self: *LockedAllocator = @ptrCast(@alignCast(ctx));
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        self.child.rawFree(memory, alignment, ret_addr);
+    }
+};
+
+/// Posición de un evento en el flujo secuencial del recorrido.
+const OrderItem = union(enum) {
+    /// Entrada producida durante el recorrido (metadata_only o no legible).
+    walk: u32,
+    /// Entrada producida por la cola de archivos (índice en pending/results).
+    pending: u32,
+    /// Aviso o fallo diferido del recorrido (índice en reports).
+    report: u32,
+};
+
+const DeferredReport = struct {
+    stage: []const u8,
+    path: []u8,
+    err: anyerror,
+    warning: bool,
+    fatal: bool,
+    /// Código Win32 capturado en el momento del evento, como lo haría el
+    /// diagnóstico compartido en el camino secuencial.
+    win32: u32,
+};
+
+const PendingReport = struct {
+    stage: []const u8,
+    err: anyerror,
+    warning: bool,
+};
+
+const FileResult = struct {
+    /// stat.size si el archivo llegó a tener stat (la cota de bytes lo cuenta
+    /// aunque luego salga no legible); null si falló antes del stat.
+    charged: ?u64 = null,
+    report: ?PendingReport = null,
+    win32: u32 = 0,
+    outcome: union(enum) {
+        skipped,
+        entry: TreeEntry,
+        unknown: TreeEntry,
+        fatal: anyerror,
+    } = .skipped,
+};
+
+const SnapshotJob = struct {
+    locked_a: std.mem.Allocator,
+    io: std.Io,
+    canonical: []const u8,
+    paths: []const []const u8,
+    results: []FileResult,
+    reuse: ?*const std.StringHashMap(TreeEntry),
+    /// Suma de `charged` ya vista por los workers: al superar la cota de
+    /// bytes se deja de hashear; mergeSnapshotEvents sigue siendo quien
+    /// decide el error en la posición ordenada exacta.
+    byte_budget: *std.atomic.Value(u64),
+    win32: u32 = 0,
+};
+
+/// Estado de la fase de recorrido: colecciona entradas, la cola de archivos y
+/// los eventos diferidos con su posición exacta.
+const PhaseA = struct {
+    a: std.mem.Allocator,
+    ctx: SnapshotContext,
+    order: std.ArrayList(OrderItem) = .empty,
+    reports: std.ArrayList(DeferredReport) = .empty,
+    entries: std.ArrayList(TreeEntry) = .empty,
+    pending: std.ArrayList([]u8) = .empty,
+    fatal: bool = false,
+
+    fn report(self: *PhaseA, stage: []const u8, path: []const u8, err: anyerror, warning: bool, fatal: bool) !void {
+        const owned = try self.a.dupe(u8, path);
+        errdefer self.a.free(owned);
+        const win32 = if (self.ctx.diagnostic) |d| d.windows_error else 0;
+        try self.reports.append(self.a, .{ .stage = stage, .path = owned, .err = err, .warning = warning, .fatal = fatal, .win32 = win32 });
+        try self.order.append(self.a, .{ .report = @intCast(self.reports.items.len - 1) });
+        if (fatal) self.fatal = true;
+    }
+
+    fn walkEntry(self: *PhaseA, entry: TreeEntry) !void {
+        try self.entries.append(self.a, entry);
+        try self.order.append(self.a, .{ .walk = @intCast(self.entries.items.len - 1) });
+    }
+
+    fn walkUnknown(self: *PhaseA, rel: []const u8) !void {
+        try self.walkEntry(try unknownEntryValue(self.a, rel));
+    }
+
+    fn pendingFile(self: *PhaseA, rel: []const u8) !void {
+        const owned = try self.a.dupe(u8, rel);
+        errdefer self.a.free(owned);
+        try self.pending.append(self.a, owned);
+        try self.order.append(self.a, .{ .pending = @intCast(self.pending.items.len - 1) });
+    }
+
+    /// Libera los buffers; los ítems ya consumidos por la mezcla no se tocan.
+    fn freeBuffers(self: *PhaseA) void {
+        self.order.deinit(self.a);
+        self.reports.deinit(self.a);
+        self.entries.deinit(self.a);
+        for (self.pending.items) |p| self.a.free(p);
+        self.pending.deinit(self.a);
+    }
+};
+
+fn unknownEntryValue(a: std.mem.Allocator, path: []const u8) !TreeEntry {
+    return .{ .path = try a.dupe(u8, path), .readable = false, .metadata_only = dependencyArtifactPath(path) };
+}
+
+fn nextSnapshotEntrySharded(pa: *PhaseA, io: std.Io, walker: *std.Io.Dir.SelectiveWalker) !?std.Io.Dir.Walker.Entry {
+    while (walker.stack.items.len > 0) {
+        const top = &walker.stack.items[walker.stack.items.len - 1];
+        const dirname_len = top.dirname_len;
+        const item = top.iter.next(io) catch |e| {
+            const rel = walker.name_buffer.items[0..dirname_len];
+            const recoverable = unreadableError(e) and dirname_len > 0;
+            try pa.report("recorrido", if (rel.len == 0) "." else rel, e, recoverable, !recoverable);
+            if (!recoverable) return error.SnapshotWalkFatal;
+            try pa.walkUnknown(rel);
+            walker.leave(io);
+            continue;
+        };
+        if (item) |entry| {
+            walker.name_buffer.shrinkRetainingCapacity(dirname_len);
+            if (dirname_len > 0) try walker.name_buffer.append(pa.a, std.fs.path.sep);
+            const start = walker.name_buffer.items.len;
+            try walker.name_buffer.appendSlice(pa.a, entry.name);
+            try walker.name_buffer.append(pa.a, 0);
+            const end = walker.name_buffer.items.len - 1;
+            return .{ .dir = top.iter.reader.dir, .basename = walker.name_buffer.items[start..end :0], .path = walker.name_buffer.items[0..end :0], .kind = entry.kind };
+        }
+        walker.leave(io);
+    }
+    return null;
+}
+
+/// Procesa un archivo regular encolado. Réplica exacta del bloque de hashing
+/// del camino secuencial; `res` conserva el aviso aunque el resultado sea un
+/// fallo posterior (el aviso se emitía antes del error en el original).
+fn snapshotPendingFileInner(a: std.mem.Allocator, io: std.Io, root: *const confined_fs.Root, rel: []const u8, reuse: ?*const std.StringHashMap(TreeEntry), byte_budget: *std.atomic.Value(u64), res: *FileResult) !void {
+    const file = root.open(rel) catch |e| switch (e) {
+        error.SandboxDenied => return,
+        error.HardLinkDenied => {
+            res.report = .{ .stage = "apertura", .err = e, .warning = false };
+            res.outcome = .{ .fatal = e };
+            return;
+        },
+        else => {
+            const warning = unreadableError(e);
+            res.report = .{ .stage = "apertura", .err = e, .warning = warning };
+            if (!warning) {
+                res.outcome = .{ .fatal = e };
+                return;
+            }
+            res.outcome = .{ .unknown = try unknownEntryValue(a, rel) };
+            return;
+        },
+    };
+    defer file.close(io);
+    const stat = file.stat(io) catch |e| {
+        res.report = .{ .stage = "atributos", .err = e, .warning = false };
+        res.outcome = .{ .fatal = e };
+        return;
+    };
+    if (stat.kind != .file) {
+        res.report = .{ .stage = "atributos", .err = error.SandboxDenied, .warning = false };
+        res.outcome = .{ .fatal = error.SandboxDenied };
+        return;
+    }
+    res.charged = stat.size;
+    const prev_charged = byte_budget.fetchAdd(stat.size, .monotonic);
+    const charged_total = std.math.add(u64, prev_charged, stat.size) catch SNAPSHOT_BYTE_CAP + 1;
+    if (charged_total > SNAPSHOT_BYTE_CAP) {
+        // La mezcla ordenada volverá a contar este stat y cortará en la
+        // misma posición; aquí solo se evita hashear el resto del árbol.
+        res.outcome = .skipped;
+        return;
+    }
+    if (reuse) |map| {
+        if (map.get(rel)) |old| {
+            if (old.readable and !old.metadata_only and old.size == stat.size and old.mtime == stat.mtime.nanoseconds) {
+                const path = try a.dupe(u8, rel);
+                errdefer a.free(path);
+                const placeholders = try a.dupe(artifact_quality.LineHash, old.placeholders);
+                errdefer a.free(placeholders);
+                res.outcome = .{ .entry = .{ .path = path, .size = stat.size, .sha256 = old.sha256, .placeholders = placeholders } };
+                return;
+            }
+        }
+    }
+    var hasher = std.crypto.hash.sha2.Sha256.init(.{});
+    var buffer: [64 * 1024]u8 = undefined;
+    var offset: u64 = 0;
+    var read_error: ?anyerror = null;
+    const marker_body = if (stat.size <= ARTIFACT_CONTENT_CAP) try a.alloc(u8, @intCast(stat.size)) else null;
+    defer if (marker_body) |body| a.free(body);
+    while (offset < stat.size) {
+        const n = file.readPositionalAll(io, buffer[0..@intCast(@min(buffer.len, stat.size - offset))], offset) catch |e| {
+            read_error = e;
+            break;
+        };
+        if (n == 0) {
+            read_error = error.SizeChanged;
+            break;
+        }
+        if (marker_body) |body| @memcpy(body[@intCast(offset)..][0..n], buffer[0..n]);
+        hasher.update(buffer[0..n]);
+        offset += n;
+    }
+    const after = file.stat(io) catch |e| {
+        res.report = .{ .stage = "atributos", .err = e, .warning = false };
+        res.outcome = .{ .fatal = e };
+        return;
+    };
+    if (after.size != stat.size) read_error = error.SizeChanged else if (after.mtime.nanoseconds != stat.mtime.nanoseconds) read_error = error.FileChanged;
+    if (read_error) |e| {
+        res.report = .{ .stage = if (e == error.SizeChanged or e == error.FileChanged) "tamano_cambiado" else "lectura", .err = e, .warning = unreadableError(e) };
+        if (!unreadableError(e)) {
+            res.outcome = .{ .fatal = e };
+            return;
+        }
+        res.outcome = .{ .unknown = try unknownEntryValue(a, rel) };
+        return;
+    }
+    const path = try a.dupe(u8, rel);
+    errdefer a.free(path);
+    const placeholders = if (marker_body) |body| try artifact_quality.placeholderLines(a, body) else try a.alloc(artifact_quality.LineHash, 0);
+    errdefer a.free(placeholders);
+    res.outcome = .{ .entry = .{ .path = path, .size = stat.size, .sha256 = hasher.finalResult(), .placeholders = placeholders } };
+}
+
+fn snapshotPendingFile(a: std.mem.Allocator, io: std.Io, root: *const confined_fs.Root, rel: []const u8, reuse: ?*const std.StringHashMap(TreeEntry), byte_budget: *std.atomic.Value(u64)) FileResult {
+    var res: FileResult = .{};
+    snapshotPendingFileInner(a, io, root, rel, reuse, byte_budget, &res) catch |e| {
+        res.outcome = .{ .fatal = e };
+    };
+    return res;
+}
+
+fn snapshotWorker(job: *SnapshotJob) void {
+    var root = confined_fs.Root.initDiagnostic(job.locked_a, job.canonical, &job.win32) catch |e| {
+        for (job.results) |*res| res.* = .{ .outcome = .{ .fatal = e } };
+        return;
+    };
+    defer root.deinit();
+    for (job.paths, job.results) |rel, *res| {
+        res.* = snapshotPendingFile(job.locked_a, job.io, &root, rel, job.reuse, job.byte_budget);
+        res.win32 = job.win32;
+    }
+}
+
+fn snapshotWorkerCount(pending_len: usize) usize {
+    const cpus = std.Thread.getCpuCount() catch 4;
+    return @max(1, @min(@as(usize, SNAPSHOT_WORKERS_MAX), cpus, pending_len));
+}
+
+fn snapshotPendingResults(a: std.mem.Allocator, io: std.Io, safe: *const confined_fs.Root, pending: []const []u8, reuse: ?*const std.StringHashMap(TreeEntry), workers_override: ?usize) ![]FileResult {
+    const results = try a.alloc(FileResult, pending.len);
+    errdefer a.free(results);
+    if (pending.len == 0) return results;
+    const auto = workers_override == null;
+    const workers = workers_override orelse snapshotWorkerCount(pending.len);
+    var byte_budget = std.atomic.Value(u64).init(0);
+    if (workers <= 1 or (auto and pending.len < SNAPSHOT_PARALLEL_MIN)) {
+        for (pending, results) |rel, *res| res.* = snapshotPendingFile(a, io, safe, rel, reuse, &byte_budget);
+        return results;
+    }
+    var locked = LockedAllocator{ .child = a };
+    const la = locked.allocator();
+    const nworkers = @min(workers, pending.len);
+    const chunk = (pending.len + nworkers - 1) / nworkers;
+    const threads = try a.alloc(std.Thread, nworkers);
+    defer a.free(threads);
+    const jobs = try a.alloc(SnapshotJob, nworkers);
+    defer a.free(jobs);
+    var spawned: usize = 0;
+    errdefer {
+        while (spawned > 0) {
+            spawned -= 1;
+            threads[spawned].join();
+        }
+    }
+    while (spawned < nworkers) : (spawned += 1) {
+        const start = spawned * chunk;
+        if (start >= pending.len) {
+            spawned -= 1;
+            break;
+        }
+        const end = @min(pending.len, start + chunk);
+        jobs[spawned] = .{ .locked_a = la, .io = io, .canonical = safe.canonical, .paths = pending[start..end], .results = results[start..end], .reuse = reuse, .byte_budget = &byte_budget };
+        threads[spawned] = std.Thread.spawn(.{}, snapshotWorker, .{&jobs[spawned]}) catch return error.ThreadSpawnFailed;
+    }
+    for (threads[0..spawned]) |t| t.join();
+    return results;
+}
+
+fn freeFileResultEntries(a: std.mem.Allocator, results: []FileResult) void {
+    for (results) |*res| switch (res.outcome) {
+        .entry => |e| {
+            a.free(e.path);
+            a.free(e.placeholders);
+        },
+        .unknown => |e| a.free(e.path),
+        else => {},
+    };
+}
+
+/// Reemite los eventos en el orden exacto del recorrido secuencial y devuelve
+/// la lista de entradas. Corta en el primer fallo, como el original.
+fn mergeSnapshotEvents(a: std.mem.Allocator, ctx: SnapshotContext, pa: *PhaseA, results: []FileResult) ![]TreeEntry {
+    var entries = std.ArrayList(TreeEntry).empty;
+    var bytes: u64 = 0;
+    var walk_i: usize = 0;
+    var pend_i: usize = 0;
+    var rep_i: usize = 0;
+    errdefer {
+        for (entries.items) |e| {
+            a.free(e.path);
+            a.free(e.placeholders);
+        }
+        entries.deinit(a);
+        for (pa.entries.items[walk_i..]) |e| {
+            a.free(e.path);
+            a.free(e.placeholders);
+        }
+        pa.entries.deinit(a);
+        freeFileResultEntries(a, results[pend_i..]);
+        for (pa.reports.items[rep_i..]) |r| a.free(r.path);
+        pa.reports.deinit(a);
+        for (pa.pending.items) |p| a.free(p);
+        pa.pending.deinit(a);
+        pa.order.deinit(a);
+    }
+    for (pa.order.items) |item| {
+        switch (item) {
+            .walk => |i| {
+                try entries.append(a, pa.entries.items[i]);
+                walk_i = i + 1;
+            },
+            .pending => |i| {
+                const res = results[i];
+                pend_i = i + 1;
+                if (ctx.diagnostic) |d| d.windows_error = res.win32;
+                if (res.charged) |sz| {
+                    bytes = std.math.add(u64, bytes, sz) catch SNAPSHOT_BYTE_CAP + 1;
+                    if (bytes > SNAPSHOT_BYTE_CAP) {
+                        ctx.report("limite", pa.pending.items[i], error.SnapshotTooLarge, false);
+                        return error.SnapshotTooLarge;
+                    }
+                }
+                if (res.report) |r| ctx.report(r.stage, pa.pending.items[i], r.err, r.warning);
+                switch (res.outcome) {
+                    .skipped => {},
+                    .entry => |e| try entries.append(a, e),
+                    .unknown => |e| try entries.append(a, e),
+                    .fatal => |e| return e,
+                }
+            },
+            .report => |i| {
+                const r = pa.reports.items[i];
+                rep_i = i + 1;
+                if (ctx.diagnostic) |d| d.windows_error = r.win32;
+                ctx.report(r.stage, r.path, r.err, r.warning);
+                a.free(r.path);
+                if (r.fatal) return r.err;
+            },
+        }
+    }
+    const out = try entries.toOwnedSlice(a);
+    for (pa.pending.items) |p| a.free(p);
+    pa.pending.deinit(a);
+    pa.reports.deinit(a);
+    pa.entries.deinit(a);
+    pa.order.deinit(a);
+    return out;
+}
+
+fn treeSnapshotSharded(a: std.mem.Allocator, io: std.Io, safe: *const confined_fs.Root, ctx: SnapshotContext, ignored: ?std.StringHashMap(void), reuse: ?*const std.StringHashMap(TreeEntry), workers_override: ?usize) ![]TreeEntry {
+    const data_relative = protectedDataRelative(a, safe.canonical) catch |e| {
+        ctx.reportRoot(a, safe.canonical, e);
+        return e;
+    };
+    defer if (data_relative) |p| a.free(p);
+    const dir = safe.dir();
+    var walker = dir.walkSelectively(a) catch |e| {
+        ctx.report("recorrido", ".", e, false);
+        return e;
+    };
+    defer {
+        while (walker.stack.items.len > 1) walker.leave(io);
+        walker.deinit();
+    }
+    var pa: PhaseA = .{ .a = a, .ctx = ctx };
+    var visited: usize = 0;
+    var ignore_scratch: [4096]u8 = undefined;
+    while (!pa.fatal) {
+        const entry = (nextSnapshotEntrySharded(&pa, io, &walker) catch |e| switch (e) {
+            error.SnapshotWalkFatal => break,
+            else => return e,
+        }) orelse break;
+        if (excludedArtifactPath(entry.path, data_relative) or generatedCachePath(entry.path)) continue;
+        const metadata_only = dependencyArtifactPath(entry.path) or
+            (ignored != null and ignoredArtifactPath(&ignored.?, entry.path, &ignore_scratch));
+        if (!metadata_only) visited += 1;
+        if (visited > SNAPSHOT_ENTRY_CAP) {
+            try pa.report("limite", entry.path, error.TooManyFiles, false, true);
+            break;
+        }
+        if (entry.kind != .directory and entry.kind != .file) continue;
+        if (entry.kind == .directory) {
+            const file = (safe.open(entry.path) catch |e| switch (e) {
+                error.SandboxDenied => continue,
+                error.HardLinkDenied => {
+                    try pa.report("apertura", entry.path, e, false, true);
+                    break;
+                },
+                else => {
+                    const warning = unreadableError(e);
+                    try pa.report("apertura", entry.path, e, warning, !warning);
+                    if (!warning) break;
+                    try pa.walkUnknown(entry.path);
+                    continue;
+                },
+            });
+            const child: std.Io.Dir = .{ .handle = file.handle };
+            errdefer child.close(io);
+            try walker.stack.append(a, .{ .iter = child.iterate(), .dirname_len = walker.name_buffer.items.len - 1 });
+            continue;
+        }
+        if (metadata_only) {
+            const file = (safe.openMetadata(entry.path) catch |e| switch (e) {
+                error.SandboxDenied => continue,
+                error.HardLinkDenied => {
+                    try pa.report("apertura", entry.path, e, false, true);
+                    break;
+                },
+                else => {
+                    const warning = unreadableError(e);
+                    try pa.report("apertura", entry.path, e, warning, !warning);
+                    if (!warning) break;
+                    try pa.walkUnknown(entry.path);
+                    continue;
+                },
+            });
+            defer file.close(io);
+            const stat = file.stat(io) catch |e| {
+                try pa.report("atributos", entry.path, e, false, true);
+                break;
+            };
+            if (stat.kind != .file) {
+                try pa.report("atributos", entry.path, error.SandboxDenied, false, true);
+                break;
+            }
+            const path = try a.dupe(u8, entry.path);
+            errdefer a.free(path);
+            try pa.walkEntry(.{ .path = path, .size = stat.size, .mtime = stat.mtime.nanoseconds, .metadata_only = true });
+            continue;
+        }
+        try pa.pendingFile(entry.path);
+    }
+    const results = try snapshotPendingResults(a, io, safe, pa.pending.items, reuse, workers_override);
+    defer a.free(results);
+    return mergeSnapshotEvents(a, ctx, &pa, results);
+}
+
 pub fn captureArtifactBaseline(a: std.mem.Allocator, io: std.Io, capture: CaptureFn, root: []const u8, requested_base: ?[]const u8) AdapterError!ArtifactBaseline {
     return captureArtifactBaselineContext(a, io, capture, root, requested_base, .{});
 }
@@ -1001,18 +1818,26 @@ pub fn captureArtifactBaselineContext(a: std.mem.Allocator, io: std.Io, capture:
         return e;
     };
     errdefer safe.deinit();
-    const entries = try treeSnapshotInner(a, io, &safe, ctx);
-    errdefer freeTree(a, entries);
-    if (gitRootMatches(a, capture, root) catch |e| {
+    const is_git = gitRootMatches(a, capture, root) catch |e| {
         ctx.report("git", ".", e, false);
         return e;
-    }) {
-        const commit = if (requested_base) |s| try a.dupe(u8, s) else (recordBaseCommitOrUnborn(a, capture, root) catch |e| {
+    };
+    var ignored = ignoredArtifactSet(a, capture, root, is_git) catch |e| {
+        ctx.report("git", ".", e, false);
+        return e;
+    };
+    errdefer freeIgnoredArtifactSet(a, ignored);
+    const entries = try treeSnapshotInner(a, io, &safe, ctx, ignored, null);
+    errdefer freeTree(a, entries);
+    if (is_git) {
+        const commit = if (requested_base) |s| try a.dupe(u8, s) else (recordBaseCommitOrUnbornInner(a, capture, root, is_git) catch |e| {
             ctx.report("git", ".", e, false);
             return e;
-        }) orelse return .{ .canonical_root = safe.canonical, .retained_root = safe, .entries = entries };
-        return .{ .canonical_root = safe.canonical, .retained_root = safe, .git_commit = commit, .entries = entries };
+        }) orelse return .{ .canonical_root = safe.canonical, .retained_root = safe, .is_git = true, .entries = entries, .ignored = ignored };
+        return .{ .canonical_root = safe.canonical, .retained_root = safe, .git_commit = commit, .is_git = true, .entries = entries, .ignored = ignored };
     }
+    freeIgnoredArtifactSet(a, ignored);
+    ignored = null;
     return .{ .canonical_root = safe.canonical, .retained_root = safe, .entries = entries };
 }
 
@@ -1036,7 +1861,16 @@ pub fn collectArtifactChangesContext(a: std.mem.Allocator, io: std.Io, capture: 
     };
     var retained = baseline.retained_root;
     retained.windows_error = if (ctx.diagnostic) |d| &d.windows_error else null;
-    const current = try treeSnapshotInner(a, io, &retained, ctx);
+    const ignored_now = ignoredArtifactSet(a, capture, root, baseline.is_git) catch |e| {
+        ctx.report("git", ".", e, false);
+        return e;
+    };
+    const ignored = try ignoredBeforeAndNow(a, ignored_now, if (baseline.ignored) |*set| set else null);
+    defer freeIgnoredArtifactSet(a, ignored);
+    var before = std.StringHashMap(TreeEntry).init(a);
+    defer before.deinit();
+    for (baseline.entries) |entry| try before.put(entry.path, entry);
+    const current = try treeSnapshotInner(a, io, &retained, ctx, ignored, &before);
     defer freeTree(a, current);
     var paths = std.StringHashMap(void).init(a);
     defer paths.deinit();
@@ -1057,10 +1891,7 @@ pub fn collectArtifactChangesContext(a: std.mem.Allocator, io: std.Io, capture: 
     }
     var observed = std.StringHashMap(TreeEntry).init(a);
     defer observed.deinit();
-    var before = std.StringHashMap(TreeEntry).init(a);
-    defer before.deinit();
     var dependency_changes: usize = 0;
-    for (baseline.entries) |entry| try before.put(entry.path, entry);
     for (current) |entry| {
         try observed.put(entry.path, entry);
         const old = before.get(entry.path);
@@ -1275,6 +2106,32 @@ fn collectDiffArtifactsContext(allocator: std.mem.Allocator, io: std.Io, capture
 /// Resultado de una corrida headless: artefactos del diff, declaración del
 /// agente, transcripción acotada+censurada, warnings de facturación y estado
 /// real del proceso.
+/// Tiempos por etapa de una corrida headless (ms de reloj monotónico), para
+/// el diagnóstico de lentitud: cada campo es lo que esa etapa costó; lo que
+/// no aplica a un perfil queda en 0.
+pub const StageTimes = struct {
+    /// ensureExternalRoot + entorno del hijo + reglas de contexto + avisos.
+    env_ms: u64 = 0,
+    /// captureArtifactBaselineContext (foto del árbol antes del CLI).
+    baseline_ms: u64 = 0,
+    /// Resto de la preparación: OutsideGuard, settings, argv, censura.
+    prepare_ms: u64 = 0,
+    /// capturePermissions (compuerta ACL del espacio).
+    permissions_ms: u64 = 0,
+    /// Spawn del hijo → su primera línea de stdout (null = nunca escribió).
+    first_event_ms: ?u64 = null,
+    /// Duración total del proceso hijo (hasta su desenlace).
+    process_ms: u64 = 0,
+    /// restoreWorkspace (restauración de permisos del espacio).
+    restore_ms: u64 = 0,
+    /// collectArtifactChangesContext (diff final del árbol).
+    changes_ms: u64 = 0,
+    /// Resto del informe: censura de transcripción, declaración, ensamblaje.
+    report_ms: u64 = 0,
+    /// Todo runAttempt, extremo a extremo.
+    total_ms: u64 = 0,
+};
+
 pub const RunReport = struct {
     artifacts: []worker_backend.Artifact,
     declaration: []u8,
@@ -1282,6 +2139,8 @@ pub const RunReport = struct {
     transcript_truncated: bool,
     exit_code: ?u8,
     timed_out: bool,
+    /// Tiempos por etapa de esta corrida (0 = no medido).
+    stage_ms: StageTimes = .{},
     /// E5.08: turnos del asistente observados en el stream (o `num_turns`
     /// informado por el CLI en su evento result). 0 = no observables.
     turns: u32 = 0,
@@ -1339,7 +2198,16 @@ pub const Options = struct {
     snapshot_diagnostic: ?*SnapshotDiagnostic = null,
     is_cancelled_fn: ?*const fn (?*anyopaque) bool = null,
     cancelled_ctx: ?*anyopaque = null,
+    /// A2: puente MCP por orden. Codex, Claude y Gemini reciben el Bearer en
+    /// el entorno del hijo. OpenCode lo recibe dentro de OPENCODE_CONFIG_CONTENT.
+    order_bridge: ?OrderBridge = null,
+    /// G5-01: cierre del puente por orden antes de restaurar el árbol y
+    /// recoger los cambios (lo invoca el adaptador externo con el cierre
+    /// cedido por el llamador; idempotente).
+    bridge_close_ctx: ?*anyopaque = null,
+    bridge_close_fn: ?*const fn (ctx: ?*anyopaque) void = null,
     workspace_restore: ?*const fn (*@import("workspace_acl.zig").Snapshot) anyerror!void = null,
+    gemini_settings_write: ?*const fn (*confined_fs.Root, []const u8, []const u8) anyerror!void = null,
 };
 
 /// Captura el descriptor de la raíz ANTES de lanzar el CLI, sobre el handle
@@ -1368,6 +2236,14 @@ pub fn capturePermissions(a: std.mem.Allocator, root: []const u8, ctx: SnapshotC
 /// gobernadas se vuelven a comprobar: un proceso escapado del Job pudo
 /// recontaminarlas, y la orden no debe quedar `done` en silencio.
 pub fn restoreWorkspace(a: std.mem.Allocator, snapshot: *@import("workspace_acl.zig").Snapshot, opts: Options, ctx: SnapshotContext, tree_stuck: bool) !void {
+    if (snapshot.restore_blocked) return error.OrderBridgeDrainTimeout;
+    if (snapshot.before_restore) |drain| {
+        if (!drain(snapshot.before_restore_ctx)) {
+            snapshot.restore_blocked = true;
+            if (opts.event_sink) |sink| sink.call(.warning, "order_bridge_drain_timeout: quedó un despacho MCP activo tras el plazo; se omiten la restauración y la medición del árbol");
+            return error.OrderBridgeDrainTimeout;
+        }
+    }
     if (tree_stuck) {
         if (ctx.diagnostic) |d| d.windows_error = 0;
         ctx.report("restauracion_permisos", ".", error.ProcessTreeStillActive, false);
@@ -1429,6 +2305,7 @@ const LineCtx = struct {
     reported_output_tokens: u64 = 0,
     cli: []const u8 = "",
     session_sink: ?external_session.Sink = null,
+    bridge_token: ?[]const u8 = null,
     resume_session: ?[]const u8 = null,
     session_seen: bool = false,
     session_error: ?anyerror = null,
@@ -1450,7 +2327,7 @@ fn inspectJsonLine(ctx: *LineCtx, line: []const u8) void {
     const obj = parsed.value.object;
     const ty: []const u8 = if (obj.get("type")) |t| (if (t == .string) t.string else "") else "";
     const session = sessionId(ctx.cli, obj);
-    if (session) |id| if (!ctx.session_seen and external_session.validId(id)) {
+    if (session) |id| if (!ctx.session_seen and external_session.validIdForRun(id, ctx.bridge_token)) {
         if (ctx.session_sink) |sink| {
             sink.call(.saved, id, "") catch |err| {
                 ctx.session_error = err;
@@ -1577,6 +2454,10 @@ pub fn run(
     sb: sandbox.Sandbox,
     opts: Options,
 ) AdapterError!RunReport {
+    if (opts.profile.resume_session) |id| {
+        const token = if (opts.order_bridge) |bridge| bridge.token else null;
+        if (!external_session.validIdForRun(id, token)) return error.InvalidSessionId;
+    }
     const started = GetTickCount64();
     var resumed_task = task;
     if (opts.profile.resume_session != null) resumed_task.description = CONTINUATION_PROMPT;
@@ -1625,6 +2506,12 @@ fn runAttempt(
 ) AdapterError!RunReport {
     const getenv = opts.getenv orelse defaultGetEnv;
     const capture = opts.capture_fn orelse defaultCapture;
+    const stage_t0 = GetTickCount64();
+    var stage: StageTimes = .{};
+    // N1: cada intento (rotación de cuenta o relanzamiento headless) reabre
+    // el puente que la restauración anterior enmudeció; la sesión, el
+    // Bearer y el exe siguen siendo los de toda la corrida.
+    if (opts.order_bridge) |bridge| bridge.resumeBridge();
 
     var parent_env: ?std.process.Environ.Map = null;
     defer if (parent_env) |*env| env.deinit();
@@ -1689,6 +2576,16 @@ fn runAttempt(
             return e;
         };
     }
+    // A2: OpenCode recibe el puente en OPENCODE_CONFIG_CONTENT (en planificación no: allí
+    // denyOpenCodeWrites ya apagó todo MCP y el puente iría de solo lectura).
+    if (opts.order_bridge) |bridge| {
+        if (std.mem.eql(u8, opts.profile.id, OPENCODE.id) and !opts.profile.read_only) {
+            external_context.addOpenCodeMcpServer(allocator, &child_env, bridge.server_exe, bridge.url, bridge.token, bridge.read_only) catch |e| {
+                if (opts.event_sink) |sink| sink.call(.warning, "order_bridge_blocked: no se pudo registrar el servidor MCP del puente en la configuración de OpenCode; no se lanzó");
+                return e;
+            };
+        }
+    }
 
     var warns = try billingWarnings(allocator, getenv, environ_map);
     errdefer {
@@ -1696,8 +2593,12 @@ fn runAttempt(
         warns.deinit(allocator);
     }
 
+    const env_t1 = GetTickCount64();
+    stage.env_ms = env_t1 -| stage_t0;
     var baseline = try captureArtifactBaselineContext(allocator, io, capture, opts.worktree, opts.base_commit, snapshot_ctx);
     defer baseline.deinit(allocator);
+    const baseline_t1 = GetTickCount64();
+    stage.baseline_ms = baseline_t1 -| env_t1;
 
     var outside = try external_context.OutsideGuard.init(allocator, io, worktree);
     defer outside.deinit();
@@ -1742,6 +2643,33 @@ fn runAttempt(
             if (opts.event_sink) |sink| sink.call(.warning, "external_context_blocked: OpenCode no se lanzó: la carpeta aislada que DevAgents le prepara contiene un AGENTS.md que no puso DevAgents. Bórralo de esa carpeta o pulsa «Heredar mis instrucciones» (Configuración › Agentes externos).");
             return error.ContextDirectoryContaminated;
         } else |e| if (e != error.FileNotFound) return e;
+    }
+    // A2: Gemini CLI lee .gemini/settings.json del worktree. Se escribe con
+    // respaldo del original (o marca de «no existía») y se restaura siempre
+    // al salir, por cualquier vía: la corrida no deja el archivo tocado.
+    var gemini_settings: ?GeminiBridgeSettings = null;
+    var restore_gemini_on_exit = true;
+    defer if (gemini_settings) |*gs| {
+        if (restore_gemini_on_exit) _ = restoreGeminiSettings(gs, io, opts.event_sink);
+        gs.deinit(allocator);
+    };
+    if (opts.order_bridge) |bridge| {
+        if (std.mem.eql(u8, profile.id, GEMINI_CLI.id)) {
+            const writer = if (@import("builtin").is_test) opts.gemini_settings_write else null;
+            gemini_settings = applyGeminiBridgeSettings(allocator, io, worktree, bridge, opts.event_sink, writer) catch |err| switch (err) {
+                error.OutOfMemory, error.GeminiBridgeRestoreFailed => return err,
+                else => null,
+            };
+            if (gemini_settings == null) {
+                if (opts.event_sink) |sink| sink.call(.warning, "order_bridge_blocked: no se pudo registrar el servidor MCP del puente en .gemini/settings.json del worktree; la corrida sigue sin él");
+            } else {
+                try bridge.putToken(&child_env);
+            }
+        } else if (profile.extra_argv != null) {
+            try bridge.putToken(&child_env);
+        } else if (!std.mem.eql(u8, profile.id, OPENCODE.id)) {
+            if (opts.event_sink) |sink| sink.call(.warning, "order_bridge_blocked: esta CLI no admite una configuración verificada para el puente MCP; la corrida sigue sin él");
+        }
     }
     // T7 (e): toda CLI externa (Directo con agente, tareas de
     // Orquestado/Colmena) recibe las reglas del proyecto en su encargo; las
@@ -1808,6 +2736,7 @@ fn runAttempt(
         .abort = &abort,
         .cli = opts.profile.id,
         .session_sink = opts.session_sink,
+        .bridge_token = if (opts.order_bridge) |bridge| bridge.token else null,
         .resume_session = opts.profile.resume_session,
     };
     worker.sink = .{ .ctx = &line_ctx, .callFn = onLine };
@@ -1817,15 +2746,25 @@ fn runAttempt(
     worker.is_cancelled_fn = opts.is_cancelled_fn;
     worker.cancelled_ctx = opts.cancelled_ctx;
 
+    const prepare_t1 = GetTickCount64();
+    stage.prepare_ms = prepare_t1 -| baseline_t1;
     var permissions = try capturePermissions(allocator, opts.worktree, snapshot_ctx);
     defer permissions.deinit();
+    if (opts.order_bridge) |bridge| bridge.guardRestore(&permissions);
+    stage.permissions_ms = GetTickCount64() -| prepare_t1;
     if (opts.event_sink) |sink| sink.call(.status, if (profile.inherit_personal_context)
         "external_context_policy: personal_context=true; skills/MCP=inherit; git_ceiling=order_parent"
     else
         "external_context_policy: personal_context=false; skills/MCP=inherit; git_ceiling=order_parent");
     const outcome = worker.runCollect(allocator, launch_task);
     const tree_stuck = if (outcome) |value| value.tree_stuck else |_| false;
+    // G5-01: el puente por orden se cierra ANTES de restaurar el árbol y
+    // recoger los cambios: ninguna tools/call puede seguir en vuelo (ni
+    // escribir) durante la medición final del turno.
+    if (opts.bridge_close_fn) |close| close(opts.bridge_close_ctx);
+    const restore_t0 = GetTickCount64();
     restoreWorkspace(allocator, &permissions, opts, snapshot_ctx, tree_stuck) catch |e| {
+        if (e == error.OrderBridgeDrainTimeout or e == error.ProcessTreeStillActive) restore_gemini_on_exit = false;
         if (outcome) |value| {
             var owned = value;
             owned.deinit(allocator);
@@ -1834,6 +2773,7 @@ fn runAttempt(
         }
         return e;
     };
+    stage.restore_ms = GetTickCount64() -| restore_t0;
     // Advisory even on failure/timeout/cancellation; the child's outcome
     // remains authoritative. Outside files never enter the artifact collector.
     reportOutsideWorkspace(allocator, io, &outside, opts.event_sink);
@@ -1845,7 +2785,13 @@ fn runAttempt(
         else => error.ProcessDied,
     };
     defer oc.deinit(allocator);
+    if (gemini_settings) |*gs| {
+        restore_gemini_on_exit = false;
+        if (!restoreGeminiSettings(gs, io, opts.event_sink)) return error.GeminiBridgeRestoreFailed;
+    }
     if (line_ctx.session_error) |err| return err;
+    stage.first_event_ms = oc.first_line_ms;
+    stage.process_ms = oc.process_ms;
 
     const transcript = try censorTranscript(allocator, oc.output, getenv);
     errdefer allocator.free(transcript);
@@ -1855,11 +2801,13 @@ fn runAttempt(
 
     // El diff refleja el estado real del worktree aunque el proceso muriera
     // por timeout — evidencia útil para el ledger, no se descarta.
+    const changes_t0 = GetTickCount64();
     const artifacts = try collectArtifactChangesContext(allocator, io, capture, opts.worktree, baseline, sb, snapshot_ctx);
     errdefer {
         for (artifacts) |*a| a.deinit(allocator);
         allocator.free(artifacts);
     }
+    stage.changes_ms = GetTickCount64() -| changes_t0;
 
     // En modo text no hay turnos observables: la invocación es un solo turno.
     const turns: u32 = if (opts.profile.output_mode == .text)
@@ -1867,6 +2815,9 @@ fn runAttempt(
     else
         line_ctx.turns;
 
+    stage.total_ms = GetTickCount64() -| stage_t0;
+    stage.report_ms = stage.total_ms -| (stage.env_ms + stage.baseline_ms + stage.prepare_ms +
+        stage.permissions_ms + stage.process_ms + stage.restore_ms + stage.changes_ms);
     return .{
         .artifacts = artifacts,
         .declaration = declaration,
@@ -1874,6 +2825,7 @@ fn runAttempt(
         .transcript_truncated = oc.truncated,
         .exit_code = oc.exit_code,
         .timed_out = oc.timed_out,
+        .stage_ms = stage,
         .turns = turns,
         .turn_limited = oc.limit_hit,
         .cancelled = oc.cancelled,
@@ -2515,6 +3467,55 @@ test "CK-COMP-002 invalid session flags and checkpoint failure never silently co
     try testing.expect(abort.load(.acquire));
 }
 
+test "G4 Bearer: el doble devuelve el token vivo como ID y el ledger solo guarda la sesión válida" {
+    if (@import("builtin").os.tag != .windows) return @import("platform.zig").skip("G4: adaptador CLI externo de Windows");
+    const a = testing.allocator;
+    const io = testing.io;
+    const db = @import("db.zig");
+    const bin = (try defaultGetEnv(a, "BEATS_TEST_BIN_DIR")) orelse return error.MissingMockBin;
+    defer a.free(bin);
+    const exe = try std.fs.path.join(a, &.{ bin, "cli-worker-mock.exe" });
+    defer a.free(exe);
+    var tmp = try tempTree(a, io, "g4-bridge-session");
+    defer tmp.deinit(a, io);
+    var sb = try sandbox.Sandbox.init(a, tmp.path);
+    defer sb.deinit();
+    var env = std.process.Environ.Map.init(a);
+    defer env.deinit();
+    try env.put("USERPROFILE", tmp.path);
+    var conn = try db.Connection.open(a, ":memory:");
+    defer conn.close();
+    try db.Migrator.init(a).migrate(conn, &db.runtime_schema);
+    var checkpoint: Comp002Sink = .{ .conn = conn, .key = .{ .order_id = 42, .task_id = "t", .cli = CODEX.id, .model = "m", .worktree = tmp.path } };
+    const bearer = "a1" ** 32;
+    var profile = CODEX;
+    profile.inherit_personal_context = true;
+    profile.extra_argv = &.{};
+    var report = try run(a, io, makeTask("t", "test"), sb, .{
+        .profile = profile,
+        .worktree = tmp.path,
+        .spawn_prefix = &.{ exe, "--headless", "bridge-session" },
+        .environ_map = &env,
+        .timeout_ms = 15_000,
+        .capture_fn = comp002NoGit,
+        .getenv = fakeGetEnv,
+        .order_bridge = .{ .url = "http://127.0.0.1:4321", .token = bearer, .server_exe = "devagents-mcp.exe" },
+        .session_sink = .{ .ctx = &checkpoint, .callFn = Comp002Sink.call },
+    });
+    defer report.deinit(a);
+    try testing.expect(report.success);
+    try testing.expectEqual(@as(usize, 1), checkpoint.saved);
+    const id = (try external_session.load(a, conn, checkpoint.key)) orelse return error.MissingCheckpoint;
+    defer a.free(id);
+    // Compara como booleano para que ni una mutación escriba el Bearer al log.
+    try testing.expect(std.mem.eql(u8, id, "valid-mock-thread"));
+    const q = try conn.prepare("SELECT count(*) FROM events WHERE instr(payload_json,?) != 0");
+    defer conn.finalize(q);
+    try db.bindText(q, 1, bearer);
+    try testing.expectEqual(db.c.SQLITE_ROW, db.c.sqlite3_step(q));
+    try testing.expectEqual(@as(i64, 0), db.c.sqlite3_column_int64(q, 0));
+}
+
 test "CK-COMP-002 verified profiles persist Codex JSON sessions and pass explicit resume arguments" {
     const a = std.testing.allocator;
     for ([_]CliProfile{ CLAUDE_CODE, CODEX, OPENCODE }) |original| {
@@ -2662,6 +3663,93 @@ test "streaming: linea stream-json de claude -> evento" {
     const t = (try mapLineToEvent(allocator, .text, "codex: applying patch")).?;
     defer t.deinit(allocator);
     try testing.expectEqual(EventKind.content, t.kind);
+}
+
+test "streaming: items de codex exec --json -> actividad en vivo por tipo" {
+    const allocator = testing.allocator;
+
+    // agent_message sigue siendo contenido (la burbuja en vivo del agente).
+    const msg = (try mapLineToEvent(allocator, .stream_json_lines,
+        \\{"type":"item.completed","item":{"type":"agent_message","text":"listo"}}
+    )).?;
+    defer msg.deinit(allocator);
+    try testing.expectEqual(EventKind.content, msg.kind);
+    try testing.expectEqualStrings("listo", msg.text);
+
+    // command_execution: tool con el comando, nunca el JSON crudo ni la salida.
+    const cmd = (try mapLineToEvent(allocator, .stream_json_lines,
+        \\{"type":"item.completed","item":{"type":"command_execution","command":"git status","aggregated_output":"ruido","exit_code":0,"status":"completed"}}
+    )).?;
+    defer cmd.deinit(allocator);
+    try testing.expectEqual(EventKind.tool, cmd.kind);
+    try testing.expect(std.mem.indexOf(u8, cmd.text, "git status") != null);
+    try testing.expect(std.mem.indexOf(u8, cmd.text, "aggregated_output") == null);
+    try testing.expect(std.mem.indexOf(u8, cmd.text, "ruido") == null);
+
+    // command como array de argv también se resume.
+    const cmd_arr = (try mapLineToEvent(allocator, .stream_json_lines,
+        \\{"type":"item.completed","item":{"type":"command_execution","command":["zig","build"],"status":"completed"}}
+    )).?;
+    defer cmd_arr.deinit(allocator);
+    try testing.expectEqual(EventKind.tool, cmd_arr.kind);
+    try testing.expect(std.mem.indexOf(u8, cmd_arr.text, "zig") != null);
+
+    // file_change: tool con la primera ruta tocada.
+    const fc = (try mapLineToEvent(allocator, .stream_json_lines,
+        \\{"type":"item.completed","item":{"type":"file_change","changes":[{"path":"src/main.zig","kind":"update"}],"status":"completed"}}
+    )).?;
+    defer fc.deinit(allocator);
+    try testing.expectEqual(EventKind.tool, fc.kind);
+    try testing.expect(std.mem.indexOf(u8, fc.text, "src/main.zig") != null);
+
+    // mcp_tool_call y web_search: tool con servidor/herramienta y consulta.
+    const mcp = (try mapLineToEvent(allocator, .stream_json_lines,
+        \\{"type":"item.completed","item":{"type":"mcp_tool_call","server":"fs","tool":"read_file","status":"completed"}}
+    )).?;
+    defer mcp.deinit(allocator);
+    try testing.expectEqual(EventKind.tool, mcp.kind);
+    try testing.expect(std.mem.indexOf(u8, mcp.text, "fs") != null);
+    try testing.expect(std.mem.indexOf(u8, mcp.text, "read_file") != null);
+
+    const web = (try mapLineToEvent(allocator, .stream_json_lines,
+        \\{"type":"item.completed","item":{"type":"web_search","query":"zig 0.16 release","action":{"type":"search","query":"zig 0.16 release"}}}
+    )).?;
+    defer web.deinit(allocator);
+    try testing.expectEqual(EventKind.tool, web.kind);
+    try testing.expect(std.mem.indexOf(u8, web.text, "zig 0.16 release") != null);
+
+    // reasoning: señal de actividad sin texto del modelo.
+    const rea = (try mapLineToEvent(allocator, .stream_json_lines,
+        \\{"type":"item.completed","item":{"type":"reasoning","summary":[]}}
+    )).?;
+    defer rea.deinit(allocator);
+    try testing.expectEqual(EventKind.reasoning, rea.kind);
+
+    // error del item: warning con el mensaje, sin JSON crudo.
+    const err = (try mapLineToEvent(allocator, .stream_json_lines,
+        \\{"type":"item.completed","item":{"type":"error","message":"permiso denegado"}}
+    )).?;
+    defer err.deinit(allocator);
+    try testing.expectEqual(EventKind.warning, err.kind);
+    try testing.expect(std.mem.indexOf(u8, err.text, "permiso denegado") != null);
+
+    // item.updated de un no-mensaje no repite la etiqueta (anti-inundación).
+    const upd = (try mapLineToEvent(allocator, .stream_json_lines,
+        \\{"type":"item.updated","item":{"type":"command_execution","command":"sleep 60","aggregated_output":"x","status":"in_progress"}}
+    )).?;
+    defer upd.deinit(allocator);
+    try testing.expectEqualStrings("", upd.text);
+
+    // La declaración no se contamina: los items de herramienta no son content.
+    const transcript =
+        \\{"type":"item.completed","item":{"type":"command_execution","command":"git status","status":"completed"}}
+        \\{"type":"item.completed","item":{"type":"agent_message","text":"cree el archivo"}}
+        \\{"type":"turn.completed","usage":{"input_tokens":1,"output_tokens":2}}
+        \\
+    ;
+    const d = try extractDeclaration(allocator, .stream_json_lines, transcript);
+    defer allocator.free(d);
+    try testing.expectEqualStrings("cree el archivo", d);
 }
 
 test "declaracion: ultimo result del stream; texto -> cola" {
@@ -3338,6 +4426,110 @@ test "E-384: repositorio git sin commits no impide arrancar y recoge los cambios
     }
     try testing.expectEqual(@as(usize, 1), arts.len);
     try testing.expectEqualStrings("nuevo.txt", arts[0].path);
+}
+
+test "CK-MOT-038: lo ignorado por git es metadata_only y sus cambios se detectan" {
+    const a = testing.allocator;
+    var threaded = std.Io.Threaded.init(a, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try writeFile(io, tmp.dir, "main.go", "package main\n");
+    try tmp.dir.createDirPath(io, "deps");
+    // Más de SNAPSHOT_BYTE_CAP: sin el tratamiento de ignorado la línea base
+    // falla con SnapshotTooLarge; con él solo se guarda tamaño y fecha.
+    var big = try tmp.dir.createFile(io, "deps/big.bin", .{});
+    try big.setLength(io, SNAPSHOT_BYTE_CAP + 1);
+    big.close(io);
+    const wt = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(wt);
+
+    script_entries = &.{
+        .{ "ls-files --others --ignored", "deps/\x00" },
+    };
+    defer script_entries = &.{};
+
+    var baseline = try captureArtifactBaseline(a, io, scriptedCapture, wt, "base123");
+    defer baseline.deinit(a);
+    try testing.expect(baseline.git_commit != null);
+    var saw_main = false;
+    var saw_big = false;
+    for (baseline.entries) |entry| {
+        if (std.ascii.eqlIgnoreCase(entry.path, "main.go")) {
+            saw_main = true;
+            try testing.expect(!entry.metadata_only);
+            try testing.expect(!std.mem.eql(u8, &entry.sha256, &@as([32]u8, @splat(0))));
+        }
+        if (std.mem.indexOf(u8, entry.path, "deps") != null and std.ascii.endsWithIgnoreCase(entry.path, "big.bin")) {
+            saw_big = true;
+            try testing.expect(entry.metadata_only);
+            try testing.expect(std.mem.eql(u8, &entry.sha256, &@as([32]u8, @splat(0))));
+            try testing.expectEqual(SNAPSHOT_BYTE_CAP + 1, entry.size);
+        }
+    }
+    try testing.expect(saw_main and saw_big);
+
+    // El agente toca lo versionado y lo ignorado: solo lo versionado es
+    // artefacto; lo ignorado cuenta como cambio de dependencia y se avisa.
+    try writeFile(io, tmp.dir, "deps/nuevo.bin", "escrito por el agente");
+    try writeFile(io, tmp.dir, "main.go", "package main\n// edit\n");
+    var events = CollectSink.init(a);
+    defer events.deinit();
+    var sb = try sandbox.Sandbox.init(a, wt);
+    defer sb.deinit();
+    const arts = try collectArtifactChangesContext(a, io, scriptedCapture, wt, baseline, sb, .{ .sink = events.sink() });
+    defer {
+        for (arts) |*art| art.deinit(a);
+        a.free(arts);
+    }
+    try testing.expectEqual(@as(usize, 1), arts.len);
+    try testing.expectEqualStrings("main.go", arts[0].path);
+    var warned = false;
+    for (events.texts.items) |text| {
+        if (std.mem.indexOf(u8, text, "archivos cambiados en carpetas de dependencias") != null) warned = true;
+    }
+    try testing.expect(warned);
+}
+
+test "C2 R2: un archivo nuevo que el agente hace ignorar escribiendo reglas se revisa como suyo" {
+    const a = testing.allocator;
+    var threaded = std.Io.Threaded.init(a, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try writeFile(io, tmp.dir, "main.go", "package main\n");
+    try tmp.dir.createDirPath(io, "deps");
+    try writeFile(io, tmp.dir, "deps/viejo.bin", "dependencia");
+    const wt = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(wt);
+
+    // Antes del turno git solo ignora deps/.
+    script_entries = &.{.{ "ls-files --others --ignored", "deps/\x00" }};
+    defer script_entries = &.{};
+    var baseline = try captureArtifactBaseline(a, io, scriptedCapture, wt, "base123");
+    defer baseline.deinit(a);
+
+    // El agente escribe un archivo nuevo y una regla (.git/info/exclude) que lo
+    // hace ignorar; tambien toca una dependencia que ya estaba ignorada.
+    try writeFile(io, tmp.dir, "colado.txt", "escrito por el agente");
+    try writeFile(io, tmp.dir, "deps/nuevo.bin", "dependencia nueva");
+    script_entries = &.{.{ "ls-files --others --ignored", "deps/\x00colado.txt\x00" }};
+    var sb = try sandbox.Sandbox.init(a, wt);
+    defer sb.deinit();
+    const arts = try collectArtifactChangesContext(a, io, scriptedCapture, wt, baseline, sb, .{});
+    defer {
+        for (arts) |*art| art.deinit(a);
+        a.free(arts);
+    }
+    var saw_colado = false;
+    for (arts) |art| {
+        if (std.ascii.eqlIgnoreCase(art.path, "colado.txt")) saw_colado = true;
+        // Lo que ya era dependencia ignorada antes del turno sigue sin ser artefacto.
+        try testing.expect(std.mem.indexOf(u8, art.path, "deps") == null);
+    }
+    try testing.expect(saw_colado);
 }
 
 test "E5.20 E-127 RELOJ: proceso headless real sobre carpeta sin git recoge la edición" {
@@ -4251,6 +5443,24 @@ test "SNAP exclusions anchor internals and metadata dependencies while preservin
     try testing.expect(std.mem.indexOf(u8, diagnostic.message(), "error=SnapshotTooLarge") != null);
 }
 
+test "SNAP la vía paralela corta el hasheo al superar la cota de bytes" {
+    if (@import("builtin").os.tag != .windows) return @import("platform.zig").skip("T9: la prueba usa API de Windows (procesos, ACL, enlaces, atributos o registro); omitida en Linux");
+    const a = testing.allocator;
+    var threaded = std.Io.Threaded.init(a, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    var tmp = try tempTree(a, io, "snap-cap-parallel");
+    defer tmp.deinit(a, io);
+    var big = try tmp.dir.createFile(io, "big.bin", .{});
+    defer big.close(io);
+    try big.setLength(io, SNAPSHOT_BYTE_CAP + 1);
+    try writeFile(io, tmp.dir, "small.txt", "x");
+    var safe = try artifactRoot(a, tmp.path);
+    defer safe.deinit();
+    // workers_override fuerza la vía paralela aunque haya pocos archivos.
+    try testing.expectError(error.SnapshotTooLarge, treeSnapshotSharded(a, io, &safe, .{}, null, null, 4));
+}
+
 fn resizeSnapshotFile(raw: ?*anyopaque, io: std.Io, _: std.Io.File, rel: []const u8) !void {
     if (!std.mem.eql(u8, rel, "changing.txt")) return;
     const dir: *std.Io.Dir = @ptrCast(@alignCast(raw.?));
@@ -5037,4 +6247,611 @@ test "T7 cuentas: CLI simulada agota la cuota con una cuenta y la orden sigue co
     try testing.expectEqualStrings("La cuenta «Trabajo» de Codex agotó su cuota; sigue con «Personal».", log.text[0..log.len]);
     // El entorno base (login del sistema) no recibió ninguna cuenta.
     try testing.expect(env.get("CODEX_HOME") == null);
+}
+
+test "SNAPSHOT la vía paralela produce la misma lista, hashes y avisos que la secuencial" {
+    const a = testing.allocator;
+    var threaded = std.Io.Threaded.init(a, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    var tmp = try tempTree(a, io, "snapshot-sharded");
+    defer tmp.deinit(a, io);
+    try tmp.dir.createDirPath(io, "src/nested");
+    try tmp.dir.createDirPath(io, "node_modules/pkg");
+    try tmp.dir.createDirPath(io, "docs");
+    var body: [70000]u8 = undefined;
+    for (&body, 0..) |*b, i| b.* = @truncate(i *% 251 +% 7);
+    try tmp.dir.writeFile(io, .{ .sub_path = "src/a.txt", .data = "alpha beta gamma" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "src/nested/b.bin", .data = &body });
+    try tmp.dir.writeFile(io, .{ .sub_path = "node_modules/pkg/x.js", .data = "module.exports = 1;" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "README.md", .data = "# t\nuna linea\notra linea\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "docs/vacio.txt", .data = "" });
+    // Cola suficiente para repartir entre varios workers con override.
+    for (0..40) |i| {
+        var name_buf: [64]u8 = undefined;
+        const name = try std.fmt.bufPrint(&name_buf, "docs/f-{d:0>3}.txt", .{i});
+        var data: [256]u8 = undefined;
+        for (&data, 0..) |*b, j| b.* = @truncate(i *% 31 +% j);
+        try tmp.dir.writeFile(io, .{ .sub_path = name, .data = &data });
+    }
+    var root = try artifactRoot(a, tmp.path);
+    defer root.deinit();
+    var events_seq = CollectSink.init(a);
+    defer events_seq.deinit();
+    var events_par = CollectSink.init(a);
+    defer events_par.deinit();
+    const seq = try treeSnapshotSequential(a, io, &root, .{ .sink = events_seq.sink() }, null, null);
+    defer freeTree(a, seq);
+    const par = try treeSnapshotSharded(a, io, &root, .{ .sink = events_par.sink() }, null, null, 4);
+    defer freeTree(a, par);
+    try testing.expect(par.len > 20);
+    try testing.expectEqual(seq.len, par.len);
+    for (seq, par) |s, p| {
+        try testing.expectEqualStrings(s.path, p.path);
+        try testing.expectEqual(s.size, p.size);
+        try testing.expectEqual(s.mtime, p.mtime);
+        try testing.expectEqual(s.readable, p.readable);
+        try testing.expectEqual(s.metadata_only, p.metadata_only);
+        try testing.expectEqualSlices(u8, &s.sha256, &p.sha256);
+        try testing.expectEqual(s.placeholders.len, p.placeholders.len);
+        try testing.expectEqualSlices(u8, std.mem.sliceAsBytes(s.placeholders), std.mem.sliceAsBytes(p.placeholders));
+    }
+    try testing.expectEqual(events_seq.texts.items.len, events_par.texts.items.len);
+    for (events_seq.texts.items, events_par.texts.items) |s, p| {
+        try testing.expectEqualStrings(s, p);
+    }
+}
+
+// ── Puente MCP por orden (A2): vía de configuración por CLI ────────────────
+// Codex y Claude Code lo reciben por argv (external_agents.buildOrderBridgeArgv);
+// OpenCode por OPENCODE_CONFIG_CONTENT y ACP por session/new. Aquí quedan las
+// dos vías que tocan el worktree o el entorno del hijo: OpenCode (fusiona en
+// child_env) y Gemini (.gemini/settings.json con respaldo y restauración).
+
+// ── G5-02: un único propietario de la configuración temporal de Gemini por
+// worktree. Dos tareas Gemini sobre el mismo árbol no pueden restaurar
+// copias de momentos distintos: la segunda simplemente no recibe puente.
+var gemini_bridge_mutex = sync.Mutex.init();
+var gemini_bridge_owners = std.ArrayList([]u8).empty;
+
+fn claimGeminiBridgeOwner(io: std.Io, worktree: []const u8) !?[]const u8 {
+    const key = try std.Io.Dir.cwd().realPathFileAlloc(io, worktree, std.heap.smp_allocator);
+    errdefer std.heap.smp_allocator.free(key);
+    gemini_bridge_mutex.lock();
+    defer gemini_bridge_mutex.unlock();
+    for (gemini_bridge_owners.items) |owner| {
+        if (std.mem.eql(u8, owner, key)) {
+            // N4: el reclamo duplicado no se queda con la clave — si no,
+            // cada intento Gemini rechazado fuga una ruta en smp_allocator.
+            std.heap.smp_allocator.free(key);
+            return null;
+        }
+    }
+    try gemini_bridge_owners.append(std.heap.smp_allocator, key);
+    return key;
+}
+
+fn releaseGeminiBridgeOwner(key: []const u8) void {
+    gemini_bridge_mutex.lock();
+    defer gemini_bridge_mutex.unlock();
+    for (gemini_bridge_owners.items, 0..) |owner, i| {
+        if (std.mem.eql(u8, owner, key)) {
+            std.heap.smp_allocator.free(gemini_bridge_owners.swapRemove(i));
+            return;
+        }
+    }
+}
+
+/// Respaldo de `.gemini/settings.json` del worktree mientras dura la corrida:
+/// se restaura (o se borra si no existía) al terminar, nunca queda tocado.
+/// G5-02: TODA la E/S pasa por `confined_fs.Root` del worktree — una junction
+/// en `.gemini` o en `settings.json` se rechaza en vez de escribir fuera.
+const GeminiBridgeSettings = struct {
+    root: confined_fs.Root,
+    settings_rel: []u8,
+    gemini_rel: []u8,
+    dir_made: bool,
+    original: ?[]u8,
+    /// Clave del registro de propiedad (prestada, smp_allocator): se libera
+    /// en `deinit`, así el reclamo cubre toda la corrida.
+    owner_key: []const u8,
+
+    fn deinit(self: *GeminiBridgeSettings, a: std.mem.Allocator) void {
+        releaseGeminiBridgeOwner(self.owner_key);
+        self.root.deinit();
+        if (self.original) |orig| a.free(orig);
+        a.free(self.settings_rel);
+        a.free(self.gemini_rel);
+    }
+
+    fn restore(self: *const GeminiBridgeSettings, io: std.Io) !void {
+        _ = io;
+        if (self.original) |orig| {
+            try self.root.writeFile(self.settings_rel, orig);
+        } else {
+            self.root.removeFile(self.settings_rel) catch |err| switch (err) {
+                error.FileNotFound => {},
+                else => return err,
+            };
+            if (self.dir_made) {
+                // Solo se borra si quedó vacía: lo que la CLI haya escrito
+                // dentro de .gemini no es nuestro y no se toca.
+                var dir = self.root.openMutation(self.gemini_rel, .delete_directory) catch |err| switch (err) {
+                    error.FileNotFound => return,
+                    else => return err,
+                };
+                defer dir.deinit();
+                try dir.remove();
+            }
+        }
+    }
+};
+
+/// Fusiona `mcpServers.devagents` en `<worktree>/.gemini/settings.json`.
+/// Devuelve null si no se pudo (sin settings válida, sin permiso de
+/// escritura, `.gemini` no es un directorio real del worktree o el worktree
+/// ya tiene otra configuración temporal de Gemini): la corrida sigue sin
+/// puente, nunca se rompe por esto. Toda la lectura y el merge se hacen en
+/// arena; las rutas definitivas y la copia del original solo se toman cuando
+/// ya se va a escribir, y un fallo de escritura restaura el archivo antes de
+/// devolver null — el worktree no queda tocado.
+fn restoreGeminiSettings(settings: *const GeminiBridgeSettings, io: std.Io, sink: ?EventSink) bool {
+    settings.restore(io) catch |e| {
+        if (sink) |event| {
+            var buf: [256]u8 = undefined;
+            event.call(.warning, std.fmt.bufPrint(&buf, "order_bridge_restore_failed: no se pudo restaurar .gemini/settings.json ({s})", .{@errorName(e)}) catch "order_bridge_restore_failed: no se pudo restaurar .gemini/settings.json");
+        }
+        return false;
+    };
+    return true;
+}
+
+fn applyGeminiBridgeSettings(a: std.mem.Allocator, io: std.Io, worktree: []const u8, bridge: OrderBridge, event_sink: ?EventSink, write: ?*const fn (*confined_fs.Root, []const u8, []const u8) anyerror!void) !?GeminiBridgeSettings {
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const aa = arena.allocator();
+
+    // G5-02: raíz confinada del worktree. Si `.gemini` es una junction, la
+    // primera operación confinada falla con SandboxDenied y no se escribe
+    // nada fuera del árbol.
+    var root = confined_fs.Root.initMutation(a, worktree) catch return null;
+    // `return null` es un retorno exitoso: errdefer no correría. La limpieza
+    // va en defer con banderas que se apagan cuando `settings` toma posesión.
+    var root_held = true;
+    defer if (root_held) root.deinit();
+
+    const owner_key = (try claimGeminiBridgeOwner(io, worktree)) orelse return null;
+    var owner_held = true;
+    defer if (owner_held) releaseGeminiBridgeOwner(owner_key);
+
+    const gemini_rel = ".gemini";
+    const settings_rel = ".gemini/settings.json";
+
+    var original: ?[]u8 = null;
+    if (root.readFileAlloc(aa, settings_rel, 256 * 1024)) |text| {
+        original = text;
+    } else |e| switch (e) {
+        error.FileNotFound => {},
+        else => return null,
+    }
+
+    var root_json: std.json.Value = .{ .object = .empty };
+    if (original) |orig| {
+        if (std.mem.trim(u8, orig, " \t\r\n").len > 0) {
+            // settings.json existente pero inválido o no-objeto: no se toca —
+            // mejor sin puente que pisar la configuración del proyecto.
+            root_json = std.json.parseFromSliceLeaky(std.json.Value, aa, orig, .{}) catch return null;
+            if (root_json != .object) return null;
+        }
+    }
+    var servers: std.json.Value = .{ .object = .empty };
+    if (root_json.object.get("mcpServers")) |existing| {
+        if (existing == .object) servers = existing;
+    }
+    var env: std.json.Value = .{ .object = .empty };
+    try env.object.put(aa, "DEVAGENTS_ORDER_BRIDGE_URL", .{ .string = bridge.url });
+    try env.object.put(aa, OrderBridge.token_env, .{ .string = OrderBridge.token_reference });
+    try env.object.put(aa, "DEVAGENTS_ORDER_BRIDGE_READ_ONLY", .{ .string = if (bridge.read_only) "1" else "0" });
+    var server: std.json.Value = .{ .object = .empty };
+    try server.object.put(aa, "command", .{ .string = bridge.server_exe });
+    const no_args = std.array_list.Managed(std.json.Value).init(aa);
+    try server.object.put(aa, "args", .{ .array = no_args });
+    try server.object.put(aa, "env", env);
+    try servers.object.put(aa, "devagents", server);
+    try root_json.object.put(aa, "mcpServers", servers);
+    const text = std.json.Stringify.valueAlloc(aa, root_json, .{}) catch return null;
+
+    // Punto de no retorno: desde aquí las rutas se reservan con `a` y un fallo
+    // de escritura restaura el estado previo del worktree antes de volver.
+    // `root` y el reclamo de propiedad pasan a ser de `settings`: las banderas
+    // de los defer de arriba se apagan para que no haya doble liberación.
+    var settings = settings: {
+        const srel = try a.dupe(u8, settings_rel);
+        errdefer a.free(srel);
+        const grel = try a.dupe(u8, gemini_rel);
+        errdefer a.free(grel);
+        const oroot = if (original) |orig| try a.dupe(u8, orig) else null;
+        errdefer if (oroot) |o| a.free(o);
+        const s = GeminiBridgeSettings{
+            .root = root,
+            .settings_rel = srel,
+            .gemini_rel = grel,
+            .dir_made = false,
+            .original = oroot,
+            .owner_key = owner_key,
+        };
+        break :settings s;
+    };
+    root_held = false;
+    owner_held = false;
+    errdefer settings.deinit(a);
+
+    // `.gemini` tiene que ser un directorio real del worktree: si existe y
+    // no se puede abrir de forma confinada (junction, enlace, ausente como
+    // archivo) no se crea ni se escribe nada.
+    if (settings.root.openMetadata(settings.gemini_rel)) |file| {
+        file.close(io);
+    } else |e| switch (e) {
+        error.FileNotFound => {
+            // N4: `return null` es éxito — errdefer NO corre. Antes de salir
+            // hay que soltar root, el reclamo de propiedad y las rutas, o el
+            // worktree queda reclamado para siempre (claimGeminiBridgeOwner
+            // devolvería null en toda corrida Gemini posterior).
+            settings.root.createDirPath(settings.gemini_rel) catch {
+                settings.deinit(a);
+                return null;
+            };
+            settings.dir_made = true;
+        },
+        else => {
+            settings.deinit(a);
+            return null;
+        },
+    }
+
+    const written = if (write) |f| f(&settings.root, settings.settings_rel, text) else settings.root.writeFile(settings.settings_rel, text);
+    written catch |err| {
+        if (!restoreGeminiSettings(&settings, io, event_sink)) return error.GeminiBridgeRestoreFailed;
+        return err;
+    };
+    return settings;
+}
+
+test "SOL token: settings.json de Gemini no contiene el Bearer" {
+    const a = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const worktree = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(worktree);
+    const bridge: OrderBridge = .{
+        .url = "http://127.0.0.1:4321",
+        .token = "0123456789abcdef" ** 4,
+        .server_exe = "devagents-mcp.exe",
+    };
+    try tmp.dir.createDirPath(io, ".gemini");
+    const original = "{\"mcpServers\":{\"other\":{\"command\":\"other.exe\"}}}";
+    try tmp.dir.writeFile(io, .{ .sub_path = ".gemini/settings.json", .data = original });
+    {
+        var settings = (try applyGeminiBridgeSettings(a, io, worktree, bridge, null, null)).?;
+        defer settings.deinit(a);
+        const written = try tmp.dir.readFileAlloc(io, ".gemini/settings.json", a, .limited(4096));
+        defer a.free(written);
+        try testing.expect(std.mem.indexOf(u8, written, bridge.token) == null);
+        try testing.expect(std.mem.indexOf(u8, written, OrderBridge.token_reference) != null);
+        try testing.expect(std.mem.indexOf(u8, written, "other.exe") != null);
+        try settings.restore(io);
+    }
+    const restored = try tmp.dir.readFileAlloc(io, ".gemini/settings.json", a, .limited(4096));
+    defer a.free(restored);
+    try testing.expectEqualStrings(original, restored);
+}
+
+const G5BridgeOrder = struct {
+    tick: usize = 0,
+    close_at: usize = 0,
+    restore_at: usize = 0,
+};
+
+var g5_bridge_order: ?*G5BridgeOrder = null;
+
+const G5BridgeClose = struct {
+    fn close(ctx: ?*anyopaque) void {
+        const probe: *G5BridgeOrder = @ptrCast(@alignCast(ctx orelse return));
+        probe.tick += 1;
+        probe.close_at = probe.tick;
+    }
+};
+
+const G5BridgeRestore = struct {
+    fn restore(snapshot: *@import("workspace_acl.zig").Snapshot) anyerror!void {
+        const probe = g5_bridge_order orelse return error.MissingProbe;
+        probe.tick += 1;
+        probe.restore_at = probe.tick;
+        _ = snapshot;
+    }
+};
+
+test "G5-01 puente por orden: el cierre precede a la restauracion del arbol" {
+    if (@import("builtin").os.tag != .windows) return @import("platform.zig").skip("T9: permisos del espacio de trabajo no existen en Linux");
+    const a = testing.allocator;
+    var threaded = std.Io.Threaded.init(a, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    var tmp = try tempTree(a, io, "g5-bridge-order");
+    defer tmp.deinit(a, io);
+    var sb = try sandbox.Sandbox.init(a, tmp.path);
+    defer sb.deinit();
+    var probe = G5BridgeOrder{};
+    g5_bridge_order = &probe;
+    defer g5_bridge_order = null;
+    var profile = CODEX;
+    profile.inherit_personal_context = true;
+    var report = try run(a, io, makeTask("g5", "bridge-close"), sb, .{
+        .profile = profile,
+        .worktree = tmp.path,
+        .getenv = fakeGetEnv,
+        .mock_output = "completed",
+        .bridge_close_ctx = &probe,
+        .bridge_close_fn = G5BridgeClose.close,
+        .workspace_restore = G5BridgeRestore.restore,
+    });
+    defer report.deinit(a);
+    try testing.expectEqual(@as(usize, 1), probe.close_at);
+    try testing.expectEqual(@as(usize, 2), probe.restore_at);
+}
+
+test "G4 puente: el vencimiento del drenaje falla el turno antes de restaurar o medir" {
+    if (@import("builtin").os.tag != .windows) return @import("platform.zig").skip("G4: adaptador CLI externo de Windows");
+    const a = testing.allocator;
+    const io = testing.io;
+    var tmp = try tempTree(a, io, "g4-bridge-drain");
+    defer tmp.deinit(a, io);
+    var sb = try sandbox.Sandbox.init(a, tmp.path);
+    defer sb.deinit();
+    var env = std.process.Environ.Map.init(a);
+    defer env.deinit();
+    try env.put("USERPROFILE", tmp.path);
+    var events = CollectSink.init(a);
+    defer events.deinit();
+    var probe: G5BridgeOrder = .{};
+    g5_bridge_order = &probe;
+    defer g5_bridge_order = null;
+    var profile = CODEX;
+    profile.inherit_personal_context = true;
+    const Blocked = struct {
+        fn drain(ctx: ?*anyopaque) bool {
+            const released: *bool = @ptrCast(@alignCast(ctx.?));
+            return released.*;
+        }
+    };
+    var released = false;
+    const opts: Options = .{
+        .profile = profile,
+        .worktree = tmp.path,
+        .environ_map = &env,
+        .getenv = fakeGetEnv,
+        .capture_fn = comp002NoGit,
+        .mock_output = "completed",
+        .event_sink = events.sink(),
+        .order_bridge = .{ .url = "", .token = "", .server_exe = "", .resume_ctx = &released, .drain_fn = Blocked.drain },
+        .workspace_restore = G5BridgeRestore.restore,
+    };
+    const result = run(a, io, makeTask("g4", "bridge-drain"), sb, opts);
+    if (result) |report| {
+        var owned = report;
+        owned.deinit(a);
+        return error.ExpectedDrainTimeout;
+    } else |e| try testing.expectEqual(error.OrderBridgeDrainTimeout, e);
+    var permissions = try capturePermissions(a, tmp.path, .{});
+    defer permissions.deinit();
+    opts.order_bridge.?.guardRestore(&permissions);
+    try testing.expectError(error.OrderBridgeDrainTimeout, restoreWorkspace(a, &permissions, opts, .{}, false));
+    released = true;
+    try testing.expectError(error.OrderBridgeDrainTimeout, restoreWorkspace(a, &permissions, opts, .{}, false));
+    try testing.expectEqual(@as(usize, 0), probe.restore_at);
+    for (events.texts.items, events.kinds.items) |msg, kind| {
+        if (kind == .warning and std.mem.indexOf(u8, msg, "order_bridge_drain_timeout") != null) return;
+    }
+    return error.MissingDrainWarning;
+}
+
+test "G5-02 .gemini como junction se rechaza y no se escribe fuera" {
+    if (@import("builtin").os.tag != .windows) return @import("platform.zig").skip("T9: junctions Win32");
+    const a = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "work");
+    try tmp.dir.createDirPath(io, "outside");
+    const worktree = try tmp.dir.realPathFileAlloc(io, "work", a);
+    defer a.free(worktree);
+    const outside = try tmp.dir.realPathFileAlloc(io, "outside", a);
+    defer a.free(outside);
+    const link = try std.fs.path.join(a, &.{ worktree, ".gemini" });
+    defer a.free(link);
+    var mk = try providers.github.runCmdCaptureWin32(a, &.{ "cmd.exe", "/d", "/c", "mklink", "/J", link, outside }, null);
+    defer mk.deinit(a);
+    try testing.expectEqual(@as(u32, 0), mk.exit_code);
+    defer tmp.dir.deleteDir(io, "work/.gemini") catch {};
+    const bridge: OrderBridge = .{
+        .url = "http://127.0.0.1:4321",
+        .token = "0123456789abcdef" ** 4,
+        .server_exe = "devagents-mcp.exe",
+    };
+    const settings = try applyGeminiBridgeSettings(a, io, worktree, bridge, null, null);
+    try testing.expect(settings == null);
+    try testing.expectError(error.FileNotFound, tmp.dir.access(io, "outside/settings.json", .{}));
+}
+
+test "N4 (G3): un rechazo temprano de .gemini no deja el worktree reclamado" {
+    // Escenario de la revision N4: applyGeminiBridgeSettings devuelve null
+    // por un return exitoso (createDirPath de .gemini denegado), donde
+    // errdefer no corre. Antes el reclamo de propiedad y la raiz confinada
+    // quedaban tomados y TODA corrida Gemini posterior sobre ese worktree
+    // recibia null. Aqui: denegar escritura en el worktree, primer intento
+    // rechazado, restaurar la ACL y el segundo intento debe poder reclamar.
+    if (@import("builtin").os.tag != .windows) return @import("platform.zig").skip("N4: usa icacls.exe (Windows)");
+    const a = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const worktree = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(worktree);
+    const bridge: OrderBridge = .{
+        .url = "http://127.0.0.1:4321",
+        .token = "0123456789abcdef" ** 4,
+        .server_exe = "devagents-mcp.exe",
+    };
+    // (AD) = add subdirectory: createDirPath(".gemini") falla pero la ACL
+    // sigue siendo modificable para restaurarla con /reset.
+    var deny = try providers.github.runCmdCaptureWin32(a, &.{ "icacls.exe", worktree, "/deny", "*S-1-1-0:(AD)" }, null);
+    defer deny.deinit(a);
+    try testing.expectEqual(@as(u32, 0), deny.exit_code);
+    defer {
+        var restore = providers.github.runCmdCaptureWin32(a, &.{ "icacls.exe", worktree, "/reset" }, null) catch null;
+        if (restore) |*r| r.deinit(a);
+    }
+    // 1) .gemini no existe y el worktree no admite crearla -> rechazo (null).
+    try testing.expect((try applyGeminiBridgeSettings(a, io, worktree, bridge, null, null)) == null);
+    // 2) ACL restaurada: la siguiente corrida ya puede reclamar la
+    //    configuracion temporal del mismo worktree.
+    var allow = try providers.github.runCmdCaptureWin32(a, &.{ "icacls.exe", worktree, "/reset" }, null);
+    defer allow.deinit(a);
+    try testing.expectEqual(@as(u32, 0), allow.exit_code);
+    var second = (try applyGeminiBridgeSettings(a, io, worktree, bridge, null, null)).?;
+    second.deinit(a);
+}
+
+test "G5-02 un único propietario de la configuracion temporal por worktree" {
+    const a = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const worktree = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(worktree);
+    const bridge: OrderBridge = .{
+        .url = "http://127.0.0.1:4321",
+        .token = "0123456789abcdef" ** 4,
+        .server_exe = "devagents-mcp.exe",
+    };
+    var first = (try applyGeminiBridgeSettings(a, io, worktree, bridge, null, null)).?;
+    // Mientras el primero vive, una segunda tarea sobre el mismo árbol no
+    // puede reclamar la configuración: no hay dos restauraciones posibles.
+    const second = try applyGeminiBridgeSettings(a, io, worktree, bridge, null, null);
+    try testing.expect(second == null);
+    first.deinit(a);
+    // Liberado el primero, el reclamo vuelve a estar disponible.
+    var third = (try applyGeminiBridgeSettings(a, io, worktree, bridge, null, null)).?;
+    third.deinit(a);
+}
+
+test "G5-02/N4 (G3): un rollback que tambien falla se propaga y avisa por el sink" {
+    // Escenario de la revision: escritura parcial de .gemini/settings.json
+    // que falla y cuyo rollback tambien falla. Antes el error de
+    // restauracion se descartaba en silencio (`catch {}`) y la corrida
+    // seguia con el archivo dañado. Ahora debe propagarse y avisar.
+    if (@import("builtin").os.tag != .windows) return @import("platform.zig").skip("G5-02: la prueba usa SetFileAttributesW; omitida fuera de Windows");
+    const a = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, ".gemini");
+    const original = "{\"mcpServers\":{\"other\":{\"command\":\"other.exe\"}}}";
+    try writeFile(io, tmp.dir, ".gemini/settings.json", original);
+    const worktree = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(worktree);
+    const target = try tmp.dir.realPathFileAlloc(io, ".gemini/settings.json", a);
+    defer a.free(target);
+    // Solo lectura: readFileAlloc lo lee, writeFile y la restauracion del
+    // original fallan las dos con AccessDenied.
+    const wide = try std.unicode.utf8ToUtf16LeAllocZ(a, target);
+    defer a.free(wide);
+    try testing.expect(SnapLock.SetFileAttributesW(wide.ptr, 0x1) != 0);
+    defer _ = SnapLock.SetFileAttributesW(wide.ptr, 0x80);
+    var collect = CollectSink.init(a);
+    defer collect.deinit();
+    const bridge: OrderBridge = .{
+        .url = "http://127.0.0.1:4321",
+        .token = "0123456789abcdef" ** 4,
+        .server_exe = "devagents-mcp.exe",
+    };
+    if (applyGeminiBridgeSettings(a, io, worktree, bridge, collect.sink(), null)) |maybe_opt| {
+        var maybe = maybe_opt;
+        if (maybe) |*s| s.deinit(a);
+        return error.TestUnexpectedResult;
+    } else |_| {}
+    var warned = false;
+    for (collect.texts.items, collect.kinds.items) |t, k| {
+        if (k == .warning and std.mem.indexOf(u8, t, "order_bridge_restore_failed") != null) warned = true;
+    }
+    try testing.expect(warned);
+    // El archivo dañado nunca se escribio: sigue siendo el original.
+    const back = try tmp.dir.readFileAlloc(io, ".gemini/settings.json", a, .limited(4096));
+    defer a.free(back);
+    try testing.expectEqualStrings(original, std.mem.trim(u8, back, " \t\r\n"));
+}
+
+test "G4 Gemini: escritura parcial y rollback fallido abortan antes de lanzar la CLI" {
+    if (@import("builtin").os.tag != .windows) return @import("platform.zig").skip("G4: el doble bloquea la restauración con SetFileAttributesW");
+    const a = testing.allocator;
+    const io = testing.io;
+    const bin = (try defaultGetEnv(a, "BEATS_TEST_BIN_DIR")) orelse return error.MissingMockBin;
+    defer a.free(bin);
+    const exe = try std.fs.path.join(a, &.{ bin, "cli-worker-mock.exe" });
+    defer a.free(exe);
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, ".gemini");
+    try writeFile(io, tmp.dir, ".gemini/settings.json", "{}");
+    const worktree = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(worktree);
+    const target = try tmp.dir.realPathFileAlloc(io, ".gemini/settings.json", a);
+    defer a.free(target);
+    const wide = try std.unicode.utf8ToUtf16LeAllocZ(a, target);
+    defer a.free(wide);
+    defer _ = SnapLock.SetFileAttributesW(wide.ptr, 0x80);
+    var sb = try sandbox.Sandbox.init(a, worktree);
+    defer sb.deinit();
+    var env = std.process.Environ.Map.init(a);
+    defer env.deinit();
+    var events = CollectSink.init(a);
+    defer events.deinit();
+    const Partial = struct {
+        const prefix = "{\"mcpServers\":";
+        fn write(root: *confined_fs.Root, rel: []const u8, data: []const u8) !void {
+            try testing.expect(std.mem.startsWith(u8, data, prefix));
+            try root.writeFile(rel, data[0..prefix.len]);
+            const path = try std.fs.path.join(a, &.{ root.canonical, rel });
+            defer a.free(path);
+            const w = try std.unicode.utf8ToUtf16LeAllocZ(a, path);
+            defer a.free(w);
+            try testing.expect(SnapLock.SetFileAttributesW(w.ptr, 0x1) != 0);
+            return error.AccessDenied;
+        }
+    };
+    const result = run(a, io, makeTask("g4", "gemini-rollback"), sb, .{
+        .profile = GEMINI_CLI,
+        .worktree = worktree,
+        .spawn_prefix = &.{ exe, "--headless", "clock" },
+        .environ_map = &env,
+        .getenv = fakeGetEnv,
+        .capture_fn = comp002NoGit,
+        .event_sink = events.sink(),
+        .order_bridge = .{ .url = "http://127.0.0.1:4321", .token = "a1" ** 32, .server_exe = "devagents-mcp.exe" },
+        .gemini_settings_write = Partial.write,
+    });
+    if (result) |report| {
+        var owned = report;
+        owned.deinit(a);
+        return error.ExpectedGeminiRollbackFailure;
+    } else |e| try testing.expectEqual(error.GeminiBridgeRestoreFailed, e);
+    const content = try tmp.dir.readFileAlloc(io, ".gemini/settings.json", a, .limited(4096));
+    defer a.free(content);
+    try testing.expectEqualStrings(Partial.prefix, content);
+    try testing.expectError(error.FileNotFound, tmp.dir.access(io, "reloj.py", .{}));
+    for (events.texts.items, events.kinds.items) |msg, kind| {
+        if (kind == .warning and std.mem.indexOf(u8, msg, "order_bridge_restore_failed") != null) return;
+    }
+    return error.MissingGeminiRestoreWarning;
 }

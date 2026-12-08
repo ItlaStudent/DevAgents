@@ -435,6 +435,17 @@ pub const Server = struct {
         }
     }
 
+    fn reapThread(self: *Server) bool {
+        if (!self.join_mutex.tryLock()) return false;
+        defer self.join_mutex.unlock();
+        if (self.thread) |thread| {
+            if (!@import("platform.zig").threadExited(thread, self.finished.load(.acquire))) return false;
+            thread.join();
+            self.thread = null;
+        }
+        return true;
+    }
+
     fn destroy(self: *Server) void {
         self.stopAndJoin();
         if (self.environment) |block| block.deinit(self.allocator);
@@ -607,6 +618,7 @@ pub const Registry = struct {
     pub fn find(self: *Registry, id: []const u8) ?*Server {
         self.mutex.lock();
         defer self.mutex.unlock();
+        if (self.closed) return null;
         for (self.servers) |slot| if (slot) |server| {
             if (std.mem.eql(u8, &server.id, id)) {
                 _ = server.users.fetchAdd(1, .acq_rel);
@@ -629,6 +641,10 @@ pub const Registry = struct {
     /// reciclaje de huecos y de `deinit` mientras se espera).
     pub fn stop(self: *Registry, id: []const u8, generation: u64) error{ServerNotFound}!*Server {
         self.mutex.lock();
+        if (self.closed) {
+            self.mutex.unlock();
+            return error.ServerNotFound;
+        }
         var found: ?*Server = null;
         for (self.servers) |slot| if (slot) |server| {
             if (!std.mem.eql(u8, &server.id, id)) continue;
@@ -653,6 +669,10 @@ pub const Registry = struct {
         var list: [MAX_SERVERS]*Server = undefined;
         var n: usize = 0;
         self.mutex.lock();
+        if (self.closed) {
+            self.mutex.unlock();
+            return;
+        }
         for (self.servers) |slot| {
             const server = slot orelse continue;
             server.stop_requested.store(true, .release);
@@ -665,6 +685,25 @@ pub const Registry = struct {
         self.mutex.lock();
         defer self.mutex.unlock();
         for (list[0..n]) |server| _ = server.users.fetchSub(1, .acq_rel);
+    }
+
+    pub fn requestShutdown(self: *Registry) void {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        self.closed = true;
+        for (self.servers) |slot| {
+            if (slot) |server| server.stop_requested.store(true, .release);
+        }
+    }
+
+    pub fn shutdownDrained(self: *Registry) bool {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        for (self.servers) |slot| {
+            const server = slot orelse continue;
+            if (server.users.load(.acquire) != 0 or !server.reapThread()) return false;
+        }
+        return true;
     }
 
     pub fn deinit(self: *Registry) void {

@@ -1,5 +1,5 @@
 import { escapeText as esc, escapeAttribute, html as safeHtml, joinHtml, raw, SafeHtml } from '../design/html';
-import { externalModelRows } from '../external_models';
+import { externalModelRows, modelNameInGroup } from '../external_models';
 import { CoreApi, ExternalAgent, OrderEvent, PrItem, BestOfNCard, BestOfNCandidate, eventPayload, IssueRequest } from '../bridge/core_api';
 import { issueInstruction } from '../issue_draft';
 import { describeProviderFailure, synthProblems, terminalOrderPhase, workspaceRestoreDiagnostic } from '../ui_diag';
@@ -279,7 +279,7 @@ export class MissionControlPanel {
   private expectedDraft = '';
   private shipError = '';
   /** T4-GITEA: rama empujada sin credencial de API — el PR se abre a mano. */
-  private shipManual: { url: string; branch: string } | null = null;
+  private shipManual: { url: string; branch: string; note?: string } | null = null;
 
   /**
  * preferencia del usuario capturada en la orden del motor.
@@ -679,6 +679,8 @@ export class MissionControlPanel {
       /** E5.08: etiqueta emitida por el motor, p.ej. «Claude Code (tu suscripción)». */
       label?: string;
       group?: string;
+      /** Nombre dentro de su grupo, sin repetir el grupo (external_models.ts). */
+      name?: string;
       manufacturer?: string;
       exe?: string;
       version?: string;
@@ -761,8 +763,15 @@ export class MissionControlPanel {
         : '';
       return `<option value="">${esc(emptyLabel)}</option>` +
         blocked + hiddenPin +
-        visibleRows
-          .map((r) => {
+        // Prueba de usuario (25-nov): el selector va por grupos (proveedor o
+        // agente externo), como la lista buscable, y cada opción ya no repite
+        // el nombre del grupo; el motivo de sesión de una CLI se conserva.
+        [...visibleRows.reduce((groups, r) => {
+          const key = r.group ?? r.provider;
+          groups.set(key, [...(groups.get(key) ?? []), r]);
+          return groups;
+        }, new Map<string, Row[]>())]
+          .map(([groupName, list]) => `<optgroup label="${escapeAttribute(groupName)}">${list.map((r) => {
             const v = `${r.provider}|${r.model}`;
             const tag = r.fav ? '★ ' : '';
             const price = r.agent ? '' : r.free ? '' : ' · pago';
@@ -771,8 +780,8 @@ export class MissionControlPanel {
             // protocolo (order_preflight.zig:20); la opción va deshabilitada y
             // explica el motivo. Codex y los modelos de nube quedan intactos.
             const roleBlocked = (role === 'audit' || role === 'second_audit') && MissionControlPanel.executorOnlyCli(r.provider);
-            return `<option value="${escapeAttribute(v)}" ${v === current ? 'selected' : ''} ${!r.available || roleBlocked ? 'disabled' : ''}${roleBlocked ? ` title="${escapeAttribute(MissionControlPanel.cliRoleBlockedTitle)}"` : ''}>${tag}${esc(r.label ?? r.model)}${price}${local}</option>`;
-          })
+            return `<option value="${escapeAttribute(v)}" ${v === current ? 'selected' : ''} ${!r.available || roleBlocked ? 'disabled' : ''}${roleBlocked ? ` title="${escapeAttribute(MissionControlPanel.cliRoleBlockedTitle)}"` : ''}>${tag}${esc(modelNameInGroup(r.label ?? r.model, groupName))}${price}${local}</option>`;
+          }).join('')}</optgroup>`)
           .join('') +
         freeBlockedAgents
           .filter(r => `${r.provider}|${r.model}` !== current)
@@ -872,6 +881,8 @@ export class MissionControlPanel {
     /** E5.08: etiqueta del motor («X (tu suscripción)»). */
     label?: string;
       group?: string;
+      /** Nombre dentro de su grupo, sin repetir el grupo (external_models.ts). */
+      name?: string;
       manufacturer?: string;
       exe?: string;
       version?: string;
@@ -1108,23 +1119,31 @@ export class MissionControlPanel {
     void this.refreshCliAccountPicker();
     const label = this.container.querySelector<HTMLElement>('#model-chip-label');
     if (!label) return;
+    const [text, tip] = this.modelChipSummary();
+    this.showModelChip(label, text, tip);
+  }
+
+  /** [texto corto, detalle] de la elección vigente; el detalle va al tooltip. */
+  private modelChipSummary(): [string, string] {
+    let text = '';
+    let tip = '';
     const { plan, exec, audit } = this.pinnedRoles;
     const swarm = this.swarmSelection.length;
     if (this.directMode && !plan && !exec) {
-      label.textContent = 'Automático · Directo';
-      label.title = 'Directo: responde el primer modelo apto con herramientas; elige uno para usar solo ese';
-      return;
+      text = 'Automático · Directo';
+      tip = 'Directo: responde el primer modelo apto con herramientas; elige uno para usar solo ese';
+      return [text, tip];
     }
     if (!plan && !exec && !audit && !swarm) {
       // Maqueta v2 (composerHTML): «Automático · N en colmena».
-      label.textContent = this.swarmEnabled === false ? 'Automático' : 'Automático · en colmena';
-      label.title = 'El router elige por tarea según gobernanza y salud';
-      return;
+      text = this.swarmEnabled === false ? 'Automático' : 'Automático · en colmena';
+      tip = 'El router elige por tarea según gobernanza y salud';
+      return [text, tip];
     }
     if (!plan && !exec && !audit && swarm && this.swarmEnabled !== false) {
-      label.textContent = `Automático · ${swarm} en colmena`;
-      label.title = `El router planifica; ${swarm} modelos se reparten las tareas en paralelo`;
-      return;
+      text = `Automático · ${swarm} en colmena`;
+      tip = `El router planifica; ${swarm} modelos se reparten las tareas en paralelo`;
+      return [text, tip];
     }
     // con más de un rol fijado el chip NOMBRA cada rol (p. ej.
     // «Planificador: Sol · Ejecutor: Claude Code»), que es como se ve que la
@@ -1135,22 +1154,22 @@ export class MissionControlPanel {
     // CLI) responde. El chip decía «Ejecutor: Claude Code…» al elegir una CLI.
     if (this.directMode && (plan || exec) && !audit && !swarm) {
       const only = exec || plan;
-      label.textContent = this.shortModel(only);
-      label.title = `Directo: ${only}`;
-      return;
+      text = this.shortModel(only);
+      tip = `Directo: ${only}`;
+      return [text, tip];
     }
     if (roles === 1 && plan) {
-      label.textContent = this.shortModel(plan);
-      label.title = `Orden: ${plan}`;
-      return;
+      text = this.shortModel(plan);
+      tip = `Orden: ${plan}`;
+      return [text, tip];
     }
     const parts: string[] = [];
     if (plan) parts.push(`Planificador: ${this.shortModel(plan)}`);
     if (exec) parts.push(`Ejecutor: ${this.shortModel(exec)}`);
     if (audit) parts.push(`Auditor: ${this.shortModel(audit)}`);
     if (swarm) parts.push(`Enjambre: ${swarm}`);
-    label.textContent = parts.join(' · ');
-    label.title = [
+    text = parts.join(' · ');
+    tip = [
       plan && `Orden: ${plan}`,
       exec && `Ejecutor: ${exec}`,
       audit && `Auditor: ${audit}`,
@@ -1158,6 +1177,37 @@ export class MissionControlPanel {
     ]
       .filter(Boolean)
       .join('\n');
+    return [text, tip];
+  }
+
+  private modelChipFlashUntil = 0;
+  private modelChipTimer = 0;
+
+  /**
+   * Prueba de usuario (25-nov): los nombres largos de modelo quitaban sitio a
+   * Detener, el contexto y Enviar. El chip dice «Modelos»; al elegir, enseña
+   * la elección unos segundos y vuelve a «Modelos». El nombre completo queda
+   * siempre en el tooltip y en data-summary (que leen las pruebas).
+   */
+  private showModelChip(label: HTMLElement, text: string, tip: string): void {
+    const previous = label.dataset.summary;
+    label.dataset.summary = text;
+    const detail = tip && tip !== text ? `${text}\n${tip}` : text;
+    label.title = detail;
+    const button = label.closest<HTMLElement>('#btn-model-picker');
+    if (button) button.title = `Modelo: ${detail}\nClic para elegir el modelo que planifica, ejecuta y audita esta orden`;
+    const now = Date.now();
+    if (previous !== undefined && previous !== text) {
+      label.textContent = text;
+      this.modelChipFlashUntil = now + 3000;
+      window.clearTimeout(this.modelChipTimer);
+      this.modelChipTimer = window.setTimeout(() => {
+        if (label.isConnected && Date.now() >= this.modelChipFlashUntil) label.textContent = 'Modelos';
+      }, 3000);
+      return;
+    }
+    if (now >= this.modelChipFlashUntil) label.textContent = 'Modelos';
+    else label.textContent = text;
   }
 
   private toggleModelPicker(open?: boolean): void {
@@ -1559,8 +1609,12 @@ export class MissionControlPanel {
     const current = this.mainCliChoice || this.pinnedRoles.plan;
     const preferences = this.readCabinDisclosure();
 
-    const item = (r: (typeof this.modelRows)[number]) => {
+    // Dentro del grupo de su proveedor la fila no repite el grupo; en
+    // Favoritos y Recientes conserva la etiqueta entera para saber de quién es.
+    const item = (r: (typeof this.modelRows)[number], inGroup = '') => {
       const v = `${r.provider}|${r.model}`;
+      const full = r.label ?? r.model;
+      const shown = inGroup ? r.name ?? modelNameInGroup(full, inGroup) : full;
       const ctx = r.ctx > 0 ? `<span class="model-item__ctx">${Math.round(r.ctx / 1024)}k ctx</span>` : '';
       const tags = [
         r.fav ? '<span class="model-tag model-tag--fav">&#9733;</span>' : '',
@@ -1573,20 +1627,21 @@ export class MissionControlPanel {
         r.available || r.agent ? '' : '<span class="model-tag model-tag--off">caído</span>',
       ].join('');
       return `<button type="button" tabindex="-1" class="model-item ${v === current ? 'is-active' : ''}" data-val="${escapeAttribute(v)}" aria-pressed="${v === current}"
-                   title="${esc(r.provider)} / ${escapeAttribute(r.model)}">
-        <span class="model-item__name">${esc(r.label ?? r.model)}</span>${ctx}${tags}
+                   title="${escapeAttribute(full)}
+${esc(r.provider)} / ${escapeAttribute(r.model)}">
+        <span class="model-item__name">${esc(shown)}</span>${ctx}${tags}
       </button>`;
     };
 
     let groupIndex = 0;
-    const group = (key: string, title: string, list: typeof rows) => {
+    const group = (key: string, title: string, list: typeof rows, inGroup = '') => {
       const listId = `model-group-options-${groupIndex++}`;
       const open = !!q || (preferences[key] ?? key === 'favorites');
       return (
       list.length
         ? `<details class="model-group" data-group="${escapeAttribute(key)}" ${open ? 'open' : ''}>
              <summary tabindex="-1" aria-expanded="${open}" aria-controls="${listId}">${esc(title)} <span class="model-group__count">${list.length}</span></summary>
-             <div id="${listId}">${list.map(item).join('')}</div>
+             <div id="${listId}">${list.map((r) => item(r, inGroup)).join('')}</div>
            </details>`
         : '');
     };
@@ -1617,7 +1672,7 @@ export class MissionControlPanel {
       group('recent', 'Recientes', recentWithoutFavs) +
       [...byProvider.entries()]
         .sort(([a], [b]) => a.localeCompare(b))
-        .map(([p, list]) => group(`provider:${p}`, p, list))
+        .map(([p, list]) => group(`provider:${p}`, p, list, p))
         .join('') +
       this.freeBlockedGroup(q);
 
@@ -1998,9 +2053,9 @@ export class MissionControlPanel {
         r.provider.toLowerCase().includes(q) ||
         (r.label ?? '').toLowerCase().includes(q)
     );
-    const item = (v: string, name: string, prov: string, tags = '', available = true) => {
+    const item = (v: string, name: string, prov: string, tags = '', available = true, full = name) => {
       const picked = this.swarmSelection.includes(v);
-      return `<label class="swarm-item ${picked ? 'is-picked' : ''}" title="${esc(prov)} / ${escapeAttribute(name)}">
+      return `<label class="swarm-item ${picked ? 'is-picked' : ''}" title="${escapeAttribute(full)} · ${esc(prov)}">
         <input type="checkbox" value="${escapeAttribute(v)}" ${picked ? 'checked' : ''} ${this.swarmAuto || this.swarmEnabled === false || !available ? 'disabled' : ''} data-available="${available}" />
         <span class="swarm-item__name">${esc(name)}</span>${tags}
         <span class="swarm-item__prov">${esc(prov)}</span>
@@ -2032,8 +2087,11 @@ export class MissionControlPanel {
         )
         .join('') +
       (this.swarmPinnedHidden ?? []).map(r => item(r.value, r.label, r.value.split('|')[0] || '', '<span class="model-tag">oculto en selectores · miembro guardado</span>', r.available)).join('') +
-      pickedRows.map((r) => item(`${r.provider}|${r.model}`, r.label ?? r.model, r.provider, tag(r), r.available)).join('') +
-      restRows.map((r) => item(`${r.provider}|${r.model}`, r.label ?? r.model, r.provider, tag(r), r.available)).join('') ||
+      // Prueba de usuario (25-nov): como en la lista del selector, la fila no
+      // repite su grupo y la columna de la derecha dice el grupo legible
+      // («OpenCode», no «agent:opencode»); el title conserva la etiqueta entera.
+      pickedRows.map((r) => item(`${r.provider}|${r.model}`, modelNameInGroup(r.label ?? r.model, r.group ?? r.provider), r.group ?? r.provider, tag(r), r.available, r.label ?? r.model)).join('') +
+      restRows.map((r) => item(`${r.provider}|${r.model}`, modelNameInGroup(r.label ?? r.model, r.group ?? r.provider), r.group ?? r.provider, tag(r), r.available, r.label ?? r.model)).join('') ||
       '<span class="subtle" style="padding:6px 8px;display:block">Sin modelos que coincidan con la búsqueda.</span>';
   }
 
@@ -2420,22 +2478,22 @@ export class MissionControlPanel {
               placeholder="Describe tu orden. El agente la planifica, te enseña el plan y la ejecuta. (Enter para enviar, Shift+Enter para salto de línea)"
               style="background:transparent;border:none;padding:0"></textarea>
             <div class="row" id="composer-chips" style="flex-wrap:wrap;gap:6px"></div>
-            <div class="row" style="justify-content:space-between;border-top:1px solid var(--border);padding-top:8px;gap:8px;flex-wrap:wrap">
-              <div class="row" style="gap:6px;flex-wrap:wrap">
+            <div class="row composer-actions" style="justify-content:space-between;border-top:1px solid var(--border);padding-top:8px;gap:8px">
+              <div class="row composer-actions__left" style="gap:6px">
                 <button class="icon-btn" id="btn-composer-attach" title="Adjuntar texto o imágenes PNG, JPEG o WebP (4 imágenes, 5 MB cada una)">${icons.paperclip(15)}</button>
                 <button class="composer-pick" id="btn-modes-picker"
                         title="Forma de trabajar, permisos y coste de esta orden"
                         aria-expanded="false" aria-controls="modes-picker"
                         style="height:26px;width:auto;display:inline-flex;align-items:center;gap:6px;cursor:pointer">
-                  ${icons.layers(13)} Modos ${icons.chevronDown(11)}
+                  ${icons.layers(13)} <span class="truncate">Modos</span> ${icons.chevronDown(11)}
                 </button>
                 <!-- PICKER-MODELO (estilo Devin): un chip que abre el panel
                      plegable. TODOS los controles de modelo viven dentro del
                      panel con los mismos IDs y bindings de siempre — nada se
                      pierde, solo cambia dónde se presenta. -->
-                <button class="composer-pick" id="btn-model-picker" title="Elige el modelo que planifica, ejecuta y audita esta orden" style="height:26px;width:auto;max-width:300px;display:inline-flex;align-items:center;gap:6px;cursor:pointer">
+                <button class="composer-pick" id="btn-model-picker" title="Elige el modelo que planifica, ejecuta y audita esta orden" style="height:26px;width:auto;display:inline-flex;align-items:center;gap:6px;cursor:pointer">
                   ${icons.model(13)}
-                  <span id="model-chip-label" class="truncate">Automático · en colmena</span>
+                  <span id="model-chip-label" class="truncate">Modelos</span>
                   ${icons.chevronDown(11)}
                 </button>
                 <!-- QA-B 2c: cuenta de la CLI elegida (Codex o Claude Code), solo si
@@ -2443,14 +2501,14 @@ export class MissionControlPanel {
                 <select class="composer-pick" id="composer-cli-account" hidden
                         title="Cuenta con la que empieza la CLI en esta orden; si agota su cuota, sigue con la siguiente"
                         aria-label="Cuenta de la CLI" style="height:26px;max-width:200px"></select>
-                <div class="row" id="composer-mode-chips" style="gap:6px;flex-wrap:wrap"></div>
+                <div class="row" id="composer-mode-chips" style="gap:6px"></div>
               </div>
-              <div class="row" style="gap:8px">
+              <div class="row composer-actions__right" style="gap:8px">
                 <!-- Porcentaje de contexto usado (misma fuente que la
                      tarjeta «Contexto» del panel derecho), con aviso y «Compactar ahora». -->
                 <div class="ctx-meter" id="${ctxuse.ID_INDICADOR_CONTEXTO}" data-nivel="" hidden></div>
                 <button class="btn btn--ghost btn--sm" id="btn-mission-cancel" title="Detiene la planificación o la ejecución en curso" style="display:none">Detener</button>
-                <button class="btn btn--primary" id="btn-mission-send" title="Envía el mensaje o lanza la orden">${icons.send(14)} Enviar</button>
+                <button class="btn btn--primary composer-send" id="btn-mission-send" title="Envía el mensaje o lanza la orden (Enter)" aria-label="Enviar">${icons.send(15)}</button>
               </div>
             </div>
             <input type="file" id="composer-file-input" multiple style="display:none" />
@@ -3610,9 +3668,14 @@ export class MissionControlPanel {
     // Sin desbordamiento no hay nada que navegar: el minimapa se esconde.
     if (this.phase === 'idle' || overflow < 80) {
       map.style.display = 'none';
+      body.classList.remove('has-minimap');
       return;
     }
     map.style.display = '';
+    // Prueba de usuario (25-nov): con el minimapa a la vista sobraba la barra
+    // de desplazamiento del hilo (dos pistas juntas). El CSS la oculta solo
+    // mientras el minimapa se ve; el minimapa también se arrastra.
+    body.classList.add('has-minimap');
 
     const wrap = body.firstElementChild as HTMLElement | null;
     const blocks = wrap ? Array.from(wrap.children) as HTMLElement[] : [];
@@ -3635,6 +3698,36 @@ export class MissionControlPanel {
         const mark = (ev.target as HTMLElement).closest<HTMLElement>('.mmap-mark');
         if (mark?.dataset.top) body.scrollTop = Number(mark.dataset.top);
       });
+      // Arrastrar sobre el minimapa desplaza el hilo como la barra que
+      // sustituye: la ventana visible sigue al puntero. Un clic sin arrastre
+      // sobre una marca sigue saltando a su bloque.
+      let drag: number | null = null;
+      const follow = (clientY: number): void => {
+        const rect = map.getBoundingClientRect();
+        if (rect.height <= 0) return;
+        const ratio = Math.min(1, Math.max(0, (clientY - rect.top) / rect.height));
+        body.scrollTop = ratio * body.scrollHeight - body.clientHeight / 2;
+      };
+      map.addEventListener('pointerdown', (ev) => {
+        if (ev.button !== 0) return;
+        drag = ev.pointerId;
+        map.setPointerCapture(ev.pointerId);
+        // Con la captura, el «click» posterior ya no llega a la marca: el
+        // salto a su bloque se hace aquí mismo.
+        const mark = (ev.target as HTMLElement).closest<HTMLElement>('.mmap-mark');
+        if (mark?.dataset.top) body.scrollTop = Number(mark.dataset.top);
+        else follow(ev.clientY);
+      });
+      map.addEventListener('pointermove', (ev) => {
+        if (drag === ev.pointerId) follow(ev.clientY);
+      });
+      const release = (ev: PointerEvent): void => {
+        if (drag !== ev.pointerId) return;
+        drag = null;
+        if (map.hasPointerCapture(ev.pointerId)) map.releasePointerCapture(ev.pointerId);
+      };
+      map.addEventListener('pointerup', release);
+      map.addEventListener('pointercancel', release);
       body.addEventListener('scroll', () => this.updateMinimap(), { passive: true });
       window.addEventListener('resize', () => this.updateMinimap());
     }
@@ -4996,7 +5089,14 @@ export class MissionControlPanel {
         // durante esta fase (y en DevAgents delega). El grupo de la vuelta se
         // pinta en vivo entre el mensaje y la respuesta pendiente: paintEvents
         // lo rellena con cada evento; sin trabajo (un «Hola»), queda vacío.
-        const live = this.directMode
+        // Un agente externo (agent:*) trabaja igual aunque el modo de la
+        // cabina no sea Directo: su directo_started_v1 llega con agent=true.
+        const agenteExterno = this.events.some((e) => {
+          if (e.kind !== 'directo_started_v1') return false;
+          const p = eventPayload(e);
+          return p.agent === true || String(p.provider ?? '').startsWith('agent:');
+        });
+        const live = (this.directMode || agenteExterno)
           ? `<div class="col" style="gap:6px" id="mission-events">${this.events.length ? this.renderActivity() : ''}</div>`
           : '';
         return (
@@ -5907,7 +6007,19 @@ export class MissionControlPanel {
     // («Ejecutó 4 comandos · escribió 2 archivos · 38 s»), plegada al
     // terminar. Si no hubo trabajo (un «Hola»), no se pinta nada: los eventos
     // del motor quedan en «Registro completo» y en «Salida del motor».
-    if (!act.hayTrabajo(a) && !hasPlan && this.phase !== 'running') return fuera.join('');
+    // Excepción en vivo: un agente externo en Directo no emite operaciones,
+    // solo líneas de progreso (sus herramientas, sus avisos y el aviso de
+    // inactividad). Sin este caso su turno entero transcurría en «planning»
+    // sin grupo visible: esqueleto gris y nada más. Y al terminar, si no se
+    // conserva, el resumen de lo que hizo el agente desaparecería del hilo.
+    const agenteExterno = this.events.some((e) => {
+      if (e.kind !== 'directo_started_v1') return false;
+      const p = eventPayload(e);
+      return p.agent === true || String(p.provider ?? '').startsWith('agent:');
+    });
+    const conAvances = agenteExterno && a.progreso.length > 0;
+    const enMarcha = this.phase === 'running' || (this.phase === 'planning' && a.progreso.length > 0);
+    if (!act.hayTrabajo(a) && !hasPlan && !enMarcha && !conAvances) return fuera.join('');
     const abierto = this.activityOpen === null ? this.activityPref() : this.activityOpen;
     const estadoDistinto = a.estado !== 'completado' && a.estado !== 'ejecutando';
     const chip = estadoDistinto
@@ -6617,7 +6729,7 @@ export class MissionControlPanel {
       if (checking) btn.setAttribute?.('aria-busy', 'true');
       else btn.removeAttribute?.('aria-busy');
       btn.classList?.toggle?.('is-checking', checking);
-      btn.title = checking ? 'Comprobando la configuración con el motor…' : 'Envía el mensaje o lanza la orden';
+      btn.title = checking ? 'Comprobando la configuración con el motor…' : 'Envía el mensaje o lanza la orden (Enter)';
     } catch {
       // Elementos simulados de las pruebas o un botón ya retirado: se ignora.
     }
@@ -6787,7 +6899,9 @@ export class MissionControlPanel {
     // ejecuta), así que el techo sube a 30 minutos; «Detener» sigue valiendo.
     const ceiling = (this.directMode ? 30 : 5) * 60 * 1000;
     while (Date.now() - started < ceiling) {
-      await sleep(400);
+      // Con una cancelación en vuelo el tick se acelera: el usuario ya pidió
+      // parar y la espera hasta el siguiente giro se nota como lentitud.
+      await sleep(this.cancelPending ? 120 : 400);
       if (!this.isCurrentPlan(epoch, orderId)) return;
       this.tickElapsed();
       // las órdenes conversacionales no despachan tareas, así que
@@ -7087,6 +7201,7 @@ export class MissionControlPanel {
         <div class="card__subtitle mono" style="margin-top:6px;white-space:pre-wrap">
           <a class="pr-url" data-url="${escapeAttribute(m.url)}" href="#" style="color:var(--accent)">${esc(m.url)}</a>
         </div>
+        ${m.note ? `<div class="card__subtitle" style="margin-top:6px">${esc(m.note)}</div>` : ''}
         <div class="card__subtitle" style="margin-top:6px">
           Para crear el PR desde aquí, introduce usuario y token y pulsa «Renovar credencial».
           La renovación guarda la credencial HTTPS en el administrador de credenciales de Git
@@ -7174,7 +7289,7 @@ export class MissionControlPanel {
         this.shipError = String(res.detail || res.error);
       } else if (res?.pr?.manual) {
         // T4-GITEA: push real hecho, PR no — la URL es el /compare honesto.
-        this.shipManual = { url: String(res.pr.url), branch: String(res.pr.branch) };
+        this.shipManual = { url: String(res.pr.url), branch: String(res.pr.branch), note: res.pr.note };
       } else {
         await this.refreshShip();
       }
@@ -7242,8 +7357,13 @@ export class MissionControlPanel {
   /** Sondea despacho y eventos en paralelo mientras la orden se ejecuta. */
   private startEventLoop(): void {
     this.stopEventLoop();
-    this.pollHandle = window.setInterval(async () => {
-      if (!this.core) return;
+    // setTimeout encadenado (no setInterval) para que el periodo baje a 150 ms
+    // mientras haya una cancelación en vuelo y la detención se confirme antes.
+    const schedule = () => {
+      this.pollHandle = window.setTimeout(() => { void tick(); }, this.cancelPending ? 150 : 700);
+    };
+    const tick = async () => {
+      if (!this.core) { schedule(); return; }
       try {
         await this.drainNewEvents();
         this.tickElapsed();
@@ -7296,12 +7416,15 @@ export class MissionControlPanel {
               this.fail('La ejecución terminó con errores. Revisa la actividad del motor y el ledger.');
             }
           }
+          return;
         }
+        schedule();
       } catch (e) {
         this.stopEventLoop();
         this.fail(String(e));
       }
-    }, 700);
+    };
+    schedule();
   }
 
   /**
@@ -7354,7 +7477,7 @@ export class MissionControlPanel {
 
   private stopEventLoop(): void {
     if (this.pollHandle !== null) {
-      window.clearInterval(this.pollHandle);
+      window.clearTimeout(this.pollHandle);
       this.pollHandle = null;
     }
   }

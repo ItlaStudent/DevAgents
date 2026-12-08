@@ -272,6 +272,15 @@ pub fn main(init: std.process.Init.Minimal) !void {
     defer threaded.deinit();
     const io = threaded.io();
 
+    // Puente por orden (A2): con DEVAGENTS_ORDER_BRIDGE_URL este proceso es un
+    // adaptador stdio hacia el Bridge HTTP loopback de la orden; no abre
+    // runtime.db ni sirve el catálogo completo.
+    if (std.c.getenv("DEVAGENTS_ORDER_BRIDGE_URL")) |bridge_url_z| {
+        const bridge_url = std.mem.span(bridge_url_z);
+        if (bridge_url.len == 0) return error.InvalidBridgeUrl;
+        return orderBridgeMain(allocator, io, bridge_url);
+    }
+
     const in = std.Io.File.stdin();
     const out = std.Io.File.stdout();
     // E5.23: cuatro imágenes base64 de 5 MiB caben, con cota dura.
@@ -1339,7 +1348,20 @@ fn respondWithId(allocator: std.mem.Allocator, response: []u8, id_value: std.jso
 // Respuestas JSON-RPC
 // ---------------------------------------------------------------------------
 
+const DEFAULT_INSTRUCTIONS = "Las tools marcadas x-devagents-privileged exigen el token del panel MCP de DevAgents (params.token en initialize o la tool authenticate). Permisos, aprobaciones de comandos, reglas de gobierno, hooks y plugins solo se cambian en la cabina.";
+
+/// Instrucciones del servidor en modo puente de una orden (agente externo).
+/// Un servidor que la CLI levanta por su cuenta muere con su turno y deja al
+/// usuario un enlace que ya no carga: para enseñar algo, el navegador
+/// integrado sirve los archivos del proyecto por su ruta y app_server_start
+/// mantiene vivo el servidor de desarrollo mientras dure la orden.
+pub const ORDER_BRIDGE_INSTRUCTIONS = "Estas herramientas manejan el navegador integrado de DevAgents, el que el usuario ve en la cabina, con su misma aprobacion de sitios. Para ensenar una pagina del proyecto (HTML, CSS, imagenes), usa browser_navigate con su ruta relativa (por ejemplo, casita.html): el navegador la sirve sin servidor. Para una app que necesita servidor, usa app_server_start con una configuracion de .devagents/launch.json o .claude/launch.json y abre su puerto con browser_navigate. No levantes un servidor propio con un comando para que el usuario lo abra: muere al terminar tu turno y el enlace deja de cargar. Si un sitio es nuevo, el usuario ve un dialogo para aprobarlo y la llamada espera su respuesta.";
+
 fn buildInitializeResp(allocator: std.mem.Allocator, id: i64, version: []const u8) ![]u8 {
+    return buildInitializeRespWith(allocator, id, version, DEFAULT_INSTRUCTIONS);
+}
+
+fn buildInitializeRespWith(allocator: std.mem.Allocator, id: i64, version: []const u8, instructions: []const u8) ![]u8 {
     var out: std.Io.Writer.Allocating = .init(allocator);
     defer out.deinit();
     var js: std.json.Stringify = .{ .writer = &out.writer, .options = .{} };
@@ -1384,7 +1406,7 @@ fn buildInitializeResp(allocator: std.mem.Allocator, id: i64, version: []const u
     }
     try js.endObject();
     try js.objectField("instructions");
-    try js.write("Las tools marcadas x-devagents-privileged exigen el token del panel MCP de DevAgents (params.token en initialize o la tool authenticate). Permisos, aprobaciones de comandos, reglas de gobierno, hooks y plugins solo se cambian en la cabina.");
+    try js.write(instructions);
     try js.endObject();
     try js.endObject();
     return allocator.dupe(u8, out.written());
@@ -8649,4 +8671,232 @@ test "F2.5: authorManufacturer mapea el autor declarado al fabricante" {
     try std.testing.expectEqual(M.xai, authorManufacturer(a, "grok-code").?);
     try std.testing.expect(authorManufacturer(a, "un autor desconocido xyz") == null);
     try std.testing.expect(authorManufacturer(a, "") == null);
+}
+
+// ---------------------------------------------------------------------------
+// Puente por orden (A2): cuando DEVAGENTS_ORDER_BRIDGE_URL está puesta, este
+// proceso NO abre runtime.db ni sirve el catálogo completo: es un adaptador
+// stdio entre la CLI externa y el Bridge HTTP loopback de la orden
+// (core.order_tool_bridge). Solo tools/list con browser_*/app_server_* y las
+// herramientas de archivo gobernadas, y tools/call reenviado con el Bearer de
+// un solo uso que la orden inyectó en la configuración MCP del turno.
+// ---------------------------------------------------------------------------
+
+fn orderBridgeMain(allocator: std.mem.Allocator, io: std.Io, bridge_url: [:0]const u8) !void {
+    const token_z = std.c.getenv("DEVAGENTS_ORDER_BRIDGE_TOKEN") orelse return error.MissingBridgeToken;
+    const token = std.mem.span(token_z);
+    const read_only = if (std.c.getenv("DEVAGENTS_ORDER_BRIDGE_READ_ONLY")) |v| std.mem.eql(u8, std.mem.span(v), "1") else false;
+    const in = std.Io.File.stdin();
+    const out = std.Io.File.stdout();
+    const in_buf = try allocator.alloc(u8, 28 * 1024 * 1024);
+    defer allocator.free(in_buf);
+    var out_buf: [32768]u8 = undefined;
+    var reader = in.readerStreaming(io, in_buf);
+    var writer = out.writerStreaming(io, &out_buf);
+    while (true) {
+        const maybe = reader.interface.takeDelimiter('\n') catch |e| switch (e) {
+            error.StreamTooLong => {
+                drainOverlongLine(&reader.interface) catch break;
+                const err_json = try buildErrorResp(allocator, 0, -32700, "parse error: request line exceeds buffer");
+                defer allocator.free(err_json);
+                writer.interface.writeAll(err_json) catch break;
+                writer.interface.writeByte('\n') catch break;
+                writer.flush() catch break;
+                continue;
+            },
+            error.ReadFailed => break,
+        };
+        const line = maybe orelse break;
+        var trimmed = line;
+        if (trimmed.len > 0 and trimmed[trimmed.len - 1] == '\r') trimmed = trimmed[0 .. trimmed.len - 1];
+        if (trimmed.len == 0) continue;
+        const resp = processOrderRequest(allocator, trimmed, bridge_url, token, read_only) catch |e| {
+            const msg = try std.fmt.allocPrint(allocator, "internal error: {s}", .{@errorName(e)});
+            defer allocator.free(msg);
+            const err_json = try buildErrorResp(allocator, 0, -32603, msg);
+            defer allocator.free(err_json);
+            writer.interface.writeAll(err_json) catch break;
+            writer.interface.writeByte('\n') catch break;
+            writer.flush() catch break;
+            continue;
+        };
+        defer if (resp) |r| allocator.free(r);
+        if (resp) |r| {
+            writer.interface.writeAll(r) catch break;
+            writer.interface.writeByte('\n') catch break;
+            writer.flush() catch break;
+        }
+    }
+}
+
+fn processOrderRequest(allocator: std.mem.Allocator, raw: []const u8, bridge_url: [:0]const u8, token: []const u8, read_only: bool) !?[]u8 {
+    const parsed = std.json.parseFromSlice(std.json.Value, allocator, raw, .{}) catch {
+        return try buildErrorResp(allocator, 0, -32700, "parse error");
+    };
+    defer parsed.deinit();
+    switch (parsed.value) {
+        .object => |obj| return processOrderMessage(allocator, obj, bridge_url, token, read_only),
+        .array => |items| {
+            var responses: std.ArrayList(u8) = .empty;
+            defer responses.deinit(allocator);
+            var count: usize = 0;
+            for (items.items) |item| {
+                if (item != .object) continue;
+                if (try processOrderMessage(allocator, item.object, bridge_url, token, read_only)) |resp| {
+                    defer allocator.free(resp);
+                    if (count > 0) try responses.append(allocator, ',');
+                    try responses.appendSlice(allocator, resp);
+                    count += 1;
+                }
+            }
+            if (count == 0) return null;
+            var out: std.Io.Writer.Allocating = .init(allocator);
+            defer out.deinit();
+            try out.writer.writeByte('[');
+            try out.writer.writeAll(responses.items);
+            try out.writer.writeByte(']');
+            const batch = try allocator.dupe(u8, out.written());
+            return @as(?[]u8, batch);
+        },
+        else => return try buildErrorResp(allocator, 0, -32600, "invalid request"),
+    }
+}
+
+fn processOrderMessage(allocator: std.mem.Allocator, obj: std.json.ObjectMap, bridge_url: [:0]const u8, token: []const u8, read_only: bool) !?[]u8 {
+    const raw_id = obj.get("id");
+    const is_notification = raw_id == null;
+    const method = blk: {
+        const m = obj.get("method") orelse {
+            if (is_notification) return null;
+            return try respondWithId(allocator, try buildErrorResp(allocator, 0, -32600, "missing method"), raw_id.?);
+        };
+        if (m != .string) {
+            if (is_notification) return null;
+            return try respondWithId(allocator, try buildErrorResp(allocator, 0, -32600, "invalid method"), raw_id.?);
+        }
+        break :blk m.string;
+    };
+    if (is_notification) return null;
+    const id_value = raw_id.?;
+    if (id_value != .integer and id_value != .string and id_value != .float and id_value != .number_string)
+        return try respondWithId(allocator, try buildErrorResp(allocator, 0, -32600, "invalid request: id debe ser cadena o entero, nunca null"), .null);
+    const id = idOf(id_value);
+    const response = try orderDispatchMethod(allocator, method, id, obj, bridge_url, token, read_only) orelse return null;
+    return try respondWithId(allocator, response, id_value);
+}
+
+fn orderDispatchMethod(allocator: std.mem.Allocator, method: []const u8, id: i64, obj: std.json.ObjectMap, bridge_url: [:0]const u8, token: []const u8, read_only: bool) !?[]u8 {
+    if (std.mem.eql(u8, method, "initialize")) {
+        var requested: ?[]const u8 = null;
+        if (obj.get("params")) |pv| {
+            if (pv == .object) {
+                if (pv.object.get("protocolVersion")) |vv| {
+                    if (vv == .string) requested = vv.string;
+                }
+            }
+        }
+        return try buildInitializeRespWith(allocator, id, negotiateProtocolVersion(requested), ORDER_BRIDGE_INSTRUCTIONS);
+    }
+    if (std.mem.eql(u8, method, "ping")) return try buildEmptyResult(allocator, id, null);
+    if (std.mem.eql(u8, method, "resources/list")) return try buildEmptyResult(allocator, id, "resources");
+    if (std.mem.eql(u8, method, "resources/templates/list")) return try buildEmptyResult(allocator, id, "resourceTemplates");
+    if (std.mem.eql(u8, method, "prompts/list")) return try buildEmptyResult(allocator, id, "prompts");
+    if (std.mem.eql(u8, method, "resources/read")) return try buildErrorResp(allocator, id, -32002, "Resource not found");
+    if (std.mem.eql(u8, method, "prompts/get")) return try buildErrorResp(allocator, id, -32602, "Invalid prompt name");
+    if (std.mem.eql(u8, method, "tools/list")) return try buildOrderToolsListResp(allocator, id);
+    if (std.mem.eql(u8, method, "tools/call")) return try orderToolCall(allocator, id, obj, bridge_url, token, read_only);
+    return try buildErrorResp(allocator, id, -32601, "method not found");
+}
+
+/// Catálogo del puente: las mismas definiciones que ven los modelos nativos
+/// (`browser_tools.CATALOG`, que incluye app_server_*) más las herramientas de
+/// archivo confinadas que ya gobierna `GovernedToolExecutor`.
+fn buildOrderToolsListResp(allocator: std.mem.Allocator, id: i64) ![]u8 {
+    var out: std.Io.Writer.Allocating = .init(allocator);
+    defer out.deinit();
+    var js: std.json.Stringify = .{ .writer = &out.writer, .options = .{} };
+    try js.beginObject();
+    try js.objectField("jsonrpc");
+    try js.write("2.0");
+    try js.objectField("id");
+    try js.write(id);
+    try js.objectField("result");
+    try js.beginObject();
+    try js.objectField("tools");
+    try js.beginArray();
+    try writeOrderToolDefs(allocator, &js, core.browser_tools.CATALOG);
+    try writeOrderToolDefs(allocator, &js, core.live_worker.orderBridgeFileTools());
+    try js.endArray();
+    try js.endObject();
+    try js.endObject();
+    return allocator.dupe(u8, out.written());
+}
+
+fn writeOrderToolDefs(allocator: std.mem.Allocator, js: *std.json.Stringify, tools: anytype) !void {
+    for (tools) |def| {
+        try js.beginObject();
+        try js.objectField("name");
+        try js.write(def.name);
+        try js.objectField("description");
+        try js.write(def.description);
+        try js.objectField("inputSchema");
+        const schema = std.json.parseFromSlice(std.json.Value, allocator, def.parameters_json, .{}) catch continue;
+        defer schema.deinit();
+        try js.write(schema.value);
+        try js.endObject();
+    }
+}
+
+fn orderToolCall(allocator: std.mem.Allocator, id: i64, obj: std.json.ObjectMap, bridge_url: [:0]const u8, token: []const u8, read_only: bool) ![]u8 {
+    const params = obj.get("params") orelse return try buildErrorResp(allocator, id, -32602, "falta params");
+    if (params != .object) return try buildErrorResp(allocator, id, -32602, "params debe ser objeto");
+    const name_v = params.object.get("name") orelse return try buildErrorResp(allocator, id, -32602, "falta name");
+    if (name_v != .string) return try buildErrorResp(allocator, id, -32602, "name debe ser cadena");
+    const name = name_v.string;
+    if (!core.order_tool_bridge.allowedTool(name)) {
+        const text = try std.fmt.allocPrint(allocator, "{{\"error\":\"herramienta_no_permitida\",\"detail\":\"{s} no esta en la superficie del puente de la orden\"}}", .{name});
+        defer allocator.free(text);
+        return try buildToolResult(allocator, id, text, true);
+    }
+    const args_text = if (params.object.get("arguments")) |v| blk: {
+        if (v == .object or v == .null) break :blk try std.json.Stringify.valueAlloc(allocator, v, .{});
+        break :blk try std.fmt.allocPrint(allocator, "{{\"error\":\"argumentos_invalidos\",\"detail\":\"arguments debe ser un objeto JSON\"}}", .{});
+    } else try allocator.dupe(u8, "{}");
+    defer allocator.free(args_text);
+    const result = core.order_tool_bridge.postTool(allocator, bridge_url, token, name, args_text, read_only) catch |e| {
+        const text = try std.fmt.allocPrint(allocator, "{{\"error\":\"puente_no_disponible\",\"detail\":\"{s}\"}}", .{@errorName(e)});
+        defer allocator.free(text);
+        return try buildToolResult(allocator, id, text, true);
+    };
+    defer allocator.free(result);
+    const trimmed = std.mem.trim(u8, result, " \t\r\n");
+    const is_error = std.mem.startsWith(u8, trimmed, "{\"error\"");
+    return try buildToolResult(allocator, id, result, is_error);
+}
+
+test "A2 puente: tools/list del modo orden expone browser y archivo, no run_command" {
+    const a = std.testing.allocator;
+    const resp = try buildOrderToolsListResp(a, 1);
+    defer a.free(resp);
+    try std.testing.expect(std.mem.indexOf(u8, resp, "\"name\":\"browser_navigate\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, resp, "\"name\":\"read_file\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, resp, "\"name\":\"write_file\"") != null);
+    for ([_][]const u8{ "\"name\":\"run_command\"", "\"name\":\"process_logs\"", "\"name\":\"ui_action\"", "\"name\":\"finish\"", "\"name\":\"delegate_tasks\"", "\"name\":\"web_search\"" }) |absent|
+        try std.testing.expect(std.mem.indexOf(u8, resp, absent) == null);
+}
+
+test "A2 puente: el initialize del modo orden explica como ensenar paginas sin servidor propio" {
+    const a = std.testing.allocator;
+    var obj = try std.json.ObjectMap.init(a, &.{}, &.{});
+    defer obj.deinit(a);
+    const resp = (try orderDispatchMethod(a, "initialize", 1, obj, "http://127.0.0.1:9", "x" ** 64, false)).?;
+    defer a.free(resp);
+    try std.testing.expect(std.mem.indexOf(u8, resp, "app_server_start") != null);
+    try std.testing.expect(std.mem.indexOf(u8, resp, "ruta relativa") != null);
+    try std.testing.expect(std.mem.indexOf(u8, resp, "No levantes un servidor propio") != null);
+    // El servidor MCP normal (cabina) conserva sus instrucciones de siempre.
+    const normal = try buildInitializeResp(a, 2, LATEST_PROTOCOL_VERSION);
+    defer a.free(normal);
+    try std.testing.expect(std.mem.indexOf(u8, normal, "x-devagents-privileged") != null);
+    try std.testing.expect(std.mem.indexOf(u8, normal, "app_server_start con una") == null);
 }

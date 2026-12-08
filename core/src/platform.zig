@@ -10,6 +10,19 @@ pub const filetime = shared.filetime;
 
 pub const tempPath = shared.tempPath;
 
+/// On Windows use the actual thread handle before joining or unloading the
+/// engine. Elsewhere the worker publishes completion after releasing its data.
+pub fn threadExited(thread: @import("std").Thread, finished: bool) bool {
+    const std = @import("std");
+    const win = struct {
+        extern "kernel32" fn WaitForSingleObject(std.os.windows.HANDLE, u32) callconv(.winapi) u32;
+    };
+    return if (@import("builtin").os.tag == .windows)
+        win.WaitForSingleObject(thread.getHandle(), 0) == 0
+    else
+        finished;
+}
+
 pub fn pathEqual(a: []const u8, b: []const u8) bool {
     return if (@import("builtin").os.tag == .windows) @import("std").ascii.eqlIgnoreCase(a, b) else @import("std").mem.eql(u8, a, b);
 }

@@ -93,19 +93,55 @@ export interface StoredExam {
 // ------------------------------------------------------------- utilidades
 
 const TOPIC_FILE_RE = /\.(md|markdown|txt|py|js|jsx|ts|tsx|zig|c|h|cpp|hpp|rs|go|java|rb|php|swift|kt|cs)$/i;
-const SKIP_DIR_RE = /(^|\/)(node_modules|\.git|dist|build|\.student[^/]*|__pycache__)(\/|$)/i;
+const NOTE_FILE_RE = /\.(md|markdown|txt)$/i;
+// Además de los directorios de dependencias clásicos, se saltan
+// los de build/cache del propio ecosistema Zig (.zig-cache, zig-out, target)
+// y los entornos virtuales — una carpeta de estudio real los trae a veces y
+// su contenido nunca es material de estudio.
+const SKIP_DIR_RE = /(^|\/)(node_modules|\.git|dist|build|\.student[^/]*|__pycache__|zig-out|\.zig-cache|\.venv|venv|target|\.cache|coverage)(\/|$)/i;
+/** Tope duro de coincidencias que el escaneo llega a considerar (memoria y tiempo). */
+const SCAN_HARD_CAP = 5000;
 
-/** Recorre una carpeta de forma superficial (BFS, tope de profundidad y archivos). */
-export async function scanStudyFolder(
+/** Lectura del estudio para examen, ruta, lecciones, práctica,
+ * laboratorio y chuleta. Antes eran 3 niveles y 40 archivos: una carpeta
+ * grande salía de una muestra. El tope de tiempo evita colgar la interfaz. */
+export const STUDY_READ = { maxDepth: 8, maxFiles: 400, timeBudgetMs: 6000 } as const;
+
+/** Relevancia de un archivo para el estudio: notas y texto primero, código
+ * después. Solo se escanean extensiones legibles (TOPIC_FILE_RE), así que
+ * imágenes, PDF y binarios ni siquiera entran en la lista — el "antes que"
+ * del encargo se resuelve por exclusión + este orden. */
+export function studyFileRank(path: string): number {
+  if (NOTE_FILE_RE.test(path)) return 2;
+  return 1;
+}
+
+export interface StudyScan {
+  /** Rutas relativas ordenadas por relevancia (notas antes que código). */
+  rels: string[];
+  /** Total de archivos legibles encontrados dentro de los límites del escaneo. */
+  total: number;
+}
+
+/**
+ * Recorre una carpeta (BFS) con tope de profundidad, de archivos y de
+ * TIEMPO (`timeBudgetMs`, por defecto 6 s: una carpeta grande no puede
+ * dejar la interfaz colgada). Devuelve además `total`, el número de
+ * archivos legibles encontrados — la pantalla lo usa para decir
+ * «leídos X de Y».
+ */
+export async function scanStudyFolderStats(
   listDir: (path: string) => Promise<{ entries: Array<{ name: string; path: string; isDir: boolean }> }>,
   root: string,
-  opts: { maxDepth?: number; maxFiles?: number } = {},
-): Promise<string[]> {
+  opts: { maxDepth?: number; maxFiles?: number; timeBudgetMs?: number } = {},
+): Promise<StudyScan> {
   const maxDepth = opts.maxDepth ?? 3;
   const maxFiles = opts.maxFiles ?? 40;
-  const out: string[] = [];
+  const deadline = Date.now() + (opts.timeBudgetMs ?? 6000);
+  const found: Array<{ rel: string; rank: number }> = [];
   const queue: Array<{ dir: string; rel: string; depth: number }> = [{ dir: root, rel: '', depth: 0 }];
-  while (queue.length && out.length < maxFiles) {
+  let total = 0;
+  while (queue.length && total < SCAN_HARD_CAP && Date.now() < deadline) {
     const { dir, rel, depth } = queue.shift()!;
     let entries: Array<{ name: string; path: string; isDir: boolean }> = [];
     try {
@@ -114,17 +150,31 @@ export async function scanStudyFolder(
       continue;
     }
     for (const e of entries) {
-      if (out.length >= maxFiles) break;
+      if (total >= SCAN_HARD_CAP || Date.now() >= deadline) break;
       const childRel = rel ? `${rel}/${e.name}` : e.name;
       if (SKIP_DIR_RE.test(childRel)) continue;
       if (e.isDir) {
         if (depth + 1 <= maxDepth) queue.push({ dir: e.path, rel: childRel, depth: depth + 1 });
       } else if (TOPIC_FILE_RE.test(e.name)) {
-        out.push(childRel);
+        total += 1;
+        if (found.length < maxFiles * 4) found.push({ rel: childRel, rank: studyFileRank(childRel) });
       }
     }
   }
-  return out.sort((a, b) => a.localeCompare(b));
+  // A igual relevancia, lo más general primero (menos carpetas) y luego por
+  // nombre: por ruta completa, «a/b/c/tema.md» salía antes que «tema.md».
+  const depth = (rel: string) => rel.split('/').length;
+  found.sort((a, b) => b.rank - a.rank || depth(a.rel) - depth(b.rel) || a.rel.localeCompare(b.rel));
+  return { rels: found.slice(0, maxFiles).map((f) => f.rel), total };
+}
+
+/** Recorre una carpeta de forma superficial (BFS, tope de profundidad y archivos). */
+export async function scanStudyFolder(
+  listDir: (path: string) => Promise<{ entries: Array<{ name: string; path: string; isDir: boolean }> }>,
+  root: string,
+  opts: { maxDepth?: number; maxFiles?: number; timeBudgetMs?: number } = {},
+): Promise<string[]> {
+  return (await scanStudyFolderStats(listDir, root, opts)).rels;
 }
 
 function baseName(path: string): string {

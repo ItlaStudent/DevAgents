@@ -223,6 +223,7 @@ pub const Service = struct {
     attach_grace_ms: u64 = 0,
     user_control: bool = false,
     closed: bool = false,
+    shutting_down: bool = false,
     heartbeat_ms: u64 = 0,
     known_tabs: [32][256]u8 = undefined,
     known_tab_lengths: [32]usize = @splat(0),
@@ -234,6 +235,7 @@ pub const Service = struct {
     /// `cancelOrder` (fin de la orden) y al liberar el servicio.
     app_servers: app_server.Registry,
     background_commands: ?*app_server.Registry = null,
+    connections: ?*@import("remote_server.zig").ConnectionGroup = null,
 
     pub fn create(a: std.mem.Allocator, owner: OrderContext) !*Service {
         if (owner.order_id <= 0 or owner.space_id < 0 or owner.workspace_root.len == 0 or owner.workspace_root.len > 4096) return error.InvalidContext;
@@ -385,23 +387,26 @@ pub const Service = struct {
     pub fn beginDispatch(self: *Service) !void {
         self.mutex.lock();
         defer self.mutex.unlock();
+        if (self.shutting_down) return error.SessionClosed;
         for (self.queue) |slot| if (slot != null) return error.Busy;
         self.cancelled = false;
     }
 
     pub fn cancelOrder(self: *Service) void {
-        {
-            self.mutex.lock();
-            defer self.mutex.unlock();
-            self.cancelled = true;
-            for (&self.queue) |*slot| {
-                if (slot.*) |request| self.finishLocked(request, .cancelled);
-                slot.* = null;
-            }
-        }
-        // T6: la orden terminó; sus servidores de desarrollo también (fuera
-        // del cerrojo del servicio: parar espera a que muera el árbol).
+        self.cancelRequests(false);
         self.app_servers.stopAll();
+    }
+
+    fn cancelRequests(self: *Service, closing: bool) void {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        self.shutting_down = self.shutting_down or closing;
+        self.closed = self.closed or closing;
+        self.cancelled = true;
+        for (&self.queue) |*slot| {
+            if (slot.*) |request| self.finishLocked(request, .cancelled);
+            slot.* = null;
+        }
     }
 
     /// P1 has no host transport. No gesture is queued behind a fake host.
@@ -491,6 +496,7 @@ pub const Service = struct {
         if (host_instance.len == 0 or host_instance.len > 256) return error.InvalidArguments;
         self.mutex.lock();
         defer self.mutex.unlock();
+        if (self.shutting_down) return error.SessionClosed;
         var random: [16]u8 = undefined;
         try std.Io.Threaded.global_single_threaded.io().randomSecure(&random);
         // 10-nov: el PRIMER host de la orden no reinicia nada: las peticiones
@@ -1047,22 +1053,28 @@ fn e2p2RoundTrip() !void {
 /// Per-CoreState registry. References returned by acquire/forCapability belong
 /// to the caller; the registry retains its own reference until shutdown.
 pub const Registry = struct {
+    allocator: std.mem.Allocator = std.heap.c_allocator,
     mutex: sync.Mutex = .init(),
     services: std.ArrayListUnmanaged(*Service) = .empty,
     background_commands: app_server.Registry = .{ .allocator = std.heap.c_allocator },
 
-    pub fn acquire(self: *Registry, a: std.mem.Allocator, owner: OrderContext) !*Service {
+    connections: ?*@import("remote_server.zig").ConnectionGroup = null,
+    closing: bool = false,
+
+    pub fn acquire(self: *Registry, owner: OrderContext) !*Service {
         self.mutex.lock();
         defer self.mutex.unlock();
+        if (self.closing) return error.Cancelled;
         for (self.services.items) |service| if (service.owner.order_id == owner.order_id) {
             if (service.owner.space_id != owner.space_id or !std.mem.eql(u8, service.owner.workspace_root, owner.workspace_root)) return error.OrderMismatch;
             service.retain();
             return service;
         };
-        const service = try Service.create(a, owner);
+        const service = try Service.create(self.allocator, owner);
         errdefer service.release();
         service.background_commands = &self.background_commands;
-        try self.services.append(a, service);
+        service.connections = self.connections;
+        try self.services.append(self.allocator, service);
         service.retain();
         return service;
     }
@@ -1071,6 +1083,7 @@ pub const Registry = struct {
         if (capability.len != 32) return error.OrderMismatch;
         self.mutex.lock();
         defer self.mutex.unlock();
+        if (self.closing) return error.SessionClosed;
         for (self.services.items) |service| {
             service.mutex.lock();
             const matches = if (service.host_capability) |expected| std.mem.eql(u8, expected, capability) else false;
@@ -1083,15 +1096,29 @@ pub const Registry = struct {
         return error.OrderMismatch;
     }
 
-    pub fn cancelAll(self: *Registry) void {
+    pub fn requestShutdown(self: *Registry) void {
         self.mutex.lock();
         defer self.mutex.unlock();
-        for (self.services.items) |service| service.cancelOrder();
+        self.closing = true;
+        for (self.services.items) |service| {
+            service.app_servers.requestShutdown();
+            service.cancelRequests(true);
+        }
+        self.background_commands.requestShutdown();
     }
 
-    pub fn deinit(self: *Registry, a: std.mem.Allocator) void {
+    pub fn shutdownDrained(self: *Registry) bool {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        for (self.services.items) |service| {
+            if (!service.app_servers.shutdownDrained()) return false;
+        }
+        return self.background_commands.shutdownDrained();
+    }
+
+    pub fn deinit(self: *Registry) void {
         for (self.services.items) |service| service.release();
-        self.services.deinit(a);
+        self.services.deinit(self.allocator);
         self.background_commands.deinit();
     }
 };
@@ -1262,23 +1289,23 @@ test "E2P2 restart revokes old claim unsupported is terminal and host tabs stay 
 
 test "E2P2 registry attaches before worker and capabilities cannot cross CoreState" {
     const a = std.testing.allocator;
-    var first: Registry = .{};
-    defer first.deinit(a);
-    var second: Registry = .{};
-    defer second.deinit(a);
+    var first: Registry = .{ .allocator = a };
+    defer first.deinit();
+    var second: Registry = .{ .allocator = a };
+    defer second.deinit();
     const owner: OrderContext = .{ .order_id = 41, .space_id = 7, .workspace_root = "C:/fixture" };
-    const host = try first.acquire(a, owner);
+    const host = try first.acquire(owner);
     defer host.release();
     const attached = try host.attachHost(a, "host");
     defer a.free(attached);
-    const worker = try first.acquire(a, owner);
+    const worker = try first.acquire(owner);
     defer worker.release();
     try std.testing.expectEqual(host, worker);
-    const other = try second.acquire(a, owner);
+    const other = try second.acquire(owner);
     defer other.release();
     try std.testing.expect(host != other);
     try std.testing.expectError(error.OrderMismatch, second.forCapability(host.host_capability.?));
-    try std.testing.expectError(error.OrderMismatch, first.acquire(a, .{ .order_id = 41, .space_id = 8, .workspace_root = "C:/foreign" }));
+    try std.testing.expectError(error.OrderMismatch, first.acquire(.{ .order_id = 41, .space_id = 8, .workspace_root = "C:/foreign" }));
     std.debug.print("E2P2 REGISTRY host_before_dispatch=reused handles=isolated foreign_root=rejected\n", .{});
 }
 

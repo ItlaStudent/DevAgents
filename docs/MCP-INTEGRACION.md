@@ -12,17 +12,18 @@ Documento de referencia para integradores y clientes MCP externos (Claude Code, 
 
 ```powershell
 # Invocación directa
-devagents-mcp.exe --data-dir "%LOCALAPPDATA%\DevAgents"
+devagents-mcp.exe --data-dir "$env:LOCALAPPDATA\DevAgents-Angel"
 
 # Invocación con CWD arbitrario (neutralidad CWD)
 Set-Location C:\
 & "C:\Ruta\A\devagents-mcp.exe" --data-dir "C:\Proyectos\MiProyecto"
 ```
 
-Resolución de directorio de datos (`--data-dir`):
+Resolución de directorio de datos (`core/src/paths.zig`, función `resolveDataDir`):
 1. Parámetro CLI `--data-dir <ruta>`
 2. Variable de entorno `BEATS_DATA_DIR`
-3. Ubicación por defecto del usuario (`%LOCALAPPDATA%\DevAgents`)
+3. Variable de entorno `DEVAGENTS_DATA_DIR` (alias)
+4. En Windows, `%LOCALAPPDATA%\DevAgents-Angel`
 
 ### 1.2 Handshake Inicial (`initialize`)
 
@@ -86,10 +87,7 @@ Resolución de directorio de datos (`--data-dir`):
   "mcpServers": {
     "devagents-engine": {
       "command": "devagents-mcp.exe",
-      "args": ["--data-dir", "%LOCALAPPDATA%\\DevAgents"],
-      "env": {
- "BEATS_DATA_DIR": "C:\\DevAgents\\Data"
-      }
+      "args": ["--data-dir", "C:\\DevAgents\\Data"]
     }
   }
 }
@@ -100,10 +98,10 @@ Resolución de directorio de datos (`--data-dir`):
 ## 3. Los Tres Flujos Principales
 
 ### Flujo 1 — Orden E2E de Programación
-`capabilities → da_submit_order → plan_poll → confirm_plan → dispatch_poll → list_artifacts`
+`capabilities → da_submit_order_async → plan_poll → confirm_plan → dispatch_poll → list_artifacts`
 
 1. **`capabilities`**: Inspeccionar versión del motor, estado de claves y tools disponibles.
-2. **`da_submit_order`**: Enviar la orden en lenguaje natural con el `workspace_root`.
+2. **`da_submit_order`**: Enviar la orden en lenguaje natural con `order_text` (obligatorio). Admite `project_id`, `conversation_id`, `attachments`, `best_of_n` y `best_of_n_members`. Para sondear con `plan_poll`, usa `da_submit_order_async`.
 3. **`plan_poll`**: Sondear el estado del plan en generación.
 4. **`confirm_plan`**: Aprobar la ejecución del plan generado.
 5. **`dispatch_poll`**: Esperar la conclusión del worker.
@@ -148,24 +146,15 @@ el script cambia, el motor vuelve a pedir aprobación.
 
 ---
 
-## 4. Respuestas de Error Estructuradas
+## 4. Errores de herramientas
 
-Todas las herramientas devuelven respuestas con contrato estable en formato JSON:
+En una llamada MCP, comprueba `result.isError` y lee el diagnóstico en `result.content[].text`. Ejemplo de la forma de la respuesta:
 
 ```json
-{
-  "ok": false,
-  "code": "WRITER_LOCKED",
-  "message": "Otro proceso (PID 1234) sostiene el lock de escritura. Reintente en modo lectura.",
-  "holder_pid": 1234
-}
+{"jsonrpc":"2.0","id":4,"result":{"isError":true,"content":[{"type":"text","text":"Se requiere autenticación"}]}}
 ```
 
-Códigos de error estándar:
-- `WRITER_LOCKED`: Base de datos locked por otro cliente/escritor.
-- `ORDER_NOT_FOUND`: El ID de orden especificado no existe.
-- `INVALID_ARG`: Parámetros de entrada no válidos según `inputSchema`.
-- `TIMEOUT`: Expiración de tiempo límite de ejecución.
+Un error de protocolo JSON-RPC se recibe en el campo superior `error`.
 
 ## E5.55 / E5.56 — Modelos de CLIs de agente
 

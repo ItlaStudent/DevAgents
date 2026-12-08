@@ -1058,6 +1058,20 @@ static void test_vg2_workspace_activation() {
                "back on engine rejection\n";
 }
 
+// El primer arranque sin last_workspace.txt usa la carpeta neutra
+// documentada, nunca la del propio DevAgents ni una raíz amplia.
+static void test_neutral_startup_workspace() {
+  using beats::DocumentManager;
+  const std::wstring profile = EnvPath(L"USERPROFILE");
+  DA_CHECK(!profile.empty());
+  const std::wstring neutral = DocumentManager::NeutralStartupWorkspace();
+  DA_CHECK(neutral == profile + L"\\DevAgents-proyectos");
+  DA_CHECK(!neutral.empty());
+  DA_CHECK(!DocumentManager::IsBroadStartupRoot(neutral));
+  DA_CHECK(!DocumentManager::IsInstallationDirectory(neutral));
+  std::cout << "[PASS] Neutral startup workspace is a grantable project root\n";
+}
+
 int main(int argc, char **argv) {
   test_vg2_workspace_activation();
   if (argc == 2 && std::string(argv[1]) == "--seg011-h7") {
@@ -1106,6 +1120,7 @@ int main(int argc, char **argv) {
   test_session_retention_allows_siblings_not_components();
   test_protected_write_zones();
   test_broad_startup_roots_are_not_granted();
+  test_neutral_startup_workspace();
   test_unc_path_policy();
   test_win32_device_names_denied_everywhere();
   std::cout << "ALL DOCUMENT MANAGER TESTS PASSED!\n";

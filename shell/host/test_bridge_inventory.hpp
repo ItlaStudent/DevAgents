@@ -65,6 +65,7 @@ static void test_registered_inventory() {
       "core.keys.add",
       "core.keys.list",
       "core.keys.remove",
+      "core.keys.setBilling",
       "core.keys.setMeta",
       "core.ledger",
       "core.mcp.authToken",

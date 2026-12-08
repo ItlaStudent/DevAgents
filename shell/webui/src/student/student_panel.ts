@@ -45,7 +45,8 @@ import {
   nextQuestion,
   parseStoredExam,
   routeAllowed,
-  scanStudyFolder,
+  scanStudyFolderStats,
+  STUDY_READ,
   seededShuffle,
   skipExamResult,
   studyPlan,
@@ -678,6 +679,32 @@ export class StudentPanel {
     this.render();
   }
 
+  /**
+   * CK-SEG-023 #6: sin carpeta de trabajo abierta, el aviso de Student lleva
+   * un botón que abre el mismo selector del shell y la fija como raíz —
+   * después se recarga el perfil de estudios.
+   */
+  private async pickWorkspaceRoot(): Promise<void> {
+    if (!this.core) return;
+    let pick: { cancelled: boolean; path?: string };
+    try {
+      pick = await this.core.pickWorkspace();
+    } catch (e) {
+      this.fail('No pude abrir el selector de carpeta', e);
+      return;
+    }
+    if (pick.cancelled || !pick.path) return;
+    try {
+      await this.core.setWorkspace(pick.path);
+    } catch (e) {
+      this.fail('No pude fijar la carpeta de trabajo', e);
+      return;
+    }
+    this.errorMsg = '';
+    await this.refresh();
+    this.render();
+  }
+
   /** Generaciones con modelo en curso. */
   private busyKinds(): GenKind[] {
     const out: GenKind[] = [];
@@ -802,7 +829,7 @@ export class StudentPanel {
 
   /** Prepara un trabajo con el modelo y lo guarda; un fallo para la cola y se dice. */
   private async prefetchOne(s: Study, job: PrefetchJob, bg: typeof this.bg): Promise<void> {
-    if (!bg.files.length) bg.files = await this.readStudyFiles(s, { maxDepth: 3, maxFiles: 40, take: 12, clip: 30000 });
+    if (!bg.files.length) bg.files = await this.readStudyFiles(s, { ...STUDY_READ, take: 12, clip: 30000 });
     const topics = this.examTopics.length > 0 ? this.examTopics : buildTopics(bg.files);
     const topic: ExamTopic | undefined = topics.find((t) => t.id === job.topicId) ??
       (job.topicId ? { id: job.topicId, title: job.title, file: '', prereqs: [] } : undefined);
@@ -1014,17 +1041,21 @@ export class StudentPanel {
    * práctica, laboratorio y tutor). Los que no se leen se dicen, no se saltan
    * en silencio; si no se lee ninguno, error con el motivo.
    */
-  private async readStudyFiles(s: Study, opts: { maxDepth: number; maxFiles: number; take: number; clip?: number; pick?: (rels: string[]) => string[] }): Promise<StudyFile[]> {
+  /** Última lectura del estudio — «leídos X de Y» en pantalla. */
+  private lastStudyScan: { read: number; total: number } | null = null;
+
+  private async readStudyFiles(s: Study, opts: { maxDepth: number; maxFiles: number; take: number; clip?: number; timeBudgetMs?: number; pick?: (rels: string[]) => string[] }): Promise<StudyFile[]> {
     const source = s.source || this.wsRoot;
-    let rels: string[];
+    let scan: { rels: string[]; total: number };
     try {
-      rels = await scanStudyFolder((p) => this.core.listDir(p), source, { maxDepth: opts.maxDepth, maxFiles: opts.maxFiles });
+      scan = await scanStudyFolderStats((p) => this.core.listDir(p), source, { maxDepth: opts.maxDepth, maxFiles: opts.maxFiles, timeBudgetMs: opts.timeBudgetMs });
     } catch (e) {
       throw new Error(`No puedo leer la carpeta «${baseName(source)}» (${errorText(e)}). Vuelve a elegirla con «Elegir carpeta» para darle acceso.`);
     }
     const files: StudyFile[] = [];
     const failed: string[] = [];
-    for (const rel of (opts.pick ? opts.pick(rels) : rels).slice(0, opts.take)) {
+    const chosen = opts.pick ? opts.pick(scan.rels) : scan.rels;
+    for (const rel of chosen.slice(0, opts.take)) {
       try {
         const doc = await this.core.openDoc(join(source, rel));
         files.push({ path: rel, title: rel, content: opts.clip ? doc.content.slice(0, opts.clip) : doc.content });
@@ -1032,6 +1063,7 @@ export class StudentPanel {
         failed.push(`${rel} (${errorText(e)})`);
       }
     }
+    this.lastStudyScan = { read: files.length, total: scan.total };
     if (failed.length) notice(`No pude leer ${failed.length} archivo(s) del estudio: ${failed.join('; ')}`, 'error');
     return files;
   }
@@ -1054,7 +1086,7 @@ export class StudentPanel {
         return;
       }
     }
-    const files = await this.readStudyFiles(s, { maxDepth: 3, maxFiles: 40, take: 12 });
+    const files = await this.readStudyFiles(s, { ...STUDY_READ, take: 12 });
     if (!this.genCurrent('practice', tok)) return;
     const topics = this.examTopics.length > 0 ? this.examTopics : buildTopics(files);
     if (notesView) {
@@ -1286,7 +1318,14 @@ export class StudentPanel {
     // H3 (24-nov): sin permiso sobre la carpeta del estudio no se enseña un
     // error rojo con jerga, sino qué pasa y un botón que lo arregla.
     const active = this.activeStudy();
-    const banner = this.errorMsg && active && FOLDER_DENIED_RE.test(this.errorMsg)
+    // Sin carpeta de trabajo abierta, Student no puede guardar
+    // nada — el aviso lleva un botón que abre el selector de carpeta aquí
+    // mismo, sin sacar al usuario del modo Student.
+    const noWorkspace = !this.wsRoot;
+    const banner = noWorkspace
+      ? `<div class="st-error" role="alert"><span>Student necesita una carpeta de trabajo para guardar tus estudios.</span>
+          <span style="display:flex;gap:6px"><button class="btn btn--primary" data-st="pick-workspace-root">Elegir carpeta de trabajo</button><button class="btn" data-st="error-close" aria-label="Cerrar el aviso">Cerrar</button></span></div>`
+      : this.errorMsg && active && FOLDER_DENIED_RE.test(this.errorMsg)
       ? `<div class="st-error st-error--grant" role="alert"><span>DevAgents necesita permiso para leer la carpeta «${esc(baseName(active.source || this.wsRoot))}» de este estudio.</span>
           <span style="display:flex;gap:6px"><button class="btn btn--primary" data-st="regrant">Dar acceso a la carpeta</button><button class="btn" data-st="error-close" aria-label="Cerrar el aviso">Cerrar</button></span></div>`
       : this.errorMsg
@@ -1305,6 +1344,7 @@ export class StudentPanel {
       this.errorMsg = '';
       this.render();
     });
+    contentEl.querySelector<HTMLElement>('[data-st="pick-workspace-root"]')?.addEventListener('click', () => void this.pickWorkspaceRoot());
     this.bindContent(contentEl);
     this.renderTutorPane();
     this.watchWidth(contentEl);
@@ -1646,7 +1686,11 @@ export class StudentPanel {
     el.querySelector<HTMLElement>('[data-st="practice-hint"]')?.addEventListener('click', () => {
       this.practiceHintsShown += 1;
       const rec = this.selectedExercise() ? practiceRecord(this.practice, this.selectedExercise()!.id) : null;
-      if (rec && rec.state === 'new') rec.state = 'hinted';
+      if (rec && rec.state === 'new') {
+        rec.state = 'hinted';
+        // D3: el estado «con pista» se perdia al recargar — no se guardaba.
+        void this.savePractice();
+      }
       this.render();
     });
     el.querySelector<HTMLElement>('[data-st="practice-solution"]')?.addEventListener('click', () => {
@@ -1861,7 +1905,7 @@ export class StudentPanel {
           <div class="st-crumb">Seguir donde lo dejaste</div>
           <h2 class="st-title">${esc(s.title)}</h2>
           <div class="st-bar"><i style="width:${plan.length ? Math.round((100 * doneCount) / plan.length) : pct}%"></i></div>
-          <div class="st-muted" style="margin-top:6px">${where}</div>
+          <div class="st-muted" style="margin-top:6px">${where}${this.lastStudyScan && this.lastStudyScan.total > 0 ? ` · leídos ${this.lastStudyScan.read} de ${this.lastStudyScan.total} archivos` : ''}</div>
         </div>
         <div class="st-hero-actions">
           ${examDone ? `<button class="btn" data-st-goto="notes">${icon('review', 14)} Repaso</button>` : ''}
@@ -2460,7 +2504,7 @@ export class StudentPanel {
     const tok = this.startGen('exam');
     this.render();
     try {
-      const files = await this.readStudyFiles(s, { maxDepth: 3, maxFiles: 40, take: 12 });
+      const files = await this.readStudyFiles(s, { ...STUDY_READ, take: 12 });
       if (!this.genCurrent('exam', tok)) return;
       if (files.length === 0) {
         this.examPhase = 'idle';
@@ -2518,7 +2562,7 @@ export class StudentPanel {
     if (!s || !this.wsRoot || s.kind !== 'learning') return;
     let files: StudyFile[];
     try {
-      files = await this.readStudyFiles(s, { maxDepth: 3, maxFiles: 40, take: 12 });
+      files = await this.readStudyFiles(s, { ...STUDY_READ, take: 12 });
     } catch (e) {
       this.examMsg = errorText(e);
       this.render();
@@ -2857,7 +2901,7 @@ export class StudentPanel {
     this.render();
     try {
       if (this.lessonFiles.length === 0) {
-        const files = await this.readStudyFiles(s, { maxDepth: 3, maxFiles: 40, take: 12, clip: 30000 });
+        const files = await this.readStudyFiles(s, { ...STUDY_READ, take: 12, clip: 30000 });
         if (!this.genCurrent('lesson', tok)) return;
         this.lessonFiles = files;
       }
@@ -3633,8 +3677,12 @@ export class StudentPanel {
 
   /** Ficha SRS «error frecuente» por fallo de práctica. */
   private addMistakeCard(ex: PracticeExercise, attempt: PracticeAttempt): void {
-    const id = `practice-${ex.id}-${attempt.at.replace(/[^0-9]/g, '').slice(0, 12)}`;
-    if (this.srs.cards.some((c) => c.id === id)) return;
+    // D3: el sello llegaba solo hasta el MINUTO (12 digitos) — dos intentos
+    // en el mismo minuto chocaban y la segunda ficha se perdia. Con
+    // milisegundos (17 digitos) y sufijo si aun asi choca, no hay colision.
+    const stamp = attempt.at.replace(/[^0-9]/g, '').slice(0, 17);
+    let id = `practice-${ex.id}-${stamp}`;
+    for (let n = 2; this.srs.cards.some((c) => c.id === id); n++) id = `practice-${ex.id}-${stamp}-${n}`;
     this.srs.cards.push(
       newCard({
         id,
@@ -3673,7 +3721,7 @@ export class StudentPanel {
     this.cheatMsg = '';
     this.render();
     try {
-      const files = await this.readStudyFiles(s, { maxDepth: 3, maxFiles: 40, take: 10, clip: 6000 });
+      const files = await this.readStudyFiles(s, { ...STUDY_READ, take: 10, clip: 6000 });
       if (!files.length) throw new Error('el estudio no tiene archivos legibles');
       const plan = this.exam.result?.plan ?? [];
       const topicId = this.lessonTopic?.id ?? plan.find((p) => !this.progress.completed.includes(p.topicId))?.topicId;
@@ -3789,7 +3837,7 @@ export class StudentPanel {
     const tok = this.startGen('lab');
     this.render();
     try {
-      const files = await this.readStudyFiles(s, { maxDepth: 3, maxFiles: 40, take: 15 });
+      const files = await this.readStudyFiles(s, { ...STUDY_READ, take: 15 });
       if (!this.genCurrent('lab', tok)) return;
       if (notesView) {
         const cat = generateLabs(files);

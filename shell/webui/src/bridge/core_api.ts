@@ -203,6 +203,7 @@ export interface PrShipResult {
   /** T4: true si la rama se empujo pero no hay credencial de API — `url` es
       el /compare real para abrir el PR a mano; el PR NO existe aun. */
   manual?: boolean;
+  note?: string;
   branch: string;
 }
 
@@ -341,6 +342,8 @@ export interface KeyInfo {
   requests_count?: number;
   /** E1.14: true si es la clave que sirvió la llamada más reciente del proveedor. */
   in_use?: boolean;
+  /** 'unknown' | 'free' | 'billed' — facturación de la cuenta. */
+  billing_state?: string;
 }
 
 /** E1.18/F4: estado del presupuesto de pago (llamadas, no dólares). */
@@ -645,7 +648,7 @@ export class CoreApi {
   }
   /** Multi-cuenta: cada clave del mismo proveedor necesita una etiqueta distinta. */
   addKey(provider: string, label: string, key: string): Promise<{ added: boolean }> {
-    return this.call('core.keys.add', { provider, label, key });
+    return this.call<{ added: boolean }>('core.keys.add', { provider, label, key }).then(keysChanged);
   }
   /**
    * Borra UNA clave, identificada por su etiqueta.
@@ -656,11 +659,11 @@ export class CoreApi {
    */
   removeKey(provider: string, label: string): Promise<{ removed: boolean }> {
     if (!label) return Promise.reject(new Error('removeKey exige una etiqueta.'));
-    return this.call('core.keys.remove', { provider, label });
+    return this.call<{ removed: boolean }>('core.keys.remove', { provider, label }).then(keysChanged);
   }
   /** Vacía un proveedor entero. Hay que quererlo: pídelo por su nombre. */
   removeAllKeysOfProvider(provider: string): Promise<{ removed: boolean }> {
-    return this.call('core.keys.remove', { provider, label: '', allowAll: true });
+    return this.call<{ removed: boolean }>('core.keys.remove', { provider, label: '', allowAll: true }).then(keysChanged);
   }
   /**
    * E1.13 multi-cuenta: edita prioridad/cuota/estado de una clave.
@@ -672,7 +675,12 @@ export class CoreApi {
     meta: { priority?: number; quotaLimit?: number; status?: string },
   ): Promise<{ updated: boolean }> {
     if (!label) return Promise.reject(new Error('setKeyMeta exige una etiqueta.'));
-    return this.call('core.keys.setMeta', { provider, label, ...meta });
+    return this.call<{ updated: boolean }>('core.keys.setMeta', { provider, label, ...meta }).then(keysChanged);
+  }
+  /** Estado de facturación manual de una clave. */
+  setKeyBilling(provider: string, label: string, billingState: string): Promise<{ updated: boolean }> {
+    if (!label) return Promise.reject(new Error('setKeyBilling exige una etiqueta.'));
+    return this.call<{ updated: boolean }>('core.keys.setBilling', { provider, label, billingState }).then(keysChanged);
   }
   /** Tabla de texto tal como la produce el catalogo, no JSON. */
   modelsTable(): Promise<string> {
@@ -1658,4 +1666,15 @@ export class CoreApi {
   saveAs(): Promise<{ cancelled: boolean; path?: string; saveToken?: string }> {
     return this.call('dialog.saveAs', {});
   }
+}
+
+/**
+ * Una clave cambió por cualquier camino (Configuración, la ayuda de primer
+ * arranque, otra ventana o la API del puente): quien enseña la lista la vuelve
+ * a leer. Devuelve el resultado intacto para encadenarlo tras la llamada.
+ */
+export const KEYS_CHANGED_EVENT = 'devagents:keys-changed';
+function keysChanged<T>(result: T): T {
+  if (typeof document !== 'undefined') document.dispatchEvent(new CustomEvent(KEYS_CHANGED_EVENT));
+  return result;
 }

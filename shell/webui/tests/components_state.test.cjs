@@ -114,3 +114,55 @@ console.log('COMPONENT_STATE S20: carga (tope 15 s), resultado y error con motiv
   assert.match(statusComponentsHtml([]), /no devolvió componentes/);
   console.log('STATUS_COMPONENTS (orden 5): verde instalado, gris no instalado, sin inventar PASS');
 }
+
+// Una clave añadida por la API del puente (fuera del formulario) aparecía en
+// Configuración solo tras pulsar «Actualizar». Ahora el CoreApi avisa con
+// devagents:keys-changed y Configuración relee la lista y la repinta.
+{
+  const listeners = {};
+  const prevDocument = global.document, prevWindow = global.window, prevEvent = global.CustomEvent;
+  global.document = {
+    addEventListener: (type, fn) => { (listeners[type] ||= []).push(fn); },
+    dispatchEvent: (event) => { (listeners[event.type] || []).forEach((fn) => fn(event)); return true; },
+    querySelectorAll: () => [], getElementById: () => null,
+    documentElement: { style: { setProperty() {} }, dataset: {} },
+  };
+  global.window = { localStorage: { getItem: () => null, setItem() {} }, addEventListener() {}, matchMedia: () => ({ matches: false, addEventListener() {} }) };
+  global.CustomEvent = class { constructor(type) { this.type = type; } };
+  const { CoreApi, KEYS_CHANGED_EVENT } = require('../src/bridge/core_api.ts');
+  const { UnifiedSettingsPanel } = require('../src/panes/settings_memory.ts');
+  const run = (async () => {
+    // 1) Cada llamada que cambia claves emite el evento tras responder el motor.
+    const sent = [];
+    const api = new CoreApi({ send: async (kind, payload) => { sent.push([kind, payload]); return { status: 'ok', payload: { added: true, removed: true, updated: true } }; } });
+    let fired = 0;
+    document.addEventListener(KEYS_CHANGED_EVENT, () => { fired += 1; });
+    await api.addKey('OpenRouter', 'api', 'clave-falsa');
+    await api.removeKey('OpenRouter', 'api');
+    await api.setKeyMeta('OpenRouter', 'api', { priority: 1 });
+    await api.setKeyBilling('OpenRouter', 'api', 'free');
+    assert.equal(fired, 4, 'añadir, quitar, metadatos y facturación avisan');
+    // 2) Configuración, con la sección de proveedores a la vista, relee y repinta.
+    const panel = Object.create(UnifiedSettingsPanel.prototype);
+    const body = { innerHTML: '' };
+    let painted = 0, bound = 0;
+    Object.assign(panel, {
+      section: 'providers', providersLoaded: true, keys: [], providersError: null,
+      container: { isConnected: true, querySelector: (sel) => (sel === '#settings-body' ? body : null) },
+      core: { listKeys: async () => [{ provider: 'OpenRouter', label: 'api' }] },
+      providersMarkup() { return 'claves:' + this.keys.map((k) => k.label).join(','); },
+      setSectionMarkup(target, html) { painted += 1; target.innerHTML = html; },
+      bindProvidersEvents() { bound += 1; },
+    });
+    await panel.onKeysChanged();
+    assert.equal(body.innerHTML, 'claves:api', 'la clave nueva aparece sin pulsar Actualizar');
+    assert.deepEqual([painted, bound], [1, 1]);
+    // En otra sección solo se relee: no se pinta encima de lo que el usuario mira.
+    panel.section = 'models';
+    await panel.onKeysChanged();
+    assert.equal(painted, 1);
+    console.log('CLAVES: la lista de Configuración se refresca cuando una clave cambia por cualquier camino PASS');
+  })();
+  run.finally(() => { global.document = prevDocument; global.window = prevWindow; global.CustomEvent = prevEvent; })
+    .catch((error) => { console.error(error); process.exitCode = 1; });
+}

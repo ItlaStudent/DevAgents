@@ -2,6 +2,7 @@ import { splashEnabled, setSplashEnabled } from '../design/boot_splash';
 import { escapeText as esc, escapeAttribute } from '../design/html';
 import {
   CoreApi,
+  KEYS_CHANGED_EVENT,
   ProviderInfo,
   ProviderModel,
   ModelSelection,
@@ -337,7 +338,28 @@ export class UnifiedSettingsPanel {
   constructor(container: HTMLElement, core?: CoreApi) {
     this.container = container;
     this.core = core;
+    if (typeof document !== 'undefined') document.addEventListener(KEYS_CHANGED_EVENT, () => void this.onKeysChanged());
     void this.refresh();
+  }
+
+  /**
+   * Una clave cambió fuera de este formulario (p. ej. por la API del puente):
+   * se relee la lista y, si la sección está a la vista, se repinta sin pasar
+   * por «Cargando…». El mensaje del formulario vive en el estado y se conserva.
+   */
+  private async onKeysChanged(): Promise<void> {
+    if (!this.core) return;
+    try {
+      this.keys = await this.core.listKeys();
+      this.providersError = null;
+    } catch (e) {
+      this.providersError = errText(e);
+    }
+    if (this.section !== 'providers' || !this.providersLoaded || !this.container.isConnected) return;
+    const body = this.container.querySelector<HTMLElement>('#settings-body');
+    if (!body) return;
+    this.setSectionMarkup(body, this.providersMarkup());
+    this.bindProvidersEvents(body);
   }
 
   /** Cambia de sección; usa la caché si ya se cargó, sin bloquear la UI. */
@@ -818,6 +840,11 @@ export class UnifiedSettingsPanel {
               </span>
               ${k.in_use ? '<span class="badge badge--info" title="Clave que está sirviendo las llamadas ahora">en uso</span>' : ''}
               <span class="badge ${statusClass}">${esc(k.status || 'activa')}</span>
+              <select class="select btn-key-billing" data-provider="${escapeAttribute(k.provider)}" data-label="${escapeAttribute(k.label)}" title="Facturación de la cuenta: con facturación solo cuentan como gratis los modelos de precio 0 o :free" aria-label="Facturación de la cuenta">
+                <option value="unknown" ${(k.billing_state ?? 'unknown') === 'unknown' ? 'selected' : ''}>sin saber</option>
+                <option value="free" ${k.billing_state === 'free' ? 'selected' : ''}>gratuita</option>
+                <option value="billed" ${k.billing_state === 'billed' ? 'selected' : ''}>con facturación</option>
+              </select>
               <button class="icon-btn btn-edit-key" data-provider="${escapeAttribute(k.provider)}" data-label="${escapeAttribute(k.label)}" data-priority="${priority}" data-quota="${qLimit}" title="Editar prioridad y cuota">${icons.settings(14)}</button>
               <button class="icon-btn btn-remove-key" data-provider="${escapeAttribute(k.provider)}" data-label="${escapeAttribute(k.label)}" title="Borrar clave">${icons.trash(14)}</button>
             </div>`;
@@ -1018,6 +1045,26 @@ export class UnifiedSettingsPanel {
       });
     });
 
+    body.querySelectorAll<HTMLSelectElement>('.btn-key-billing').forEach((sel) => {
+      sel.addEventListener('change', async () => {
+        if (!this.core) return;
+        const provider = sel.dataset.provider || '';
+        const label = sel.dataset.label || '';
+        const billingState = sel.value;
+        try {
+          await this.core.setKeyBilling(provider, label, billingState);
+          this.providersLoaded = false;
+          await this.renderProvidersSection();
+        } catch (e) {
+          this.keyFormMsg = { type: 'error', text: errText(e) };
+          const prev = this.keys.find((k) => k.provider === provider && k.label === label)?.billing_state ?? 'unknown';
+          sel.value = prev;
+          this.setSectionMarkup(body, this.providersMarkup());
+          this.bindProvidersEvents(body);
+        }
+      });
+    });
+
     body.querySelectorAll<HTMLElement>('.btn-remove-key').forEach((btn) => {
       btn.addEventListener('click', async () => {
         if (!this.core) return;
@@ -1211,8 +1258,9 @@ export class UnifiedSettingsPanel {
 
     const options = [`<option value="" ${!this.planModel.provider ? 'selected' : ''}>Automático (router)</option>`]
       .concat(
-        this.providers.flatMap((p) =>
-          (p.models || []).filter(m => {
+        // Prueba de usuario (25-nov): un grupo por proveedor y, dentro, solo el
+        // nombre del modelo (antes «proveedor — modelo» en una lista plana).
+        this.providers.map((p) => [p.name, (p.models || []).filter(m => {
             const metadata = this.selectionRows.find(r => r.provider === p.name && r.model === m.name);
             return (metadata?.text_gen ?? m.text_gen) !== false && metadata?.show_in_selectors !== false &&
               (this.governanceMode === 'local' ? p.local === true : this.governanceMode === 'free' ? (metadata?.is_free ?? m.is_free) : true);
@@ -1220,9 +1268,10 @@ export class UnifiedSettingsPanel {
             const modelName = m.name || '';
             const val = `${p.name}|${modelName}`;
             const selected = p.name === this.planModel.provider && modelName === this.planModel.model ? 'selected' : '';
-            return `<option value="${escapeAttribute(val)}" ${selected}>${esc(p.name)} — ${esc(modelName)}</option>`;
-          })
-        )
+            return `<option value="${escapeAttribute(val)}" ${selected}>${esc(modelName)}</option>`;
+          }).join('')] as const)
+          .filter(([, html]) => html)
+          .map(([name, html]) => `<optgroup label="${escapeAttribute(name)}">${html}</optgroup>`)
       )
       .join('');
 

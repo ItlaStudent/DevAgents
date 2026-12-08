@@ -15,10 +15,32 @@ pub const Sink = struct {
 
 pub const Key = struct { order_id: i64, task_id: []const u8, cli: []const u8, model: []const u8, worktree: []const u8, inherit_personal_context: bool = false };
 
+pub const RunGuard = struct {
+    token: []const u8,
+    target: Sink,
+
+    pub fn sink(self: *RunGuard) Sink {
+        return .{ .ctx = self, .callFn = call };
+    }
+
+    fn call(ctx: *anyopaque, kind: Kind, id: ?[]const u8, reason: []const u8) !void {
+        const self: *RunGuard = @ptrCast(@alignCast(ctx));
+        if (id) |value| if (!validIdForRun(value, self.token)) return error.InvalidSessionId;
+        try self.target.call(kind, id, reason);
+    }
+};
+
 pub fn validId(id: []const u8) bool {
     if (id.len == 0 or id.len > 256 or id[0] == '-') return false;
     for (id) |ch| if (!std.ascii.isAlphanumeric(ch) and ch != '-' and ch != '_') return false;
     return true;
+}
+
+pub fn validIdForRun(id: []const u8, bridge_token: ?[]const u8) bool {
+    if (bridge_token) |token| {
+        if (token.len != 0 and std.mem.indexOf(u8, id, token) != null) return false;
+    }
+    return validId(id);
 }
 
 pub fn eventName(kind: Kind) []const u8 {

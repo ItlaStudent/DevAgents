@@ -9,6 +9,7 @@ const process_tree = @import("process_tree.zig");
 const windows = std.os.windows;
 extern "kernel32" fn TerminateProcess(hProcess: windows.HANDLE, uExitCode: u32) c_int;
 const Sleep = @import("platform.zig").sleep;
+const GetTickCount64 = @import("platform.zig").ticks;
 extern "kernel32" fn CancelSynchronousIo(hThread: windows.HANDLE) c_int;
 
 /// E5.07: cómo se alimenta el stdin del hijo.
@@ -41,6 +42,11 @@ pub const CollectOutcome = struct {
     /// null cuando el proceso no llegó a salir (timeout/límite → kill).
     exit_code: ?u8,
     timed_out: bool,
+    /// ms de reloj desde el spawn hasta la primera línea de stdout
+    /// (null si el hijo no llegó a escribir nada).
+    first_line_ms: ?u64 = null,
+    /// ms de reloj desde el spawn hasta el desenlace del proceso.
+    process_ms: u64 = 0,
     /// E5.08: el kill lo pidió `abort_flag` (p. ej. tope de turnos), no el
     /// reloj. `timed_out` queda false para distinguirlo en el informe.
     limit_hit: bool = false,
@@ -57,8 +63,12 @@ pub const CollectOutcome = struct {
 /// Cota por defecto de la transcripción capturada (stdout+stderr).
 pub const DEFAULT_TRANSCRIPT_CAP: usize = 256 * 1024;
 
-/// Silencio tras el que se avisa de que el agente externo no da señales.
+/// Silencio tras el que se avisa de que el agente externo no da señales,
+/// y repetición del aviso mientras siga callado.
 pub const IDLE_NOTICE_MS: u64 = 90 * 1000;
+/// Primer aviso de inactividad: más corto que la repetición para que una
+/// pausa larga del modelo se note pronto sin inundar el registro.
+pub const IDLE_FIRST_NOTICE_MS: u64 = 15 * 1000;
 
 /// ExternalCliWorker: proceso hijo supervisado (mismo patrón StdioTransport de mcp_client.zig).
 /// Lanza el CLI como proceso hijo con pipes stdin/stdout, envía la tarea por stdin,
@@ -95,12 +105,13 @@ pub const ExternalCliWorker = struct {
     is_cancelled_fn: ?*const fn (?*anyopaque) bool = null,
     cancelled_ctx: ?*anyopaque = null,
     /// F13 (10-nov): aviso de inactividad. Si el hijo pasa
-    /// `idle_notice_ms` sin escribir una línea (stdout o stderr), se llama a
+    /// `idle_first_ms` sin escribir una línea (stdout o stderr), se llama a
     /// `idle_sink` con los segundos de silencio en decimal, y de nuevo cada
     /// `idle_notice_ms` mientras siga callado. Solo avisa: el tope sigue
     /// siendo `timeout_ms` (OpenCode gratuito estuvo 13 min mudo, orden 930).
     idle_sink: ?LineSink = null,
     idle_notice_ms: u64 = IDLE_NOTICE_MS,
+    idle_first_ms: u64 = IDLE_FIRST_NOTICE_MS,
 
     pub fn init(allocator: std.mem.Allocator, io: std.Io, argv: []const []const u8, timeout_ms: u64) ExternalCliWorker {
         return .{ .allocator = allocator, .io = io, .argv = argv, .timeout_ms = timeout_ms };
@@ -182,6 +193,9 @@ pub const ExternalCliWorker = struct {
         sink: ?LineSink,
         /// Líneas leídas (de cualquiera de los dos pipes): mide la inactividad.
         activity: *std.atomic.Value(u64),
+        /// Reloj del spawn y marca de la primera línea de stdout (0 = ninguna).
+        spawned_ms: u64 = 0,
+        first_line_ms: ?*std.atomic.Value(u64) = null,
     };
 
     /// Con el trabajo atascado un descendiente puede seguir sujetando los pipes
@@ -207,6 +221,10 @@ pub const ExternalCliWorker = struct {
             };
             const line = maybe orelse break;
             _ = ctx.activity.fetchAdd(1, .release);
+            if (ctx.sink != null and ctx.first_line_ms != null and ctx.spawned_ms != 0) {
+                const mark = ctx.first_line_ms.?;
+                if (mark.load(.acquire) == 0) mark.store(GetTickCount64() -| ctx.spawned_ms, .release);
+            }
             if (ctx.sink) |s| s.call(line);
             ctx.output_mu.lock();
             const room = ctx.cap -| ctx.output.items.len;
@@ -268,6 +286,7 @@ pub const ExternalCliWorker = struct {
             .start_suspended = @import("builtin").os.tag == .windows,
             .pgid = process_tree.ProcessTree.spawn_pgid,
         }) catch return error.SpawnFailed;
+        const spawned_ms = GetTickCount64();
 
         errdefer {
             tree.deinit();
@@ -320,6 +339,8 @@ pub const ExternalCliWorker = struct {
         var done = std.atomic.Value(u32).init(0);
         var truncated = std.atomic.Value(bool).init(false);
         var activity = std.atomic.Value(u64).init(0);
+        var first_line = std.atomic.Value(u64).init(0);
+        const first_line_out = if (self.sink != null) &first_line else null;
 
         var out_ctx = ReaderCtx{
             .reader = &out_reader,
@@ -331,6 +352,8 @@ pub const ExternalCliWorker = struct {
             .done = &done,
             .sink = self.sink,
             .activity = &activity,
+            .spawned_ms = spawned_ms,
+            .first_line_ms = first_line_out,
         };
         var err_ctx = ReaderCtx{
             .reader = &err_reader,
@@ -361,7 +384,7 @@ pub const ExternalCliWorker = struct {
         var aborted = false;
         var cancelled = false;
         var parent_exited = false;
-        var idle = IdleWatch{ .every_ms = self.idle_notice_ms };
+        var idle = IdleWatch{ .every_ms = self.idle_notice_ms, .first_ms = self.idle_first_ms };
         while (waited < self.timeout_ms) {
             if (self.idle_sink) |sink| idle.tick(activity.load(.acquire), poll_ms, sink);
             if (self.is_cancelled_fn) |check| {
@@ -395,11 +418,14 @@ pub const ExternalCliWorker = struct {
                 .exited => |c| c,
                 else => null,
             };
+            const first_ms = first_line.load(.acquire);
             return .{
                 .output = try output.toOwnedSlice(allocator),
                 .truncated = truncated.load(.acquire),
                 .exit_code = code,
                 .timed_out = false,
+                .first_line_ms = if (first_ms == 0) null else first_ms,
+                .process_ms = GetTickCount64() -| spawned_ms,
                 .tree_stuck = tree.stuck,
             };
         }
@@ -411,6 +437,7 @@ pub const ExternalCliWorker = struct {
         out_thr.join();
         err_thr.join();
         child.kill(self.io);
+        const first_ms = first_line.load(.acquire);
         return .{
             .output = try output.toOwnedSlice(allocator),
             .truncated = true,
@@ -418,6 +445,8 @@ pub const ExternalCliWorker = struct {
             .timed_out = !aborted and !cancelled,
             .limit_hit = aborted,
             .cancelled = cancelled,
+            .first_line_ms = if (first_ms == 0) null else first_ms,
+            .process_ms = GetTickCount64() -| spawned_ms,
             .tree_stuck = tree.stuck,
         };
     }
@@ -427,17 +456,24 @@ pub const ExternalCliWorker = struct {
 /// silencio seguido. Separado del bucle de espera para probarlo sin procesos.
 const IdleWatch = struct {
     every_ms: u64,
+    /// Primer aviso (0 = igual que `every_ms`); las repeticiones van cada
+    /// `every_ms` contadas desde ese primer disparo.
+    first_ms: u64 = 0,
     seen: u64 = 0,
     silent_ms: u64 = 0,
     next_ms: u64 = 0,
 
+    fn nextAt(self: *const IdleWatch) u64 {
+        return if (self.first_ms > 0) self.first_ms else self.every_ms;
+    }
+
     fn tick(self: *IdleWatch, lines: u64, step_ms: u64, sink: LineSink) void {
         if (self.every_ms == 0) return;
-        if (self.next_ms == 0) self.next_ms = self.every_ms;
+        if (self.next_ms == 0) self.next_ms = self.nextAt();
         if (lines != self.seen) {
             self.seen = lines;
             self.silent_ms = 0;
-            self.next_ms = self.every_ms;
+            self.next_ms = self.nextAt();
             return;
         }
         self.silent_ms += step_ms;

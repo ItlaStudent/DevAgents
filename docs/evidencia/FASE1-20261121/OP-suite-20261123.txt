@@ -1,3 +1,0 @@
-Extracto revisado / Reviewed excerpt
-
-Build Summary: 151/151 steps succeeded; 2565/2573 tests passed (8 skipped)

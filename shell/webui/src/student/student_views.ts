@@ -75,14 +75,29 @@ function lessonDiagram(lesson: StudentLesson, index: number, playing: boolean, a
     outgoing.get(from)?.push(to);
     incoming.set(to, (incoming.get(to) ?? 0) + 1);
   }
+  const placed = new Set<string>();
   const queue = lesson.nodes.filter((node) => incoming.get(node.id) === 0).map((node) => node.id);
   for (const id of queue) {
+    placed.add(id);
     for (const target of outgoing.get(id) ?? []) {
       layer.set(target, Math.max(layer.get(target) ?? 0, (layer.get(id) ?? 0) + 1));
       const remaining = (incoming.get(target) ?? 1) - 1;
       incoming.set(target, remaining);
       if (remaining === 0) queue.push(target);
     }
+  }
+  // D3: un ciclo en `edges` deja nodos que el Kahn nunca alcanza — sin este
+  // paso caen todos a la capa 0 y se apilan con las raices del diagrama. Se
+  // colocan en capas crecientes rompiendo el ciclo por orden de declaracion.
+  for (const node of lesson.nodes) {
+    if (placed.has(node.id)) continue;
+    let base = -1;
+    for (const [from, to] of lesson.edges) {
+      if (to === node.id && placed.has(from)) base = Math.max(base, layer.get(from) ?? 0);
+    }
+    if (base < 0) base = Math.max(0, ...layer.values());
+    layer.set(node.id, base + 1);
+    placed.add(node.id);
   }
   const columns = new Map<number, string[]>();
   for (const [id, depth] of layer) {

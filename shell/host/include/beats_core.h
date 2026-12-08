@@ -95,8 +95,13 @@ DaResult da_process_control_v1(DaCoreHandle *handle, const char *control_json,
 /** Inicializa el núcleo. `db_path` puede ser ":memory:" para tests. */
 DaResult da_core_init(DaCoreHandle **out_handle, const char *db_path);
 
-/** Apaga el núcleo y libera todos los recursos. */
+/** Consume el handle en DA_OK. En DA_ERR_INTERNAL, conservarlo para reintentar.
+ * Mantener la DLL cargada hasta que termine el proceso: algunos hilos de
+ * proveedor pueden salir después de da_core_shutdown. */
 DaResult da_core_shutdown(DaCoreHandle *handle);
+/* Cierra la admisión y drena el motor. Conserva el estado para una cabina
+ * que va a salir mientras algún carril conserva referencias al motor. */
+DaResult da_core_shutdown_for_exit_v1(DaCoreHandle *handle);
 
 /* ── Órdenes ─────────────────────────────────────────────────────────── */
 

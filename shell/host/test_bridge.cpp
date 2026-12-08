@@ -3,6 +3,7 @@
 #include "bridge.hpp"
 #include "consent_prompt.hpp"
 #include "core_client.hpp"
+#include "core_dispatch.hpp"
 #include "document_manager.hpp"
 #include "engine_supervisor.hpp"
 #include "file_watcher.hpp"
@@ -25,6 +26,7 @@
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <iterator>
 #include <thread>
 #include <winioctl.h>
 
@@ -36,6 +38,35 @@ std::wstring BuildProcessCommandLine(const std::wstring &executable,
                                      const std::vector<std::wstring> &args,
                                      bool quoteArgs);
 } // namespace beats
+
+static void test_core_dll_stays_loaded(const char *path) {
+  std::ifstream input(path);
+  DA_CHECK(input.is_open());
+  const std::string source((std::istreambuf_iterator<char>(input)),
+                           std::istreambuf_iterator<char>());
+  DA_CHECK(source.find("m_api.core_shutdown(m_coreEngineHandle)") !=
+           std::string::npos);
+  DA_CHECK(source.find("FreeLibrary") == std::string::npos);
+  std::cout << "[PASS] core shutdown keeps the DLL loaded\n";
+}
+
+static void test_engine_lane_join_deadline() {
+  HANDLE release = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+  DA_CHECK(release);
+  std::thread blocked([&] { WaitForSingleObject(release, 1500); });
+  std::thread finished([] {});
+  std::thread *const lanes[] = {&finished, &blocked};
+  const auto start = std::chrono::steady_clock::now();
+  const bool drained = beats::JoinEngineLanes(lanes, 40);
+  const auto elapsed = std::chrono::steady_clock::now() - start;
+  SetEvent(release);
+  if (!drained)
+    DA_CHECK(beats::JoinEngineLanes(lanes, 1500));
+  CloseHandle(release);
+  DA_CHECK(!drained);
+  DA_CHECK(elapsed < std::chrono::milliseconds(750));
+  std::cout << "[PASS] G4f engine lane wait shares a short deadline\n";
+}
 
 static void test_seg011_h6_ranking() {
   const std::string prefix =
@@ -2412,11 +2443,16 @@ static void test_git_status_and_local_commit() {
     writeFile(outside + L"\\evil.txt", "outside sentinel\n");
     DA_CHECK(MakeWriterJunction(repo + L"\\escape", outside));
     const auto indexBefore = readIndex();
-    const auto unsafeStatus = bridge.HandleMessage(
+    // «Cambios» salta la junction sin seguirla; lo que
+    // hay detrás no se lee ni se lista, y el resto del árbol se revisa.
+    const auto safeStatus = bridge.HandleMessage(
         "{\"id\":112,\"kind\":\"core.git.status\",\"payload\":{" +
         statusPayload + "}}");
-    r2Check(unsafeStatus.find("E_GIT_STATUS_PATH_UNSAFE") != std::string::npos,
-            "status rechaza junction antes de leer el arbol con git");
+    r2Check(safeStatus.find("\"status\":\"ok\"") != std::string::npos &&
+                safeStatus.find("evil.txt") == std::string::npos &&
+                safeStatus.find("\"path\":\"b.txt\"") != std::string::npos,
+            "status salta la junction sin listar su contenido y revisa el "
+            "resto");
     const auto unsafeCommit = bridge.HandleMessage(
         "{\"id\":113,\"kind\":\"core.git.commit\",\"payload\":{" +
         statusPayload +
@@ -2873,7 +2909,58 @@ static void test_webview2_missing_message() {
   std::cout << "[PASS] P1-5 mensaje y código de salida sin WebView2\n";
 }
 
+// «Cambios» recuerda unos segundos que la carpeta es repositorio y su rama:
+// una carpeta que se hace repositorio se ve al momento (lo negativo no se
+// recuerda) y un cambio de rama aparece en cuanto vence el plazo.
+static bool test_git_status_head_cache() {
+  const auto root =
+      std::filesystem::current_path() /
+      (L"beats_git_head_cache_" + std::to_wstring(GetCurrentProcessId()));
+  DA_CHECK(std::filesystem::create_directory(root));
+  bool passed = true;
+  const auto check = [&](bool ok, const char *name) {
+    std::cout << "GIT HEAD CACHE " << name << ": " << (ok ? "PASS" : "FAIL")
+              << std::endl;
+    passed = passed && ok;
+  };
+  {
+    beats::DocumentManager docs;
+    std::string error;
+    DA_CHECK(docs.AuthorizeWorkspaceRoot(root.wstring(), error));
+    beats::Bridge bridge;
+    bridge.BindServices(&docs, nullptr, nullptr, nullptr, nullptr, nullptr,
+                        nullptr);
+    const auto status = [&]() {
+      return bridge.HandleMessage(
+          "{\"id\":612,\"kind\":\"core.git.status\",\"payload\":{\"root\":\"" +
+          beats::JsonEscapePublic(root.u8string()) + "\"}}");
+    };
+    check(status().find("\"isRepo\":false") != std::string::npos,
+          "carpeta sin git");
+    DA_CHECK(RunFixtureGit(root.wstring(), {L"init", L"-q"}) == 0);
+    DA_CHECK(RunFixtureGit(root.wstring(), {L"symbolic-ref", L"HEAD",
+                                            L"refs/heads/primera"}) == 0);
+    const auto first = status();
+    check(first.find("\"isRepo\":true") != std::string::npos &&
+              first.find("\"branch\":\"primera\"") != std::string::npos,
+          "recien inicializada se ve al momento");
+    DA_CHECK(RunFixtureGit(root.wstring(), {L"symbolic-ref", L"HEAD",
+                                            L"refs/heads/segunda"}) == 0);
+    check(status().find("\"branch\":\"primera\"") != std::string::npos,
+          "dentro del plazo se reutiliza la rama");
+    Sleep(3200);
+    check(status().find("\"branch\":\"segunda\"") != std::string::npos,
+          "vencido el plazo se ve la rama nueva");
+  }
+  std::error_code ec;
+  std::filesystem::remove_all(root, ec);
+  return passed;
+}
+
 int main(int argc, char **argv) {
+  if (argc == 3 && std::string(argv[1]) == "--core-client-source")
+    test_core_dll_stays_loaded(argv[2]);
+  test_engine_lane_join_deadline();
   if (argc == 2 && std::string(argv[1]) == "--d5-hijo")
     return d5_child_main(false);
   if (argc == 2 && std::string(argv[1]) == "--d5-nieto")
@@ -2886,6 +2973,8 @@ int main(int argc, char **argv) {
   }
   test_seg011_h6_ranking();
   if (!test_seg011_h6_integration())
+    return 1;
+  if (!test_git_status_head_cache())
     return 1;
   test_version_handshake();
   test_webview2_missing_message();

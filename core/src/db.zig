@@ -1997,6 +1997,18 @@ pub const catalog_schema = [_][]const u8{
     \\    allow_automatic INTEGER NOT NULL DEFAULT 1 CHECK(allow_automatic IN (0,1)),
     \\    PRIMARY KEY(provider,model)
     \\);
+    ,
+    // Estado de facturación POR CLAVE (modelo Orca/MADRE).
+    // 'unknown' = sin saber (defecto: no cambia el comportamiento actual),
+    // 'free' = cuenta gratuita confirmada, 'billed' = la cuenta puede cobrar.
+    // Con 'billed', catalogModelIsFree solo da gratis lo que tenga precio 0
+    // o sufijo ':free' — el flag de proveedor ya no basta.
+    \\ALTER TABLE api_keys ADD COLUMN billing_state TEXT NOT NULL DEFAULT 'unknown'
+    ,
+    // Epoch UNIX hasta el que la cuenta NO puede usar
+    // modelos gratuitos — lo fija un 429 «free-models-per-day». Los modelos de
+    // pago de la misma clave no se ven afectados. 0 = sin limite vigente.
+    \\ALTER TABLE api_keys ADD COLUMN rate_limited_until INTEGER NOT NULL DEFAULT 0
 };
 
 /// Esquema de ledger.db (evidencias y auditorías append-only).

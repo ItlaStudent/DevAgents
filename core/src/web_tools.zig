@@ -42,6 +42,34 @@ pub fn isWebTool(name: []const u8) bool {
     return std.mem.eql(u8, name, SEARCH_TOOL_NAME) or std.mem.eql(u8, name, FETCH_TOOL_NAME);
 }
 
+/// `web_search` y `web_fetch` por
+/// https salen sin aprobación; `web_fetch` a una URL `http://` sin cifrar
+/// pide aprobación como `run_command`. Devuelve la URL (copia propia) solo
+/// cuando la llamada la exige; null en cualquier otro caso, incluidos los
+/// argumentos que no se pueden leer (la herramienta los rechaza después).
+pub fn approvalRequiredUrl(allocator: std.mem.Allocator, name: []const u8, args_json: []const u8) !?[]u8 {
+    if (!std.mem.eql(u8, name, FETCH_TOOL_NAME)) return null;
+    var parsed = std.json.parseFromSlice(std.json.Value, allocator, args_json, .{}) catch return null;
+    defer parsed.deinit();
+    if (parsed.value != .object) return null;
+    const url = stringArg(parsed.value.object, "url") orelse return null;
+    const uri = std.Uri.parse(std.mem.trim(u8, url, " \t\r\n")) catch return null;
+    if (!std.ascii.eqlIgnoreCase(uri.scheme, "http")) return null;
+    return try allocator.dupe(u8, url);
+}
+
+/// La aprobación de `approvalRequiredUrl`
+/// mira solo la URL pedida. Una página https que redirige a `http://` se
+/// leería sin cifrar y sin aprobación, así que desde https cada salto también
+/// tiene que ser https. Desde http (ya aprobado) vale cualquier destino público.
+pub fn redirectPolicy(first: std.Uri) *const fn (std.Uri) bool {
+    return if (std.ascii.eqlIgnoreCase(first.scheme, "https")) publicHttpsHost else publicHost;
+}
+
+fn publicHttpsHost(uri: std.Uri) bool {
+    return std.ascii.eqlIgnoreCase(uri.scheme, "https") and publicHost(uri);
+}
+
 /// Clave de búsqueda resuelta por quien conoce el catálogo; ambas o ninguna.
 pub const SearchKey = struct {
     provider: ?[]const u8 = null,
@@ -203,8 +231,8 @@ fn fetch(allocator: std.mem.Allocator, url: []const u8, max_chars: usize) ![]u8 
     http.max_response_bytes = MAX_FETCH_BYTES;
     var final_url: ?[]u8 = null;
     defer if (final_url) |f| allocator.free(f);
-    const body = http.getPublicFollow(url, publicHost, &final_url) catch |err| return switch (err) {
-        error.HttpRedirectCrossOrigin => failure(allocator, "la página redirige a un destino no público; bloqueado"),
+    const body = http.getPublicFollow(url, redirectPolicy(uri), &final_url) catch |err| return switch (err) {
+        error.HttpRedirectCrossOrigin => failure(allocator, "la página redirige a un destino no público o sin cifrar (http); bloqueado"),
         error.ResponseTooLarge => failure(allocator, "la página supera 3 MB"),
         else => failureFmt(allocator, "no se pudo leer la página ({s})", .{@errorName(err)}),
     };
@@ -236,9 +264,13 @@ fn fetch(allocator: std.mem.Allocator, url: []const u8, max_chars: usize) ![]u8 
 /// privada, de bucle, enlace local o CGNAT, ni literales IPv6.
 pub fn publicHost(uri: std.Uri) bool {
     const host_component = uri.host orelse return false;
-    const host = switch (host_component) {
+    const host_raw = switch (host_component) {
         .raw, .percent_encoded => |h| h,
     };
+    // Un punto final es la forma FQDN del mismo nombre («localhost.»,
+    // «192.168.1.1.»): se quita antes de juzgar o el filtro de abajo lo deja
+    // pasar (auditoría 24-nov #15).
+    const host = if (host_raw.len > 0 and host_raw[host_raw.len - 1] == '.') host_raw[0 .. host_raw.len - 1] else host_raw;
     if (host.len == 0 or host.len > 253) return false;
     if (host[0] == '[' or std.mem.indexOfScalar(u8, host, ':') != null) return false;
     if (std.mem.indexOfScalar(u8, host, '%') != null) return false;
@@ -452,6 +484,47 @@ fn failureFmt(allocator: std.mem.Allocator, comptime fmt: []const u8, args: anyt
     return failure(allocator, message);
 }
 
+test "CK-SEG-021: solo web_fetch http sin cifrar pide aprobación" {
+    const a = std.testing.allocator;
+    const http_url = try approvalRequiredUrl(a, FETCH_TOOL_NAME, "{\"url\":\"http://example.com/x\"}");
+    defer if (http_url) |u| a.free(u);
+    try std.testing.expectEqualStrings("http://example.com/x", http_url.?);
+    const upper = try approvalRequiredUrl(a, FETCH_TOOL_NAME, "{\"url\":\"  HTTP://Example.COM:80/\"}");
+    defer if (upper) |u| a.free(u);
+    try std.testing.expect(upper != null);
+    const https = try approvalRequiredUrl(a, FETCH_TOOL_NAME, "{\"url\":\"https://example.com/\"}");
+    defer if (https) |u| a.free(u);
+    try std.testing.expect(https == null);
+    const https_upper = try approvalRequiredUrl(a, FETCH_TOOL_NAME, "{\"url\":\"HTTPS://example.com/\"}");
+    defer if (https_upper) |u| a.free(u);
+    try std.testing.expect(https_upper == null);
+    const search_res = try approvalRequiredUrl(a, SEARCH_TOOL_NAME, "{\"query\":\"http://example.com\"}");
+    defer if (search_res) |u| a.free(u);
+    try std.testing.expect(search_res == null);
+    const no_url = try approvalRequiredUrl(a, FETCH_TOOL_NAME, "{\"max_chars\":1000}");
+    defer if (no_url) |u| a.free(u);
+    try std.testing.expect(no_url == null);
+    const bad_json = try approvalRequiredUrl(a, FETCH_TOOL_NAME, "no-json");
+    defer if (bad_json) |u| a.free(u);
+    try std.testing.expect(bad_json == null);
+    const bad_type = try approvalRequiredUrl(a, FETCH_TOOL_NAME, "{\"url\":42}");
+    defer if (bad_type) |u| a.free(u);
+    try std.testing.expect(bad_type == null);
+}
+
+test "CK-SEG-021: desde https no se sigue un salto a http sin cifrar" {
+    const from_https = redirectPolicy(try std.Uri.parse("https://example.com/a"));
+    try std.testing.expect(from_https(try std.Uri.parse("https://example.org/b")));
+    try std.testing.expect(!from_https(try std.Uri.parse("http://example.org/b")));
+    try std.testing.expect(!from_https(try std.Uri.parse("HTTP://example.org/b")));
+    try std.testing.expect(!from_https(try std.Uri.parse("https://127.0.0.1/")));
+    // Desde http (el usuario ya lo aprobó) vale http o https público.
+    const from_http = redirectPolicy(try std.Uri.parse("http://example.com/a"));
+    try std.testing.expect(from_http(try std.Uri.parse("http://example.org/b")));
+    try std.testing.expect(from_http(try std.Uri.parse("https://example.org/b")));
+    try std.testing.expect(!from_http(try std.Uri.parse("http://192.168.1.1/")));
+}
+
 test "web_tools: publicHost bloquea la red local y admite sitios públicos" {
     const ok = [_][]const u8{ "https://www.google.com/", "http://example.com/a", "https://8.8.8.8/" };
     for (ok) |u| try std.testing.expect(publicHost(try std.Uri.parse(u)));
@@ -460,8 +533,13 @@ test "web_tools: publicHost bloquea la red local y admite sitios públicos" {
         "http://172.20.0.1/",     "http://169.254.169.254/", "http://[::1]/",      "http://app.localhost/",
         "http://printer.local/",  "http://intranet/",        "http://2130706433/", "http://0x7f.0.0.1/",
         "http://100.64.0.1/",     "http://svc.internal/",
+        // Auditoría 24-nov #15: el punto final FQDN no debe esquivar el filtro.
+           "http://localhost./", "http://127.0.0.1./",
+        "http://192.168.1.1./",   "http://app.local./",      "http://intranet./",
     };
     for (bad) |u| try std.testing.expect(!publicHost(try std.Uri.parse(u)));
+    // …y un dominio público con punto final sigue siendo público.
+    try std.testing.expect(publicHost(try std.Uri.parse("https://www.google.com./")));
 }
 
 test "web_tools: htmlToText quita scripts y estilos y deja el texto legible" {

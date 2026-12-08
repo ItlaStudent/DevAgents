@@ -46,7 +46,7 @@ extern "kernel32" fn PeekNamedPipe(hNamedPipe: windows.HANDLE, lpBuffer: ?*anyop
 ///   hang         → nunca responde al prompt: el deadline del cliente manda.
 ///   cancel       → chunk + espera activa de session/cancel: al recibirla
 ///                  responde al prompt con stopReason=cancelled.
-const Scenario = enum { normal, perm_inside, perm_outside, malformed, hang, cancel };
+const Scenario = enum { normal, perm_inside, perm_outside, malformed, hang, cancel, no_read };
 
 const SESSION_ID = "acp-mock-sess-1";
 
@@ -136,6 +136,11 @@ pub fn main(init: std.process.Init.Minimal) !void {
             , .{ id, SESSION_ID });
             defer allocator.free(resp);
             sendLine(&writer, resp);
+            // Salida de emergencia para que una regresión no cuelgue el runner.
+            if (scenario == .no_read) {
+                Sleep(3_000);
+                return;
+            }
             continue;
         }
         if (std.mem.eql(u8, m, "session/prompt")) {
@@ -266,6 +271,7 @@ fn runTurn(
     agent_next_id: *i64,
 ) void {
     switch (scenario) {
+        .no_read => return,
         .malformed => {
             sendLine(writer, "###ACP-NO-ES-JSON###");
             finishPrompt(allocator, writer, prompt_id, "end_turn");

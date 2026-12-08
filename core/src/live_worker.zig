@@ -185,21 +185,23 @@ const BROWSER_DEFERRED_HINT = "\nNavegador integrado disponible: llama a " ++ BR
 const BROWSER_EXEC_TOOLS = RUN_COMMAND_TOOLS ++ BROWSER_LOADER_TOOLS;
 const BROWSER_AUDIT_TOOLS = AUDIT_READ_TOOLS ++ BROWSER_LOADER_TOOLS;
 
+const WRITE_FILE_DEF = providers.connector_v2.ToolDefinition{
+    .name = governed_tool_executor.WRITE_FILE_TOOL_NAME,
+    .description = "Crea o sobrescribe un archivo de texto UTF-8 dentro del worktree (confinado, con cotas por escritura y por tarea). Args: path (relativa al worktree o absoluta dentro de el), content (contenido COMPLETO del archivo). Crea los directorios padre necesarios dentro del worktree. Devuelve {path, bytes, sha256}.",
+    .parameters_json =
+    \\{"type":"object","properties":{"path":{"type":"string"},"content":{"type":"string"}},"required":["path","content"],"additionalProperties":false}
+    ,
+};
+const EDIT_FILE_DEF = providers.connector_v2.ToolDefinition{
+    .name = governed_tool_executor.EDIT_FILE_TOOL_NAME,
+    .description = "Sustitucion exacta sobre un archivo existente: reemplaza la UNICA aparicion de `old` por `new`. Args: path, old, new. Error si `old` aparece 0 o mas de 1 vez (devuelve el recuento — acota el ancla). Devuelve {path, bytes, sha256}.",
+    .parameters_json =
+    \\{"type":"object","properties":{"path":{"type":"string"},"old":{"type":"string"},"new":{"type":"string"}},"required":["path","old","new"],"additionalProperties":false}
+    ,
+};
 const AGENTIC_BASE_TOOLS = AUDIT_READ_TOOLS ++ [_]providers.connector_v2.ToolDefinition{
-    .{
-        .name = governed_tool_executor.WRITE_FILE_TOOL_NAME,
-        .description = "Crea o sobrescribe un archivo de texto UTF-8 dentro del worktree (confinado, con cotas por escritura y por tarea). Args: path (relativa al worktree o absoluta dentro de el), content (contenido COMPLETO del archivo). Crea los directorios padre necesarios dentro del worktree. Devuelve {path, bytes, sha256}.",
-        .parameters_json =
-        \\{"type":"object","properties":{"path":{"type":"string"},"content":{"type":"string"}},"required":["path","content"],"additionalProperties":false}
-        ,
-    },
-    .{
-        .name = governed_tool_executor.EDIT_FILE_TOOL_NAME,
-        .description = "Sustitucion exacta sobre un archivo existente: reemplaza la UNICA aparicion de `old` por `new`. Args: path, old, new. Error si `old` aparece 0 o mas de 1 vez (devuelve el recuento — acota el ancla). Devuelve {path, bytes, sha256}.",
-        .parameters_json =
-        \\{"type":"object","properties":{"path":{"type":"string"},"old":{"type":"string"},"new":{"type":"string"}},"required":["path","old","new"],"additionalProperties":false}
-        ,
-    },
+    WRITE_FILE_DEF,
+    EDIT_FILE_DEF,
     RUN_COMMAND_TOOLS[0],
     .{
         .name = governed_tool_executor.FINISH_TOOL_NAME,
@@ -210,6 +212,21 @@ const AGENTIC_BASE_TOOLS = AUDIT_READ_TOOLS ++ [_]providers.connector_v2.ToolDef
     },
 };
 const AGENTIC_TOOLS = AGENTIC_BASE_TOOLS ++ BROWSER_LOADER_TOOLS;
+
+/// A2: catálogo del puente MCP por orden. Lectura y escritura confinada con
+/// el MISMO ejecutor gobernado que el modo agéntico nativo; sin run_command,
+/// process_*, ui_action, finish ni delegate (la CLI externa ya tiene su
+/// terminal y su propio ciclo de vida).
+pub fn orderBridgeFileTools() []const providers.connector_v2.ToolDefinition {
+    return &.{
+        AUDIT_READ_TOOLS[0],
+        AUDIT_READ_TOOLS[1],
+        AUDIT_READ_TOOLS[2],
+        AUDIT_READ_TOOLS[3],
+        WRITE_FILE_DEF,
+        EDIT_FILE_DEF,
+    };
+}
 
 // 10-nov (propietario): búsqueda y lectura web en TODOS los conjuntos gobernados
 // (Directo, orquestado, colmena y auditoría), no solo en «investigar».
@@ -772,6 +789,21 @@ fn sortChoicesByHealth(conn: db.Connection, prefer_free: bool, choices: []Health
 /// real del `ORDER BY` pasaba a ser `m.id ASC`, o sea el orden de INSERCIÓN del
 /// catálogo. Por eso la cadena recorría el catálogo de Cohere de arriba abajo
 /// probando modelos de traducción, de árabe y de visión para una orden de Python.
+/// C4: hasta cuando queda sellada la cuenta tras un 429 diario. Prioridad:
+/// `X-RateLimit-Reset` del proveedor; si no lo manda, `reset_in_ms`; y en el
+/// peor caso (solo el texto «per-day») la proxima medianoche UTC, que es
+/// cuando renuevan los cupos diarios del proveedor.
+fn dailyLimitedUntilUnix(rate: providers.external_error.RateHints, now_unix: i64) i64 {
+    if (rate.reset_epoch_ms) |ms| {
+        const until = @divTrunc(@as(i64, @intCast(ms)), 1000);
+        if (until > now_unix) return until;
+    }
+    if (rate.reset_in_ms) |delta| {
+        return now_unix + @divTrunc(@as(i64, @intCast(delta)), 1000) + 1;
+    }
+    return now_unix - @mod(now_unix, 86400) + 86400;
+}
+
 fn capabilityScore(stmt: *db.c.sqlite3_stmt, score_col: c_int, model_name: []const u8) f64 {
     if (db.c.sqlite3_column_type(stmt, score_col) == db.c.SQLITE_NULL) {
         return model_router.initialHeuristicScore(model_name, CHAIN_TASK_TYPE);
@@ -865,8 +897,11 @@ fn appendDiverseCandidates(
         const key = if (choice.cfg.is_local)
             (allocator.dupe(u8, "") catch continue)
         else
-            (cm.getKey(choice.provider) catch null) orelse continue;
-        const key_label = (cm.peekKeyLabel(choice.provider) catch null) orelse
+            // C4: para un modelo GRATUITO no se entrega una clave con el cupo
+            // diario agotado (429 free-models-per-day); con pago si, porque el
+            // limite no les afecta.
+            (cm.getKeyEx(choice.provider, choice.order.is_free) catch null) orelse continue;
+        const key_label = (cm.peekKeyLabelEx(choice.provider, choice.order.is_free) catch null) orelse
             (allocator.dupe(u8, "") catch {
                 allocator.free(key);
                 continue;
@@ -1458,10 +1493,14 @@ pub const LiveLlm = struct {
         // la puerta de credenciales no aplica. `key` queda como cadena vacía
         // propia del allocator: el adaptador omite el header Authorization por
         // completo (nada de `Bearer ` inválido al wire).
+        // C4: el mismo filtro diario que en la cadena automatica — un pin a un
+        // modelo gratuito tampoco debe quemar una clave con el cupo del dia
+        // agotado; `catalogModelIsFree` ya lleva el flag is_free del modelo.
+        const forced_is_free = model_router.catalogModelIsFree(cm.db, provider, model);
         const key = if (cfg.is_local)
             allocator.dupe(u8, "") catch return null
         else
-            (cm.getKey(provider) catch null) orelse return null;
+            (cm.getKeyEx(provider, forced_is_free) catch null) orelse return null;
 
         const stmt = cm.db.prepare(
             \\SELECT m.is_free, m.is_favorite, COALESCE(s.score, 0.50), m.id
@@ -1510,7 +1549,7 @@ pub const LiveLlm = struct {
         // Misma etiqueta de cuenta que en la ruta automatica: sin esto, el
         // camino del modelo FIJADO -que es el que usa cada tarea- reportaba
         // siempre "sin etiqueta" y no se podia saber que cuenta gasto cuota.
-        const forced_label = (cm.peekKeyLabel(provider) catch null) orelse
+        const forced_label = (cm.peekKeyLabelEx(provider, forced_is_free) catch null) orelse
             (allocator.dupe(u8, "") catch {
                 allocator.free(key);
                 allocator.free(model_duped);
@@ -1893,12 +1932,12 @@ pub const LiveLlm = struct {
             const key = if (choice.cfg.is_local)
                 (self.allocator.dupe(u8, "") catch continue)
             else
-                (cm.getKey(choice.provider) catch null) orelse continue;
+                (cm.getKeyEx(choice.provider, choice.order.is_free) catch null) orelse continue;
             // La etiqueta de cuenta se REGENERA aquí. Antes esta reconstrucción la
             // dejaba vacía, así que en cuanto se inyectaba la conexión de salud
             // —o sea, en TODO despacho real— la cadena entera perdía la atribución
             // de cuenta y los intentos se reportaban sin saber qué clave gastó cuota.
-            const key_label = (cm.peekKeyLabel(choice.provider) catch null) orelse
+            const key_label = (cm.peekKeyLabelEx(choice.provider, choice.order.is_free) catch null) orelse
                 (self.allocator.dupe(u8, "") catch {
                     self.allocator.free(key);
                     continue;
@@ -2002,6 +2041,12 @@ pub const LiveLlm = struct {
             // H8: el resultado se atribuye a la CUENTA que hizo la llamada.
             health.recordForKey(conn, live.cfg.name, live.model, live.key_label, status, 0) catch {};
         }
+        // C4 (21-nov): un 429 de cupo DIARIO («free-models-per-day») no es un
+        // rate-limit pasajero — la cuenta no puede usar modelos gratuitos
+        // hasta la renovacion. Se sella en api_keys.rate_limited_until y el
+        // router/despacho dejan de elegir sus candidatos gratis (los de pago
+        // de la misma cuenta no se tocan).
+        if (status == .rate_limited and self.last_http_failure.rate.daily) self.markKeyDailyLimited(live);
         // CATALOGO-404: un `not_found` lo dice el PROPIO proveedor sobre su
         // propio endpoint. No es salud dudosa, es que el modelo ya no existe, y
         // reintentarlo cada orden es tiempo tirado.
@@ -2015,6 +2060,33 @@ pub const LiveLlm = struct {
         // `model_scores` y lo aprendido por si el proveedor lo repone. Un
         // redescubrimiento lo devuelve a disponible si vuelve a existir.
         if (status == .not_found) self.marcarNoDisponible(live);
+    }
+
+    /// C4: sella `api_keys.rate_limited_until` para la cuenta que recibio el
+    /// 429 diario. Best-effort como el resto de la telemetria: si el catalogo
+    /// no responde, el despacho continua — el 429 ya degrado el candidato.
+    fn markKeyDailyLimited(self: *const LiveLlm, live: Live) void {
+        const cm = self.cm orelse return;
+        if (live.key_label.len == 0) return;
+        var ft: FileTime = undefined;
+        GetSystemTimeAsFileTime(&ft);
+        const now_ms = ((@as(u64, ft.high) << 32) | ft.low) / 10000 -| 11644473600000;
+        const now_unix = @divTrunc(@as(i64, @intCast(now_ms)), 1000);
+        const until = dailyLimitedUntilUnix(self.last_http_failure.rate, now_unix);
+        const find = cm.db.prepare(
+            \\SELECT k.id FROM api_keys k JOIN providers p ON k.provider_id = p.id
+            \\WHERE p.name = ? AND k.label = ? LIMIT 1
+        ) catch return;
+        defer cm.db.finalize(find);
+        db.bindText(find, 1, live.cfg.name) catch return;
+        db.bindText(find, 2, live.key_label) catch return;
+        if (db.c.sqlite3_step(find) != db.c.SQLITE_ROW) return;
+        const key_id = db.c.sqlite3_column_int64(find, 0);
+        const upd = cm.db.prepare("UPDATE api_keys SET rate_limited_until = ? WHERE id = ?") catch return;
+        defer cm.db.finalize(upd);
+        db.bindInt(upd, 1, until) catch return;
+        db.bindInt(upd, 2, key_id) catch return;
+        _ = db.c.sqlite3_step(upd);
     }
 
     fn marcarNoDisponible(self: *const LiveLlm, live: Live) void {
@@ -3630,11 +3702,11 @@ pub const LiveLlm = struct {
                     appendChunkToBuffer(ctx.allocator, &ctx.buffer, &reasoning, ch.delta);
                     // LIVE-REASONING: replica del content_delta hacia la UI — mismo
                     // patrón de umbral que usa `emitReasoningDelta`.
-                    if (ctx.eventConn() != null) {
+                    if (ctx.eventConn()) |event_conn| {
                         try ctx.content_accum.appendSlice(ctx.allocator, ctx.buffer.items[before_len..]);
                         ctx.content_chunk_count += 1;
                         if (ctx.content_chunk_count % 8 == 0 or ctx.content_accum.items.len > 150) {
-                            emitContentDelta(ctx.eventConn().?, ctx.order_id, ctx.task_id, ctx.content_accum.items);
+                            emitContentDelta(event_conn, ctx.order_id, ctx.task_id, ctx.content_accum.items);
                             ctx.content_accum.clearRetainingCapacity();
                         }
                         // La traza de razonamiento también viaja en vivo: el
@@ -3644,7 +3716,7 @@ pub const LiveLlm = struct {
                             try ctx.reasoning_accum.appendSlice(ctx.allocator, reasoning.items[before_reasoning_len..]);
                             ctx.reasoning_chunk_count += 1;
                             if (ctx.reasoning_chunk_count % 8 == 0 or ctx.reasoning_accum.items.len > 150) {
-                                emitReasoningDelta(ctx.eventConn().?, ctx.order_id, ctx.task_id, ctx.reasoning_accum.items);
+                                emitReasoningDelta(event_conn, ctx.order_id, ctx.task_id, ctx.reasoning_accum.items);
                                 ctx.reasoning_accum.clearRetainingCapacity();
                             }
                         }
@@ -3743,16 +3815,17 @@ pub const LiveLlm = struct {
                 var event = maybe_event orelse break;
                 defer event.deinit(ctx.allocator);
 
+                const event_conn = ctx.eventConn();
                 switch (event) {
                     .content_delta => |delta| {
                         try ctx.buffer.appendSlice(ctx.allocator, delta);
                         // LIVE-REASONING: replica del content_delta hacia la UI —
                         // mismo patrón de umbral que la ruta V1.
-                        if (ctx.eventConn() != null) {
+                        if (event_conn) |conn_for_events| {
                             try ctx.content_accum.appendSlice(ctx.allocator, delta);
                             ctx.content_chunk_count += 1;
                             if (ctx.content_chunk_count % 8 == 0 or ctx.content_accum.items.len > 150) {
-                                emitContentDelta(ctx.eventConn().?, ctx.order_id, ctx.task_id, ctx.content_accum.items);
+                                emitContentDelta(conn_for_events, ctx.order_id, ctx.task_id, ctx.content_accum.items);
                                 ctx.content_accum.clearRetainingCapacity();
                             }
                         }
@@ -3760,11 +3833,11 @@ pub const LiveLlm = struct {
                     .reasoning_delta => |delta| {
                         ctx.saw_reasoning = true;
                         try reasoning.appendSlice(ctx.allocator, delta);
-                        if (ctx.eventConn() != null) {
+                        if (event_conn) |conn_for_events| {
                             try ctx.reasoning_accum.appendSlice(ctx.allocator, delta);
                             ctx.reasoning_chunk_count += 1;
                             if (ctx.reasoning_chunk_count % 8 == 0 or ctx.reasoning_accum.items.len > 150) {
-                                emitReasoningDelta(ctx.eventConn().?, ctx.order_id, ctx.task_id, ctx.reasoning_accum.items);
+                                emitReasoningDelta(conn_for_events, ctx.order_id, ctx.task_id, ctx.reasoning_accum.items);
                                 ctx.reasoning_accum.clearRetainingCapacity();
                             }
                         }
@@ -3880,10 +3953,17 @@ pub const LiveLlm = struct {
             ctx.extendDeadline(GetTickCount64() -| started_ms);
             ctx.delegating_since.store(0, .release);
         };
-        const result = if (web_tools.isWebTool(name))
-            try web_tools.execute(ctx.allocator, name, arguments, .{ .provider = ctx.web_search_provider, .key = ctx.web_search_key })
-        else
-            try ctx.tool_executor_fn.?(ctx.tool_executor_ctx, name, arguments);
+        const result = if (web_tools.isWebTool(name)) blk: {
+            // HTTPS sale sin
+            // aprobación; web_fetch a http:// sin cifrar la pide como
+            // run_command. Sin canal de aprobación no hay fetch.
+            if (try web_tools.approvalRequiredUrl(ctx.allocator, name, arguments)) |url| {
+                defer ctx.allocator.free(url);
+                const argv = [_][]const u8{url};
+                if (!try approveNativeCommand(ctx, web_tools.FETCH_TOOL_NAME, &argv, "")) return error.PermissionRequired;
+            }
+            break :blk try web_tools.execute(ctx.allocator, name, arguments, .{ .provider = ctx.web_search_provider, .key = ctx.web_search_key });
+        } else try ctx.tool_executor_fn.?(ctx.tool_executor_ctx, name, arguments);
         ctx.tools_run +|= 1;
         if (delegating) ctx.delegations_run +|= 1;
         if (browser_tools.isBrowserTool(name) or std.mem.eql(u8, name, governed_tool_executor.PROCESS_LOGS_TOOL_NAME)) return result;
@@ -4166,12 +4246,14 @@ pub const LiveLlm = struct {
     /// Cuánto se espera a que el hilo hijo se dé por enterado de la
     /// cancelación antes de rendirse y dejarlo ir.
     ///
-    /// `CancelIoEx` hace que el `recv` bloqueado devuelva error de inmediato,
-    /// pero el hilo todavía tiene que desenrollar su pila: cerrar el stream,
-    /// destruir el conector, soltar su `HttpClient`. Eso son microsegundos.
-    /// Dos segundos es margen de sobra, y no bloquea al usuario porque solo se
-    /// paga en el caso raro de que el plazo venza.
-    const CANCEL_GRACE_MS: u64 = 2000;
+    /// En Windows un `recv` bloqueado NO se despierta con `shutdown` (medido
+    /// en H5, ver `CancelSink`): si el servidor no manda más datos —una
+    /// respuesta no-stream en vuelo— el hijo solo sale cuando éste contesta.
+    /// El gracia no puede estirar eso: 800 ms recogen de sobra el desenrollado
+    /// de un stream SSE (el siguiente chunk llega en ~120 ms) y lo que no
+    /// cabe se aparca en `Orphanage`, que lo recoge en la próxima llamada.
+    /// Con 2000 ms cada «Detener» pagaba el grace entero antes de confirmar.
+    const CANCEL_GRACE_MS: u64 = 800;
 
     /// Igual que `callWithTimeout` pero con el plazo EXPLÍCITO de esta llamada.
     ///
@@ -5720,6 +5802,54 @@ test "recordHealth marca ok/fallo en model_health cuando hay health_conn (HEALTH
     try std.testing.expect(db.c.sqlite3_step(stmt) == db.c.SQLITE_ROW);
     try std.testing.expectEqual(@as(i64, 1), db.c.sqlite3_column_int64(stmt, 0)); // ok_count
     try std.testing.expectEqual(@as(i64, 1), db.c.sqlite3_column_int64(stmt, 1)); // err_count
+}
+
+test "C4: un 429 diario sella rate_limited_until solo en la cuenta que lo recibio" {
+    const allocator = std.testing.allocator;
+    var cm = try credentials.CredentialManager.init(allocator, ":memory:");
+    var cm_owned = false;
+    defer if (!cm_owned) cm.deinit();
+    try cm.addProvider("OpenRouter", "https://openrouter.ai/api/v1", "openai", true);
+    try cm.addKey("OpenRouter", "or-1", "sk-x");
+    try cm.addKey("OpenRouter", "or-2", "sk-y");
+
+    var cfg = providers.providers.ALL_PROVIDERS[0];
+    cfg.name = "OpenRouter";
+    const live = Live{ .cfg = cfg, .key = "", .model = "vendor/x:free", .key_label = "or-1" };
+    var llm = LiveLlm{
+        .allocator = allocator,
+        .lives = &.{},
+        .buffer = .empty,
+        .cm = cm,
+        .catalog_path = try allocator.dupe(u8, ":memory:"),
+    };
+    cm_owned = true;
+    defer llm.deinit();
+
+    // 429 con cupo DIARIO y reset explicito del proveedor (epoch ms, 2100).
+    llm.last_http_failure.rate.daily = true;
+    llm.last_http_failure.rate.reset_epoch_ms = 4_102_444_800_000;
+    llm.recordHealth(live, .rate_limited);
+
+    const untilOf = struct {
+        fn f(conn: db.Connection, a: std.mem.Allocator, label: []const u8) !i64 {
+            const sql = try std.fmt.allocPrint(a, "SELECT rate_limited_until FROM api_keys k JOIN providers p ON k.provider_id = p.id WHERE p.name = 'OpenRouter' AND k.label = '{s}'", .{label});
+            defer a.free(sql);
+            const stmt = try conn.prepare(sql);
+            defer conn.finalize(stmt);
+            try std.testing.expect(db.c.sqlite3_step(stmt) == db.c.SQLITE_ROW);
+            return db.c.sqlite3_column_int64(stmt, 0);
+        }
+    }.f;
+    // La cuenta sellada queda bloqueada hasta la renovacion; la otra, intacta.
+    try std.testing.expect(try untilOf(llm.cm.?.db, allocator, "or-1") > 4_000_000_000);
+    try std.testing.expectEqual(@as(i64, 0), try untilOf(llm.cm.?.db, allocator, "or-2"));
+
+    // Un rate-limit PASAJERO (sin daily) no sella nada.
+    llm.last_http_failure = .{};
+    const live2 = Live{ .cfg = cfg, .key = "", .model = "vendor/y:free", .key_label = "or-2" };
+    llm.recordHealth(live2, .rate_limited);
+    try std.testing.expectEqual(@as(i64, 0), try untilOf(llm.cm.?.db, allocator, "or-2"));
 }
 
 test "recordHealth marca timeout como fallo en model_health" {
@@ -8990,4 +9120,147 @@ test "U3-b: la descripcion de run_command lleva la nota del SO real" {
     } else {
         try std.testing.expect(std.mem.indexOf(u8, desc, "Windows") == null);
     }
+}
+
+const WebFetchApprovalArgs = struct {
+    path: []const u8,
+};
+
+fn webFetchApprovalDeny(args: WebFetchApprovalArgs) void {
+    Sleep(300);
+    var conn = db.Connection.open(std.heap.page_allocator, args.path) catch return;
+    defer conn.close();
+    const q = conn.prepare("UPDATE approvals SET resolved=1, approved=0 WHERE resolved=0") catch return;
+    defer conn.finalize(q);
+    _ = db.c.sqlite3_step(q);
+}
+
+test "CK-SEG-021: web_fetch http sin cifrar pide aprobación como run_command; https no" {
+    const a = std.testing.allocator;
+    var temp = std.testing.tmpDir(.{});
+    defer temp.cleanup();
+    const catalog = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}/catalog.db", .{temp.sub_path[0..]});
+    defer a.free(catalog);
+    const runtime_path = try runtimeDbPathForCatalog(a, catalog);
+    defer a.free(runtime_path);
+    var runtime = try db.Connection.open(a, runtime_path);
+    defer runtime.close();
+    const migrator = db.Migrator.init(a);
+    try migrator.migrate(runtime, &db.runtime_schema);
+    try runtime.exec("INSERT INTO orders(id,project_id,user_prompt,status,created_at) VALUES (9104,'webfetch','fixture','running',1)");
+
+    var ctx = LiveLlm.TimedCallCtx{
+        .allocator = a,
+        .cfg = .{
+            .name = try a.dupe(u8, "fixture"),
+            .base_url = try a.dupe(u8, "http://127.0.0.1:1"),
+            .api_style = .openai,
+            .is_free_tier = true,
+        },
+        .key = try a.dupe(u8, "k"),
+        .model = try a.dupe(u8, "m"),
+        .system_prompt = try a.dupe(u8, "s"),
+        .user_prompt = try a.dupe(u8, "u"),
+        // Copia del handle: runtime.close() es el único responsable del cierre.
+        .owned_event_conn = runtime,
+        .order_id = 9104,
+        .task_id = "webfetch-approval",
+    };
+    defer {
+        ctx.owned_event_conn = null;
+        ctx.deinit();
+    }
+
+    const args = try a.dupe(u8, "{\"url\":\"http://192.0.2.1:9/cuenta\"}");
+    defer a.free(args);
+    const path_copy = try a.dupe(u8, runtime_path);
+    defer a.free(path_copy);
+    var denier = try std.Thread.spawn(.{}, webFetchApprovalDeny, .{WebFetchApprovalArgs{ .path = path_copy }});
+    const denied = LiveLlm.nativeToolExecute(&ctx, web_tools.FETCH_TOOL_NAME, args);
+    denier.join();
+    // Sin aprobación no hay fetch: la herramienta devuelve error, no un JSON.
+    try std.testing.expectError(error.PermissionRequired, denied);
+    // La tarjeta pedía aprobar web_fetch con la URL exacta, como un comando.
+    {
+        const q = try runtime.prepare("SELECT COUNT(*) FROM approvals WHERE order_id=9104 AND resolved=1 AND args_json LIKE '%web_fetch%' AND args_json LIKE '%192.0.2.1%'");
+        defer runtime.finalize(q);
+        try std.testing.expectEqual(db.c.SQLITE_ROW, db.c.sqlite3_step(q));
+        try std.testing.expectEqual(@as(i64, 1), db.c.sqlite3_column_int64(q, 0));
+    }
+
+    // https sale sin pedir aprobación: la herramienta corre y falla en el
+    // propio fetch (host no público), sin crear ninguna aprobación nueva.
+    const https_args = try a.dupe(u8, "{\"url\":\"https://127.0.0.1/\"}");
+    defer a.free(https_args);
+    const result = try LiveLlm.nativeToolExecute(&ctx, web_tools.FETCH_TOOL_NAME, https_args);
+    defer a.free(result);
+    try std.testing.expect(std.mem.indexOf(u8, result, "\"ok\":false") != null);
+    {
+        const q = try runtime.prepare("SELECT COUNT(*) FROM approvals WHERE order_id=9104");
+        defer runtime.finalize(q);
+        try std.testing.expectEqual(db.c.SQLITE_ROW, db.c.sqlite3_step(q));
+        try std.testing.expectEqual(@as(i64, 1), db.c.sqlite3_column_int64(q, 0));
+    }
+}
+
+test "G4f streaming emits using the checked event connection in V1 and V2" {
+    // Closing the connection between two loads is legal. Check the streaming
+    // code directly so the regression does not depend on a scheduler race.
+    const source = @embedFile("live_worker.zig");
+    const starts = [_][]const u8{
+        "appendChunkToBuffer(ctx.allocator, &ctx.buffer, &reasoning, ch.delta);",
+        "var event = maybe_event orelse break;",
+    };
+    const ends = [_][]const u8{ "if (ch.finish_reason)", ".usage => {}" };
+    for (starts, ends) |start, end| {
+        const tail = source[std.mem.indexOf(u8, source, start) orelse (return error.MissingStream) ..];
+        const block = tail[0 .. std.mem.indexOf(u8, tail, end) orelse return error.MissingStreamEnd];
+        try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, block, "ctx.eventConn()"));
+    }
+}
+
+test "G4i invalid local plan retries by subscription and reports route" {
+    const a = std.testing.allocator;
+    const path = try catalogoTemporalLocal(a);
+    defer limpiarCatalogo429(a, path);
+    var live = LiveLlm.initExact(a, path, "Ollama", "llama3.1:8b") orelse return error.TestUnexpectedResult;
+    defer live.deinit();
+    var threaded = std.Io.Threaded.init(a, .{});
+    defer threaded.deinit();
+    const fixture = try arrancarJsonLocal(a, threaded.io(), std.math.maxInt(usize));
+    defer pararJsonLocal(a, fixture.ctx, fixture.hilo);
+    const url = try std.fmt.allocPrint(a, "http://127.0.0.1:{d}", .{fixture.ctx.port});
+    defer a.free(url);
+    live.lives[0].cfg.base_url = url;
+    const lp = @import("llm_planner.zig");
+    var planner_instance = lp.LlmPlanner.init(a, path);
+    planner_instance.test_live = &live;
+    var calls: usize = 0;
+    planner_instance.subscription = .{ .ctx = &calls, .planFn = struct {
+        fn plan(ctx: *anyopaque, alloc: std.mem.Allocator, _: []const u8, _: []const u8) error{OutOfMemory}!lp.SubscriptionReply {
+            const count: *usize = @ptrCast(@alignCast(ctx));
+            count.* += 1;
+            return .{ .text = try alloc.dupe(u8, "{\"kind\":\"chat\",\"reply\":\"Respuesta externa\"}") };
+        }
+    }.plan };
+    var plan = try planner_instance.backend().plan(a, "explica qué es Zig", &.{}, null);
+    defer plan.deinit();
+    try std.testing.expectEqual(@as(usize, 1), calls);
+    try std.testing.expectEqual(@as(usize, 2), fixture.ctx.peticiones.load(.seq_cst));
+    try std.testing.expect(std.mem.indexOf(u8, plan.understanding, "CLI externa") != null);
+}
+
+test "G4i forced provider without a model gives actionable failure" {
+    const a = std.testing.allocator;
+    var lp = @import("llm_planner.zig").LlmPlanner.init(a, ":memory:");
+    lp.forced_provider = "Ollama";
+    var plan = try lp.backend().plan(a, "crea hola.txt", &.{}, null);
+    defer plan.deinit();
+    try std.testing.expectEqual(@import("planner.zig").PlanKind.failed, plan.kind);
+    try std.testing.expect(std.mem.indexOf(u8, plan.understanding, "--model") != null);
+}
+
+test "G4i automatic SQL chain excludes local embedding models" {
+    for ([_][]const u8{ "all-minilm:latest", "nomic-embed-text", "demo-embed-v2" }) |model| try std.testing.expect(sqlFilterExcludes(model));
+    try std.testing.expect(!sqlFilterExcludes("smollm2:135m"));
 }

@@ -20,6 +20,7 @@
 #include "window.hpp"
 #include <chrono>
 #include <condition_variable>
+#include <cstdlib>
 #include <deque>
 #include <iostream>
 #include <memory>
@@ -743,9 +744,27 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, LPSTR pCmdLine,
   std::wstring workspaceRoot = currentLength && currentLength < 32768
                                    ? std::wstring(current, currentLength)
                                    : std::wstring();
-  if (beats::DocumentManager::IsInstallationDirectory(workspaceRoot) ||
-      beats::DocumentManager::IsBroadStartupRoot(workspaceRoot))
+  const bool broadStartup =
+      beats::DocumentManager::IsInstallationDirectory(workspaceRoot) ||
+      beats::DocumentManager::IsBroadStartupRoot(workspaceRoot);
+  if (broadStartup)
     workspaceRoot = LoadLastWorkspace(coreClient.DataDirectory());
+  // Primer arranque sin last_workspace.txt desde la
+  // instalación o una raíz amplia. Sin elección, la raíz por defecto del
+  // motor es «devagents-workspace» bajo el cwd: la carpeta del propio
+  // DevAgents. Se usa la carpeta neutra documentada
+  // %USERPROFILE%\DevAgents-proyectos (se crea si falta); el usuario la
+  // cambia cuando quiera con «Cambiar la carpeta de trabajo».
+  if (broadStartup && workspaceRoot.empty()) {
+    const std::wstring neutral =
+        beats::DocumentManager::NeutralStartupWorkspace();
+    if (!neutral.empty() &&
+        (GetFileAttributesW(neutral.c_str()) != INVALID_FILE_ATTRIBUTES ||
+         CreateDirectoryW(neutral.c_str(), nullptr) ||
+         GetLastError() == ERROR_ALREADY_EXISTS)) {
+      workspaceRoot = neutral;
+    }
+  }
   const auto activateWorkspace = [&coreClient](const std::wstring &root,
                                                std::string &error) {
     return coreClient.SetWorkspaceRoot(root, error);
@@ -846,6 +865,14 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, LPSTR pCmdLine,
   // ni de un dialogo de autorizacion (carril D7).
   std::deque<QueuedRequest> checkpointQueue;
   std::condition_variable checkpointCv;
+  // D2/H1 (25-nov): carril propio para `core.complete`. Un autocompletado o
+  // una generacion de Student puede tardar ~280 s (presupuesto total del
+  // motor); en el carril lento compartido eso dejaba sin respuesta a TODO lo
+  // demas que sale a la red —health probes, MCP, git.status, ledger, scores—
+  // durante minutos. Mismo patron que discovery/consent: sus propias
+  // completes se serializan entre si, pero ya no tapan al resto.
+  std::deque<QueuedRequest> completeQueue;
+  std::condition_variable completeCv;
   bool workerStop = false;
   auto enqueueCoreTask = [&](std::function<void()> task) {
     {
@@ -1524,7 +1551,8 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, LPSTR pCmdLine,
                                    &requestQueue, &slowCv, &slowQueue, &esLenta,
                                    &discoveryCv, &discoveryQueue, &consentCv,
                                    &consentQueue, &esDescubrimiento,
-                                   &checkpointCv, &checkpointQueue,
+                                   &checkpointCv, &checkpointQueue, &completeCv,
+                                   &completeQueue,
                                    &aw](const std::wstring &wmsg) {
       if (!beats::WebViewHost::MessageWithinBound(wmsg.size())) {
         OutputDebugStringA("[Bridge] inbound wide message exceeds 28 MiB\n");
@@ -1555,13 +1583,20 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, LPSTR pCmdLine,
       if (toWorker) {
         const bool consentir = beats::RequiresNativeConsent(msgKind);
         const bool descubrir = !consentir && esDescubrimiento(msgKind);
-        const bool lenta = !consentir && !descubrir && esLenta(msgKind);
+        // D2/H1: core.complete tiene presupuesto de minutos; va a su carril
+        // antes que al lento para no tapar health/MCP/git/ledger.
+        const bool completa =
+            !consentir && !descubrir && msgKind == "core.complete";
+        const bool lenta =
+            !consentir && !descubrir && !completa && esLenta(msgKind);
         {
           std::lock_guard<std::mutex> lock(queueMutex);
           if (consentir)
             consentQueue.push_back({rawJson, aw.hwnd, nullptr, aw.bridge});
           else if (descubrir)
             discoveryQueue.push_back({rawJson, aw.hwnd, nullptr, aw.bridge});
+          else if (completa)
+            completeQueue.push_back({rawJson, aw.hwnd, nullptr, aw.bridge});
           else if (lenta)
             slowQueue.push_back({rawJson, aw.hwnd, nullptr, aw.bridge});
           else
@@ -1571,6 +1606,8 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, LPSTR pCmdLine,
           consentCv.notify_one();
         else if (descubrir)
           discoveryCv.notify_one();
+        else if (completa)
+          completeCv.notify_one();
         else if (lenta)
           slowCv.notify_one();
         else
@@ -1750,7 +1787,7 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, LPSTR pCmdLine,
       {
         std::unique_lock<std::mutex> lock(queueMutex);
         queueCv.wait(lock, [&] { return workerStop || !requestQueue.empty(); });
-        if (workerStop && requestQueue.empty())
+        if (workerStop)
           return;
         request = std::move(requestQueue.front());
         requestQueue.pop_front();
@@ -1801,7 +1838,7 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, LPSTR pCmdLine,
       {
         std::unique_lock<std::mutex> lock(queueMutex);
         cv.wait(lock, [&] { return workerStop || !queue.empty(); });
-        if (workerStop && queue.empty())
+        if (workerStop)
           return;
         request = std::move(queue.front());
         queue.pop_front();
@@ -1835,6 +1872,11 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, LPSTR pCmdLine,
       [&]() { runLane(discoveryQueue, discoveryCv, "IN-D", "OUT-D"); });
   std::thread engineConsentWorker(
       [&]() { runLane(consentQueue, consentCv, "IN-C", "OUT-C"); });
+  // D2/H1: un solo worker para completes — se serializan entre si (mismo
+  // comportamiento que tenian en el carril lento) pero no bloquean a los
+  // demas lentos. Espera a la red igual que el carril lento.
+  std::thread engineCompleteWorker(
+      [&]() { runLane(completeQueue, completeCv, "IN-M", "OUT-M"); });
   std::thread checkpointWorker([&]() {
     // Indices de puntos de control que dejaron hosts cerrados sin limpiar
     // (mas de 7 dias); nunca los de esta sesion ni los de un host vivo.
@@ -2058,23 +2100,18 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, LPSTR pCmdLine,
   discoveryCv.notify_all();
   consentCv.notify_all();
   checkpointCv.notify_all();
-  if (engineWorker.joinable()) {
-    engineWorker.join();
-  }
-  // H4b: el carril lento se cierra igual. Puede tardar mas en volver —esta
-  // esperando a la red—, pero se le espera: dejarlo suelto seria abandonar un
-  // hilo que todavia habla con el motor mientras el proceso se apaga.
-  if (engineSlowWorker.joinable()) {
-    engineSlowWorker.join();
-  }
-  if (engineDiscoveryWorker.joinable()) {
-    engineDiscoveryWorker.join();
-  }
-  if (engineConsentWorker.joinable()) {
-    engineConsentWorker.join();
-  }
-  if (checkpointWorker.joinable()) {
-    checkpointWorker.join();
+  completeCv.notify_all();
+  std::thread *const lanes[] = {&engineWorker,          &engineSlowWorker,
+                                &engineDiscoveryWorker, &engineConsentWorker,
+                                &engineCompleteWorker,  &checkpointWorker};
+  if (!beats::JoinEngineLanes(lanes, 250)) {
+    OutputDebugStringW(L"DevAgents: se agotó el plazo de los carriles\n");
+    coreClient.StopCoreProcess(true);
+    // Un carril aún puede usar los objetos de esta pila o de la DLL. Tras
+    // pedir el cierre del motor, termina el proceso sin destruirlos.
+    const auto code = static_cast<unsigned int>(msg.wParam);
+    TerminateProcess(GetCurrentProcess(), code);
+    std::_Exit(static_cast<int>(code));
   }
 
   // Los workers ya no publican; liberar respuestas a ventanas que cerraron

@@ -284,7 +284,11 @@ a { color: var(--accent); text-decoration: none; }
    La barra del hilo conserva los tokens del tema y gana el peso visual de la
    referencia (pista de 10 px, pulgar redondeado de 6 px visibles). */
 #central-container:not(.cards-hidden) #pane-mission-container #mission-minimap { display: none !important; }
-#central-container.cards-hidden #pane-mission-container #mission-minimap { right: 12px; }
+#central-container.cards-hidden #pane-mission-container #mission-minimap { right: 4px; cursor: ns-resize; touch-action: none; }
+/* Prueba de usuario (25-nov): con el minimapa visible no hay segunda pista; el
+   minimapa ocupa el sitio de la barra y también se arrastra. */
+#central-container.cards-hidden #pane-mission-container #mission-body.has-minimap { scrollbar-width: none; }
+#central-container.cards-hidden #pane-mission-container #mission-body.has-minimap::-webkit-scrollbar { width: 0; }
 #pane-mission-container #mission-body::-webkit-scrollbar { width: 10px; }
 #pane-mission-container #mission-body::-webkit-scrollbar-track { background: transparent; }
 #pane-mission-container #mission-body::-webkit-scrollbar-thumb {
@@ -1763,8 +1767,20 @@ html[data-view='settings'] #tab-bar { display: none; }
 #model-list .model-item__name { flex: 1 1 0; }
 /* Ventanas estrechas: las tres formas de trabajar en columna. */
 html[data-bp~='760'] .modes-ways { grid-template-columns: 1fr; }
-/* Compositor: si la fila se parte, «Enviar» sigue a la derecha (maqueta .crow con .sp). */
-#mission-composer .row:has(> #btn-mission-send) { margin-left: auto; }
+/* Compositor (prueba de usuario, 25-nov): Detener, el contexto y Enviar nunca
+   se parten ni se esconden; lo que cede ancho es el lado izquierdo (Modos,
+   el chip del modelo y los chips de forma), que se recorta con puntos
+   suspensivos. Enviar es solo el icono, cuadrado como los demás botones. */
+#mission-composer .composer-actions { flex-wrap: nowrap; min-width: 0; }
+#mission-composer .composer-actions__left { flex: 1 1 auto; min-width: 0; flex-wrap: nowrap; overflow: hidden; }
+#mission-composer .composer-actions__left > * { flex-shrink: 0; }
+#mission-composer .composer-actions__left > #btn-model-picker { flex-shrink: 1; min-width: 46px; max-width: 240px; }
+#mission-composer .composer-actions__left > #btn-modes-picker { flex-shrink: 1; min-width: 44px; overflow: hidden; white-space: nowrap; }
+#mission-composer .composer-actions__left > .composer-pick > .truncate { min-width: 0; }
+#mission-composer .composer-actions__left > .composer-pick > svg { flex-shrink: 0; }
+#mission-composer .composer-actions__left > #composer-mode-chips { flex-shrink: 1; min-width: 0; flex-wrap: nowrap; overflow: hidden; }
+#mission-composer .composer-actions__right { flex: 0 0 auto; margin-left: auto; flex-wrap: nowrap; }
+#mission-composer .composer-send { width: 32px; height: 30px; padding: 0; justify-content: center; }
 /* Barra de estado como la maqueta: una sola linea, lo que no cabe se recorta. */
 .status-bar { overflow: hidden; gap: 14px; }
 .status-bar__group { min-width: 0; overflow: hidden; }
@@ -2335,6 +2351,14 @@ html[data-bp~='620'] #mission-composer { width: 100%; }
   box-shadow: inset 1px 0 0 var(--border);
   z-index: 60;
   user-select: none;
+}
+.bsplit {
+  position: absolute; left: -5px; top: 0; bottom: 0; width: 8px;
+  cursor: col-resize; z-index: 61; touch-action: none;
+}
+.bsplit:hover, .bsplit:focus-visible, .bsplit.is-dragging {
+  background: linear-gradient(to right, transparent 3px, var(--accent) 3px, var(--accent) 5px, transparent 5px);
+  outline: none;
 }
 .bbar {
   position: relative; flex: 0 0 var(--browser-bar-h, 76px);

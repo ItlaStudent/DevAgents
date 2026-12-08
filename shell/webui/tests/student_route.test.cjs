@@ -178,3 +178,15 @@ test('ronda 4: ningún rótulo de módulo pisa una parada (también con títulos
     }
   }
 });
+
+test('D3: la ruta completada marca sus paradas no-leccion como hechas', () => {
+  const all = plan.map((p) => p.topicId);
+  const m = routeModel(args(all));
+  const nonLesson = m.nodes.filter((n) => n.kind !== 'lesson');
+  assert.ok(nonLesson.length > 0);
+  assert.deepEqual(nonLesson.map((n) => n.state), nonLesson.map(() => 'done'),
+    `paradas sin marcar: ${nonLesson.map((n) => `${n.kind}:${n.state}`)}`);
+  // Y con la ruta a medias siguen como antes (no se regala el «hecho»).
+  const half = routeModel(args(all.slice(0, 3)));
+  assert.ok(half.nodes.some((n) => n.kind !== 'lesson' && n.state !== 'done'), 'paradas abiertas a medias');
+});

@@ -460,7 +460,16 @@ pub const Router = struct {
         }
         var model_id_buf: [256]u8 = undefined;
         const model_id = std.fmt.bufPrint(&model_id_buf, "{s}/{s}", .{ provider, model }) catch model;
-        const stmt = conn.prepare("SELECT COALESCE(last_err_kind,''), COALESCE(ok_count,0), COALESCE(err_count,0), last_ok_at, last_err_at FROM model_health WHERE model_id=? OR model_id=?") catch {
+        // model_health tiene una fila por
+        // (model_id, key_label) desde H8; el router leía una sola arbitraria.
+        // Se agrega como order_preflight: SUM de contadores, MAX de los
+        // últimos timestamps y last_err_kind de la fila con actividad más
+        // reciente. HAVING COUNT(*)>0 conserva el «sin fila → null».
+        const stmt = conn.prepare(
+            \\SELECT COALESCE((SELECT h2.last_err_kind FROM model_health h2 WHERE h2.model_id=? OR h2.model_id=? ORDER BY MAX(COALESCE(h2.last_ok_at,0), COALESCE(h2.last_err_at,0)) DESC LIMIT 1), ''),
+            \\       COALESCE(SUM(ok_count),0), COALESCE(SUM(err_count),0), MAX(last_ok_at), MAX(last_err_at)
+            \\FROM model_health WHERE model_id=? OR model_id=? HAVING COUNT(*) > 0
+        ) catch {
             self.allocator.free(key);
             return null;
         };
@@ -470,6 +479,14 @@ pub const Router = struct {
             return null;
         };
         db.bindText(stmt, 2, model) catch {
+            self.allocator.free(key);
+            return null;
+        };
+        db.bindText(stmt, 3, model_id) catch {
+            self.allocator.free(key);
+            return null;
+        };
+        db.bindText(stmt, 4, model) catch {
             self.allocator.free(key);
             return null;
         };
@@ -742,7 +759,8 @@ pub const Router = struct {
         const stmt = try self.catalog.prepare(if (mode == .local_only)
             \\SELECT p.id, p.name, m.id, m.model_name, 0, m.is_free, m.is_favorite, s.score,
             \\       1, 0,
-            \\       COALESCE(m.context_window, 0), COALESCE(m.latency_p50_ms, ?), m.is_generative, m.modalities
+            \\       COALESCE(m.context_window, 0), COALESCE(m.latency_p50_ms, ?), m.is_generative, m.modalities,
+            \\       0
             \\FROM models m
             \\JOIN providers p ON p.id = m.provider_id
             \\LEFT JOIN model_scores s ON s.model_id = m.id AND s.task_type = ?
@@ -751,7 +769,8 @@ pub const Router = struct {
         else
             \\SELECT p.id, p.name, m.id, m.model_name, k.id, m.is_free, m.is_favorite, s.score,
             \\       COALESCE(k.quota_limit, 1), COALESCE(k.quota_used, 0),
-            \\       COALESCE(m.context_window, 0), COALESCE(m.latency_p50_ms, ?), m.is_generative, m.modalities
+            \\       COALESCE(m.context_window, 0), COALESCE(m.latency_p50_ms, ?), m.is_generative, m.modalities,
+            \\       COALESCE(k.rate_limited_until, 0)
             \\FROM models m
             \\JOIN providers p ON p.id = m.provider_id
             \\JOIN api_keys k ON k.provider_id = p.id
@@ -776,6 +795,12 @@ pub const Router = struct {
             if (request.needs_vision and !capVisionLiveProbed(self.catalog, provider_name, model_name, self.now)) continue;
             const is_free = db.c.sqlite3_column_int(stmt, 5) == 1 and
                 catalogModelIsFree(self.catalog, provider_name, model_name);
+            // C4 (21-nov): cupo diario de GRATUITOS agotado en ESTA cuenta
+            // (429 free-models-per-day → api_keys.rate_limited_until). La fila
+            // es (modelo, clave): se salta solo la combinacion gratis+limitada —
+            // la misma cuenta con un modelo de pago y las otras cuentas del
+            // proveedor siguen entrando al ranking con normalidad.
+            if (is_free and db.c.sqlite3_column_int64(stmt, 14) > self.now) continue;
             switch (mode) {
                 .free_tier_first => {
                     if (!is_free) continue;
@@ -1413,6 +1438,39 @@ test "Auditoría 24-nov #2: un modelo marcado gratis de un proveedor sin capa gr
     }
 }
 
+test "CK-PRV-013: con todas las claves con facturación solo cuentan precio 0 o :free" {
+    const allocator = std.testing.allocator;
+    var catalog = try db.Connection.open(allocator, ":memory:");
+    defer catalog.close();
+    var migrator = db.Migrator.init(allocator);
+    try migrator.migrate(catalog, &db.catalog_schema);
+    // Proveedor free-tier con UNA clave 'billed': el flag de proveedor ya no
+    // vuelve gratis un modelo de pago; sí un ':free' o uno de precio 0.
+    try catalog.exec("INSERT INTO providers (id, name, base_url, api_style, is_free_tier) VALUES (1, 'BilledProv', 'https://billed.invalid', 'openai', 1)");
+    try catalog.exec("INSERT INTO api_keys (provider_id, label, key_ciphertext, status, billing_state) VALUES (1, 'cuenta-pro', x'00', 'active', 'billed')");
+    try catalog.exec("INSERT INTO models (id, provider_id, model_name, is_free, available) VALUES (1, 1, 'paid-model', 1, 1)");
+    try catalog.exec("INSERT INTO models (id, provider_id, model_name, is_free, available) VALUES (2, 1, 'vendor/x:free', 1, 1)");
+    try std.testing.expect(!catalogModelIsFree(catalog, "BilledProv", "paid-model"));
+    try std.testing.expect(catalogModelIsFree(catalog, "BilledProv", "vendor/x:free"));
+    // OpenRouter descubre el precio por modelo: con clave 'billed', un modelo
+    // is_free=1 (pricing 0 o :free) sigue siendo gratis.
+    try catalog.exec("INSERT INTO providers (id, name, base_url, api_style, is_free_tier) VALUES (2, 'OpenRouter', 'https://openrouter.ai/api/v1', 'openai', 1)");
+    try catalog.exec("INSERT INTO api_keys (provider_id, label, key_ciphertext, status, billing_state) VALUES (2, 'or-pro', x'00', 'active', 'billed')");
+    try catalog.exec("INSERT INTO models (id, provider_id, model_name, is_free, available) VALUES (3, 2, 'vendor/free-by-price', 1, 1)");
+    try catalog.exec("INSERT INTO models (id, provider_id, model_name, is_free, available) VALUES (4, 2, 'vendor/paid', 0, 1)");
+    try std.testing.expect(catalogModelIsFree(catalog, "OpenRouter", "vendor/free-by-price"));
+    try std.testing.expect(!catalogModelIsFree(catalog, "OpenRouter", "vendor/paid"));
+    // Clave 'free' o 'unknown' (defecto): comportamiento histórico intacto.
+    try catalog.exec("INSERT INTO providers (id, name, base_url, api_style, is_free_tier) VALUES (3, 'MixedProv', 'https://mixed.invalid', 'openai', 1)");
+    try catalog.exec("INSERT INTO api_keys (provider_id, label, key_ciphertext, status, billing_state) VALUES (3, 'a', x'00', 'active', 'billed'), (3, 'b', x'00', 'active', 'unknown')");
+    try catalog.exec("INSERT INTO models (id, provider_id, model_name, is_free, available) VALUES (5, 3, 'any-model', 1, 1)");
+    try std.testing.expect(catalogModelIsFree(catalog, "MixedProv", "any-model"));
+    // Sin claves: igual que antes.
+    try catalog.exec("INSERT INTO providers (id, name, base_url, api_style, is_free_tier) VALUES (4, 'NoKeys', 'https://nokeys.invalid', 'openai', 1)");
+    try catalog.exec("INSERT INTO models (id, provider_id, model_name, is_free, available) VALUES (6, 4, 'any-model', 1, 1)");
+    try std.testing.expect(catalogModelIsFree(catalog, "NoKeys", "any-model"));
+}
+
 test "GOBERNANZA-HIBRIDO: una etapa de pago cae al free si no hay ningun candidato de pago" {
     // El filtro por etapa es una PREFERENCIA, no una condena: sin modelos de pago
     // en el catálogo, auditar debe seguir resolviéndose con free en vez de quedarse
@@ -1615,6 +1673,38 @@ test "GOBERNANZA-FIABILIDAD: modelo flaky (ultimo ok pero historial malo) queda 
     try std.testing.expect(flaky < 0.3);
     try std.testing.expect(solid > 0.9);
     try std.testing.expect(solid > flaky);
+}
+
+test "CK-PRV-015: healthSnapshot agrega las filas de todas las claves del modelo" {
+    const allocator = std.testing.allocator;
+    var rt = try db.Connection.open(allocator, ":memory:");
+    defer rt.close();
+    const migrator = db.Migrator.init(allocator);
+    try migrator.migrate(rt, &db.runtime_schema);
+    // Dos cuentas del mismo modelo (PK model_id+key_label): la retirada solo
+    // falló; la vigente funciona. Antes el router leía UNA fila arbitraria y
+    // el auth_failed viejo podía hundir al modelo para la cuenta buena.
+    try rt.exec(
+        \\INSERT INTO model_health (model_id,key_label,ok_count,err_count,last_ok_at,last_err_at,last_err_kind)
+        \\VALUES ('Gemini/gemini-pro','cuenta-retirada',0,3,NULL,100,'auth_failed'),
+        \\       ('Gemini/gemini-pro','cuenta-vigente',5,1,300,NULL,NULL)
+    );
+    var cat = try db.Connection.open(allocator, ":memory:");
+    defer cat.close();
+    try migrator.migrate(cat, &db.catalog_schema);
+    var router = Router.init(allocator, cat, null, 1);
+    defer router.deinitHealthCache();
+    router.setHealthConn(rt);
+    const snap = router.healthSnapshot("Gemini", "gemini-pro").?;
+    try std.testing.expectEqual(@as(i64, 5), snap.ok);
+    try std.testing.expectEqual(@as(i64, 4), snap.err);
+    try std.testing.expectEqual(@as(?i64, 300), snap.last_ok_at);
+    try std.testing.expectEqual(@as(?i64, 100), snap.last_err_at);
+    // La fila con actividad más reciente (la vigente, ok a los 300 s) no tiene
+    // error propio: el auth_failed viejo no la define.
+    try std.testing.expectEqualStrings("", snap.status);
+    // Sin filas sigue siendo null (no un snapshot vacío con ceros).
+    try std.testing.expect(router.healthSnapshot("Gemini", "otro-modelo") == null);
 }
 
 test "P8: cero éxitos registrados NUNCA ordena delante de un historial real" {
@@ -2248,7 +2338,35 @@ pub fn catalogModelIsFree(catalog: db.Connection, provider: []const u8, model: [
     if (db.c.sqlite3_step(stmt) != db.c.SQLITE_ROW or db.c.sqlite3_column_int(stmt, 0) != 1) return false;
     if (db.c.sqlite3_column_int(stmt, 1) != 1) return false;
     if (std.ascii.eqlIgnoreCase(provider, "OpenCode")) return model_roster.isOpenCodeKnownFree(model);
+    // Si TODAS las claves activas del proveedor están marcadas
+    // «con facturación», el flag de proveedor ya no basta — solo cuenta como
+    // gratis lo que tiene evidencia de precio 0 por modelo: el sufijo ':free'
+    // o un proveedor que descubre el precio por modelo (OpenRouter, donde
+    // models.is_free ya sale de pricing==0 o ':free').
+    if (providerKeysAllBilled(catalog, provider)) {
+        if (std.mem.indexOf(u8, model, ":free") != null) return true;
+        return std.ascii.eqlIgnoreCase(provider, "OpenRouter");
+    }
     return true;
+}
+
+/// True si el proveedor tiene al menos una clave activa y TODAS
+/// las activas tienen billing_state='billed'. Claves 'free'/'unknown' o
+/// ausencia de claves devuelven false (comportamiento histórico).
+fn providerKeysAllBilled(catalog: db.Connection, provider: []const u8) bool {
+    const stmt = catalog.prepare(
+        \\SELECT
+        \\  SUM(CASE WHEN k.billing_state = 'billed' THEN 1 ELSE 0 END),
+        \\  COUNT(*)
+        \\FROM api_keys k JOIN providers p ON k.provider_id = p.id
+        \\WHERE p.name = ? AND k.status = 'active'
+    ) catch return false;
+    defer catalog.finalize(stmt);
+    db.bindText(stmt, 1, provider) catch return false;
+    if (db.c.sqlite3_step(stmt) != db.c.SQLITE_ROW) return false;
+    const billed = db.c.sqlite3_column_int64(stmt, 0);
+    const total = db.c.sqlite3_column_int64(stmt, 1);
+    return total > 0 and billed == total;
 }
 
 /// E5.11 (D-C1): por qué un par (provider, model) no puede abrir el modo
@@ -2705,4 +2823,79 @@ test "CK-PRV-004 C4 router excludes a veto independently of selector visibility"
     }
     try std.testing.expectEqual(@as(usize, 1), ranked.items.len);
     try std.testing.expectEqualStrings("hidden", ranked.items[0].model_name);
+}
+
+test "C4: el cupo diario de gratis agotado excluye solo la cuenta limitada" {
+    const a = std.testing.allocator;
+    var c = try db.Connection.open(a, ":memory:");
+    defer c.close();
+    try db.Migrator.init(a).migrate(c, &db.catalog_schema);
+    try @import("spend_budget.zig").autorizar(c, 100);
+    try c.exec("INSERT INTO providers(id,name,base_url,api_style,is_free_tier,enabled) VALUES" ++
+        "(1,'OpenRouter','https://openrouter.ai/api/v1','openai',1,1),(2,'Pagado','https://pagado/v1','openai',0,1)");
+    try c.exec("INSERT INTO api_keys(id,provider_id,label,key_ciphertext,quota_limit,quota_used,status) VALUES" ++
+        "(1,1,'or-limitada',X'00',100,0,'active'),(2,1,'or-sana',X'00',100,0,'active'),(3,2,'pagada',X'00',100,0,'active')");
+    try c.exec("INSERT INTO models(provider_id,model_name,is_free,available) VALUES" ++
+        "(1,'vendor/x:free',1,1),(1,'vendor/pagado',0,1),(2,'otro/pagado',0,1)");
+    const now: i64 = 1_800_000_000;
+    // Solo la primera cuenta de OpenRouter tiene el cupo diario sellado.
+    try c.exec("UPDATE api_keys SET rate_limited_until = 1900000000 WHERE id = 1");
+
+    var r = Router.init(a, c, null, now);
+    defer r.deinitHealthCache();
+    {
+        var ranked = try r.rankCandidates(.{ .task_type = .programar, .required_context = 0 });
+        defer {
+            for (ranked.items) |v| v.deinit(a);
+            ranked.deinit(a);
+        }
+        var free_seen = false;
+        var paid_openrouter = false;
+        var paid_other = false;
+        for (ranked.items) |v| {
+            if (std.mem.eql(u8, v.model_name, "vendor/x:free")) {
+                free_seen = true;
+                try std.testing.expect(v.is_free);
+                // La fila que queda es la de la cuenta SANA (id 2), no la limitada.
+                try std.testing.expectEqual(@as(i64, 2), v.api_key_id);
+            }
+            if (std.mem.eql(u8, v.model_name, "vendor/pagado")) paid_openrouter = true;
+            if (std.mem.eql(u8, v.model_name, "otro/pagado")) paid_other = true;
+        }
+        try std.testing.expect(free_seen);
+        try std.testing.expect(paid_openrouter);
+        try std.testing.expect(paid_other);
+    }
+    // Con TODAS las cuentas del proveedor selladas, el gratuito desaparece del
+    // ranking; los modelos de pago de las mismas cuentas siguen dentro.
+    try c.exec("UPDATE api_keys SET rate_limited_until = 1900000000 WHERE provider_id = 1");
+    {
+        var ranked = try r.rankCandidates(.{ .task_type = .programar, .required_context = 0 });
+        defer {
+            for (ranked.items) |v| v.deinit(a);
+            ranked.deinit(a);
+        }
+        var free_seen = false;
+        var paid_openrouter = false;
+        for (ranked.items) |v| {
+            if (std.mem.eql(u8, v.model_name, "vendor/x:free")) free_seen = true;
+            if (std.mem.eql(u8, v.model_name, "vendor/pagado")) paid_openrouter = true;
+        }
+        try std.testing.expect(!free_seen);
+        try std.testing.expect(paid_openrouter);
+    }
+    // Y una vez pasada la renovacion (until en el pasado), vuelve a entrar.
+    try c.exec("UPDATE api_keys SET rate_limited_until = 1 WHERE provider_id = 1");
+    {
+        var ranked = try r.rankCandidates(.{ .task_type = .programar, .required_context = 0 });
+        defer {
+            for (ranked.items) |v| v.deinit(a);
+            ranked.deinit(a);
+        }
+        var free_seen = false;
+        for (ranked.items) |v| {
+            if (std.mem.eql(u8, v.model_name, "vendor/x:free")) free_seen = true;
+        }
+        try std.testing.expect(free_seen);
+    }
 }

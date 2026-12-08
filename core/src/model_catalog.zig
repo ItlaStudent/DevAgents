@@ -107,6 +107,7 @@ pub const ModelCatalog = struct {
         defer result.deinit(allocator);
         try result.appendSlice(allocator, "Provider | Model | Context | Free | Available | Favorite\n");
         try result.appendSlice(allocator, "-------|-------|-------|------|----------|----------\n");
+        const header_len = result.items.len;
         while (db.c.sqlite3_step(@as(?*db.c.sqlite3_stmt, stmt)) == db.c.SQLITE_ROW) {
             const provider = db.c.sqlite3_column_text(stmt, 0);
             const model = db.c.sqlite3_column_text(stmt, 1);
@@ -127,6 +128,7 @@ pub const ModelCatalog = struct {
             defer allocator.free(line);
             try result.appendSlice(allocator, line);
         }
+        if (result.items.len == header_len) try result.appendSlice(allocator, "Catálogo vacío. Ejecuta devagents models discover. Para proveedores de nube, añade una clave en Configuración › Proveedores.\n");
         // Sentinel-terminated: el C API expone esto como [*:0]u8; sin el 0 final,
         // strlen/QString::fromUtf8 leen más allá del buffer → basura (������).
         return result.toOwnedSliceSentinel(allocator, 0);
@@ -964,4 +966,13 @@ test "CK-PRV-004 C2 discovery persists output capability metadata" {
     defer c.db.finalize(stmt);
     try std.testing.expectEqual(db.c.SQLITE_ROW, db.c.sqlite3_step(stmt));
     try std.testing.expectEqual(@as(c_int, 0), db.c.sqlite3_column_int(stmt, 0));
+}
+
+test "G4i empty catalog points to discovery" {
+    const a = std.testing.allocator;
+    var catalog = try ModelCatalog.init(a, ":memory:");
+    defer catalog.deinit();
+    const models = try catalog.listModels(a);
+    defer a.free(models);
+    try std.testing.expect(std.mem.indexOf(u8, models, "devagents models discover") != null);
 }

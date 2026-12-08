@@ -2,7 +2,22 @@
 #define BEATS_CORE_DISPATCH_HPP
 #include "core_client.hpp"
 #include <memory>
+#include <thread>
 namespace beats {
+// All lanes share one deadline. Joining signaled threads just reclaims their
+// handles. A timed-out lane still owns references into WinMain.
+template <size_t N>
+bool JoinEngineLanes(std::thread *const (&lanes)[N], DWORD timeout) {
+  HANDLE handles[N];
+  for (size_t i = 0; i < N; ++i)
+    handles[i] = lanes[i]->native_handle();
+  if (WaitForMultipleObjects(N, handles, TRUE, timeout) != WAIT_OBJECT_0)
+    return false;
+  for (auto *lane : lanes)
+    lane->join();
+  return true;
+}
+
 // A timed-out caller releases ownership; the queued task retains it until the
 // existing core worker consumes it. Stop never waits for that worker to drain.
 inline CoreResult

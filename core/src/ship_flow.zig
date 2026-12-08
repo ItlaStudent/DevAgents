@@ -22,6 +22,9 @@ const db = @import("db.zig");
 const health = @import("health.zig");
 const providers = @import("providers");
 const issues = @import("issues.zig");
+const confined_fs = @import("confined_fs.zig");
+
+pub const git_credential_timeout_message = "Git no respondió al pedir credenciales en 5 s; revisa el gestor de credenciales o vuelve a intentarlo";
 
 const gh_mod = providers.github;
 const gitea_mod = providers.gitea;
@@ -107,6 +110,75 @@ fn runOk(
         return fail;
     }
     return cap;
+}
+
+fn stageShipChanges(gh: *gh_mod.GitHubConnector, worktree: []const u8) !bool {
+    const a = gh.allocator;
+    var status = try runOk(gh, &.{ "git", "status", "--porcelain=v1", "-z", "--no-renames", "--untracked-files=all", "--", "." }, worktree, error.GitFailed, "git status");
+    defer status.deinit(a);
+    var paths: std.ArrayList(u8) = .empty;
+    defer paths.deinit(a);
+    // Tracked paths with a temporary's name were put in the index by the user:
+    // they are staged in their own git add, outside the temporary exclusion.
+    var tracked_saves: std.ArrayList(u8) = .empty;
+    defer tracked_saves.deinit(a);
+    var staged = false;
+    var records = std.mem.splitScalar(u8, status.stdout, 0);
+    while (records.next()) |record| {
+        if (record.len == 0 and records.peek() == null) break;
+        if (record.len < 4 or record[2] != ' ' or records.peek() == null) {
+            gh.setLastError("", "git status devolvió un registro incompleto");
+            return error.GitFailed;
+        }
+        const path = record[3..];
+        const untracked = std.mem.eql(u8, record[0..2], "??");
+        const save_name = confined_fs.isSaveTemporaryName(std.fs.path.basenamePosix(path));
+        if (untracked and save_name) continue;
+        if (!untracked and record[0] != ' ') staged = true;
+        if (record[1] == ' ') continue;
+        // Stage only the paths from this snapshot. A save started after status
+        // cannot enter the index, and the user's staged paths need no reset.
+        const list = if (save_name) &tracked_saves else &paths;
+        try list.appendSlice(a, ":(top,literal)");
+        try list.appendSlice(a, path);
+        try list.append(a, 0);
+    }
+    if (paths.items.len == 0 and tracked_saves.items.len == 0) return staged;
+    if (paths.items.len != 0) {
+        // G5R10-02: a deleted tracked file that is now a directory yields a
+        // pathspec that also covers its descendants; the exclusion keeps the
+        // generator's temporaries inside it out of the index.
+        try paths.appendSlice(a, ":(top,exclude,glob)**/" ++ confined_fs.save_temporary_glob);
+        try paths.append(a, 0);
+        try addPathspecs(gh, worktree, paths.items);
+    }
+    if (tracked_saves.items.len != 0) try addPathspecs(gh, worktree, tracked_saves.items);
+    return true;
+}
+
+fn addPathspecs(gh: *gh_mod.GitHubConnector, worktree: []const u8, pathspecs: []const u8) !void {
+    const a = gh.allocator;
+    // A file keeps the whole update in a single git add and avoids the
+    // command-line and subprocess stdin size limits.
+    const io = std.Io.Threaded.global_single_threaded.io();
+    var temp: [4096]u8 = undefined;
+    const len = @import("platform.zig").tempPath(temp.len, &temp);
+    if (len == 0 or len >= temp.len) return error.GitFailed;
+    const path = try confined_fs.siblingTemporary(a, temp[0..len]);
+    defer a.free(path);
+    const cwd = std.Io.Dir.cwd();
+    var flags: std.Io.Dir.CreateFileOptions = .{ .exclusive = true };
+    if (@import("builtin").os.tag != .windows) flags.permissions = @enumFromInt(0o600);
+    const file = try cwd.createFile(io, path, flags);
+    defer cwd.deleteFile(io, path) catch |err| std.log.warn("no se pudo retirar la lista de git add: {s}", .{@errorName(err)});
+    {
+        defer file.close(io);
+        try file.writeStreamingAll(io, pathspecs);
+    }
+    const pathspec = try std.fmt.allocPrint(a, "--pathspec-from-file={s}", .{path});
+    defer a.free(pathspec);
+    var add = try runOk(gh, &.{ "git", "add", "-A", pathspec, "--pathspec-file-nul" }, worktree, error.GitFailed, "git add -A");
+    add.deinit(a);
 }
 
 /// stdout recortado, en memoria propia del llamador.
@@ -593,7 +665,10 @@ pub fn resolveForgeAuth(gh: *gh_mod.GitHubConnector, allocator: std.mem.Allocato
 
     const input = try std.fmt.allocPrint(allocator, "protocol=https\nhost={s}\n\n", .{host});
     defer allocator.free(input);
-    var cap = gh.captureInput(&[_][]const u8{ "git", "credential", "fill" }, null, input, gh_mod.GIT_GUARD_ENV) catch return null;
+    var cap = gh.captureInput(&[_][]const u8{ "git", "credential", "fill" }, null, input, gh_mod.GIT_GUARD_ENV) catch |err| switch (err) {
+        error.Timeout => return error.GitCredentialTimeout,
+        else => return err,
+    };
     defer cap.deinit(gh.allocator);
     defer @memset(cap.stdout, 0);
     if (cap.exit_code != 0) return null;
@@ -705,17 +780,11 @@ pub fn shipOrderWithOptions(
 
     // 4. Árbol sucio → commit. "Ship" significa empaquetar el trabajo: el diff
     //    que el usuario aprobó/revisó se sella en la rama antes de empujarla.
-    {
-        var cap = try runOk(gh, &[_][]const u8{ "git", "status", "--porcelain" }, worktree, error.GitFailed, "git status");
-        defer cap.deinit(gh.allocator);
-        if (std.mem.trim(u8, cap.stdout, " \t\r\n").len > 0) {
-            var add = try runOk(gh, &[_][]const u8{ "git", "add", "-A" }, worktree, error.GitFailed, "git add -A");
-            add.deinit(gh.allocator);
-            const msg = try prTitle(gh.allocator, order_db_id, prompt);
-            defer gh.allocator.free(msg);
-            var com = try runOk(gh, &[_][]const u8{ "git", "commit", "-m", msg }, worktree, error.GitFailed, "git commit");
-            com.deinit(gh.allocator);
-        }
+    if (try stageShipChanges(gh, worktree)) {
+        const msg = try prTitle(gh.allocator, order_db_id, prompt);
+        defer gh.allocator.free(msg);
+        var com = try runOk(gh, &[_][]const u8{ "git", "commit", "-m", msg }, worktree, error.GitFailed, "git commit");
+        com.deinit(gh.allocator);
     }
 
     // 5. Push: la rama tiene que existir en remoto para que el PR la referencie.
@@ -742,7 +811,11 @@ pub fn shipOrderWithOptions(
     if (use_rest) {
         const transport = gitea.?;
         provider = @tagName(remote.forge);
-        if (transport.auth_header == null) transport.auth_header = try resolveForgeAuth(gh, transport.allocator, remote.forge, remote.host);
+        if (transport.auth_header == null) transport.auth_header = resolveForgeAuth(gh, transport.allocator, remote.forge, remote.host) catch |err| blk: {
+            if (err != error.GitCredentialTimeout or remote.forge != .gitea) return err;
+            note = git_credential_timeout_message;
+            break :blk null;
+        };
         if (transport.auth_header == null) {
             if (remote.forge != .gitea) return error.ForgeUnauthorized;
             manual = true;
@@ -1110,6 +1183,7 @@ const ScriptEntry = struct {
     stderr: []const u8 = "",
     /// Marca la llamada como fallo de SPAWN (gh no existe) en vez de exit!=0.
     spawn_fail: bool = false,
+    timeout: bool = false,
 };
 
 /// Estado global del runner guionado. Los tests de un binario Zig corren en
@@ -1157,6 +1231,7 @@ fn logCallEntry(joined: []u8, env_owned: []u8) !void {
 fn scriptedOr127(allocator: std.mem.Allocator, joined: []const u8) anyerror!gh_mod.CmdCapture {
     for (script) |e| {
         if (std.mem.indexOf(u8, joined, e.match) != null) {
+            if (e.timeout) return error.Timeout;
             if (e.spawn_fail) return error.SpawnFailed;
             return .{
                 .exit_code = e.exit,
@@ -1520,7 +1595,7 @@ fn ship_flow_ship(allocator: std.mem.Allocator, conn: db.Connection, gh: *gh_mod
 
 test "ship: árbol sucio se commitea antes del push" {
     var entries = HAPPY_SCRIPT;
-    entries[5].stdout = " M app.js\n?? nuevo.txt\n";
+    entries[5].stdout = " M app.js\x00?? nuevo.txt\x00";
     resetScript(&entries);
     defer resetScript(&.{});
     const allocator = std.testing.allocator;
@@ -1537,6 +1612,7 @@ test "ship: árbol sucio se commitea antes del push" {
     const calls = try callsJoined(allocator);
     defer allocator.free(calls);
     const i_add = std.mem.indexOf(u8, calls, "git add -A").?;
+    try std.testing.expect(callsContain(calls, "git add -A --pathspec-from-file="));
     const i_com = std.mem.indexOf(u8, calls, "git commit -m DevAgents #7").?;
     const i_push = std.mem.indexOf(u8, calls, "git push").?;
     try std.testing.expect(i_add < i_com and i_com < i_push);
@@ -1752,6 +1828,21 @@ test "ship: git REAL en repo temporal — rama creada, commit sellado, push sin 
     var gitea = fakeGitea();
     defer gitea.deinit();
 
+    const io = std.testing.io;
+    try tmp.dir.writeFile(io, .{ .sub_path = "ordinary.txt", .data = "ship this" });
+    const staged = try confined_fs.siblingTemporary(allocator, "target.txt");
+    defer allocator.free(staged);
+    const unstaged = try confined_fs.siblingTemporary(allocator, "target.txt");
+    defer allocator.free(unstaged);
+    try tmp.dir.writeFile(io, .{ .sub_path = staged, .data = "already staged" });
+    var stage_temp = try runOk(&gh, &.{ "git", "add", "--", staged }, dir, error.GitFailed, "stage fixture");
+    stage_temp.deinit(allocator);
+    var root = try confined_fs.Root.initMutation(allocator, dir);
+    defer root.deinit();
+    var active = try root.openMutation(unstaged, .exclusive_temporary);
+    defer active.deinit();
+    try active.writeAll("still saving");
+
     // Remote inalcanzable: el push REAL debe fallar — el error es GitPushFailed
     // con stderr de git (connection refused), nunca exit 0.
     const res = shipOrder(allocator, conn, &gh, &gitea, 7, "cambio", dir);
@@ -1767,8 +1858,113 @@ test "ship: git REAL en repo temporal — rama creada, commit sellado, push sin 
     var br = try gh_mod.runCmdCaptureWin32(allocator, &.{ "git", "-C", dir, "branch", "--list", "devagents/orden-7" }, null);
     defer br.deinit(allocator);
     try std.testing.expect(std.mem.indexOf(u8, br.stdout, "devagents/orden-7") != null);
+    try tmp.dir.access(io, unstaged, .{});
+    try tmp.dir.access(io, staged, .{});
+    var files = try runOk(&gh, &.{ "git", "ls-tree", "--name-only", "HEAD" }, dir, error.GitFailed, "inspect fixture commit");
+    defer files.deinit(allocator);
+    var paths = std.mem.tokenizeAny(u8, files.stdout, "\r\n");
+    try std.testing.expectEqualStrings(staged, paths.next().?);
+    try std.testing.expectEqualStrings("ordinary.txt", paths.next().?);
+    try std.testing.expect(paths.next() == null);
     // Y la fila NO se insertó: ship falló antes del PR — nada queda fingido.
     try std.testing.expectEqual(@as(i64, 0), try countPrRows(conn));
+}
+
+test "G4h ship keeps tracked and staged save names and only ignores untracked temporaries" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(dir);
+    var gh = gh_mod.GitHubConnector.init(a, null);
+    defer gh.deinit();
+    const tracked = try confined_fs.siblingTemporary(a, "target.txt");
+    defer a.free(tracked);
+    const staged = try confined_fs.siblingTemporary(a, "target.txt");
+    defer a.free(staged);
+    const orphan = try confined_fs.siblingTemporary(a, "nest/target.txt");
+    defer a.free(orphan);
+    const notes = "nest/.devagents-save-notas.tmp";
+
+    var init = try runOk(&gh, &.{ "git", "init" }, dir, error.GitFailed, "git init");
+    init.deinit(a);
+    try tmp.dir.writeFile(io, .{ .sub_path = tracked, .data = "tracked" });
+    var add = try runOk(&gh, &.{ "git", "add", "--", tracked }, dir, error.GitFailed, "git add tracked fixture");
+    add.deinit(a);
+    var initial = try runOk(&gh, &.{ "git", "-c", "user.name=fixture", "-c", "user.email=fixture@example.invalid", "-c", "commit.gpgsign=false", "commit", "-m", "init" }, dir, error.GitFailed, "git commit fixture");
+    initial.deinit(a);
+
+    try tmp.dir.createDir(io, "nest", .default_dir);
+    try tmp.dir.writeFile(io, .{ .sub_path = orphan, .data = "untracked temporary" });
+    try std.testing.expect(!try stageShipChanges(&gh, dir));
+    try tmp.dir.writeFile(io, .{ .sub_path = staged, .data = "user staged" });
+    var add_user = try runOk(&gh, &.{ "git", "add", "--", staged }, dir, error.GitFailed, "git add staged fixture");
+    add_user.deinit(a);
+    try std.testing.expect(try stageShipChanges(&gh, dir));
+
+    try tmp.dir.writeFile(io, .{ .sub_path = tracked, .data = "tracked edit" });
+    try tmp.dir.writeFile(io, .{ .sub_path = notes, .data = "user notes" });
+    try std.testing.expect(try stageShipChanges(&gh, dir));
+    var diff = try runOk(&gh, &.{ "git", "diff", "--cached", "--name-only", "-z" }, dir, error.GitFailed, "git diff --cached");
+    defer diff.deinit(a);
+    var changed = std.mem.tokenizeScalar(u8, diff.stdout, 0);
+    var count: usize = 0;
+    while (changed.next()) |name| : (count += 1) {
+        try std.testing.expect(std.mem.eql(u8, name, tracked) or std.mem.eql(u8, name, staged) or std.mem.eql(u8, name, notes));
+    }
+    try std.testing.expectEqual(@as(usize, 3), count);
+    try tmp.dir.access(io, orphan, .{});
+    try tmp.dir.access(io, notes, .{});
+}
+
+test "G5R10-02 ship keeps temporaries out when a tracked file becomes a directory" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(dir);
+    var gh = gh_mod.GitHubConnector.init(a, null);
+    defer gh.deinit();
+
+    var init = try runOk(&gh, &.{ "git", "init" }, dir, error.GitFailed, "git init");
+    init.deinit(a);
+    try tmp.dir.writeFile(io, .{ .sub_path = "pkg", .data = "tracked file" });
+    var add = try runOk(&gh, &.{ "git", "add", "--", "pkg" }, dir, error.GitFailed, "git add pkg");
+    add.deinit(a);
+    var initial = try runOk(&gh, &.{ "git", "-c", "user.name=fixture", "-c", "user.email=fixture@example.invalid", "-c", "commit.gpgsign=false", "commit", "-m", "init" }, dir, error.GitFailed, "git commit fixture");
+    initial.deinit(a);
+
+    // `pkg` passes from a tracked file to a directory with a temporary in it.
+    try tmp.dir.deleteFile(io, "pkg");
+    try tmp.dir.createDirPath(io, "pkg/sub");
+    const temporary = try confined_fs.siblingTemporary(a, "pkg/sub/target.txt");
+    defer a.free(temporary);
+    const top_temporary = try confined_fs.siblingTemporary(a, "pkg/target.txt");
+    defer a.free(top_temporary);
+    const notes = "pkg/.devagents-save-notas.tmp";
+    try tmp.dir.writeFile(io, .{ .sub_path = temporary, .data = "saving" });
+    try tmp.dir.writeFile(io, .{ .sub_path = top_temporary, .data = "saving" });
+    try tmp.dir.writeFile(io, .{ .sub_path = notes, .data = "user notes" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "pkg/real.txt", .data = "real" });
+    try std.testing.expect(try stageShipChanges(&gh, dir));
+
+    var diff = try runOk(&gh, &.{ "git", "diff", "--cached", "--name-only", "-z" }, dir, error.GitFailed, "git diff --cached");
+    defer diff.deinit(a);
+    var changed = std.mem.tokenizeScalar(u8, diff.stdout, 0);
+    var seen_notes = false;
+    var seen_real = false;
+    var seen_pkg = false;
+    while (changed.next()) |name| {
+        try std.testing.expect(!confined_fs.isSaveTemporaryName(std.fs.path.basenamePosix(name)));
+        seen_notes = seen_notes or std.mem.eql(u8, name, notes);
+        seen_real = seen_real or std.mem.eql(u8, name, "pkg/real.txt");
+        seen_pkg = seen_pkg or std.mem.eql(u8, name, "pkg");
+    }
+    try std.testing.expect(seen_notes and seen_real and seen_pkg);
+    try tmp.dir.access(io, temporary, .{});
+    try tmp.dir.access(io, top_temporary, .{});
 }
 
 // ────────────────────────── guardia anti-prompt ──────────────────────────
@@ -2972,4 +3168,43 @@ test "CK-COMP-022: Gitea directo acepta 201 en el PATCH de la enmienda" {
 
     try std.testing.expect(res.amended);
     try std.testing.expectEqual(@as(i64, 1), try countPrRows(conn));
+}
+
+test "G4f forge auth reports a credential timeout before polling without auth" {
+    const Capture = struct {
+        fn run(_: std.mem.Allocator, _: []const []const u8, _: ?[]const u8, _: ?[]const u8, _: ?[]const []const u8) anyerror!gh_mod.CmdCapture {
+            return error.Timeout;
+        }
+    };
+    const a = std.testing.allocator;
+    var gh = gh_mod.GitHubConnector.init(a, null);
+    defer gh.deinit();
+    gh.capture_full_fn = Capture.run;
+    try std.testing.expectError(error.GitCredentialTimeout, resolveForgeAuth(&gh, a, .github, "g4f.invalid"));
+}
+
+test "G4g Gitea REST returns compare and a readable credential timeout after push" {
+    var entries = GITEA_SCRIPT;
+    entries[7].timeout = true;
+    resetScript(&entries);
+    defer resetScript(&.{});
+    const a = std.testing.allocator;
+    var conn = try testConn();
+    defer conn.close();
+    var gh = fakeGhFull();
+    defer gh.deinit();
+    gh.rest_enabled = true;
+    var transport = fakeGitea();
+    defer transport.deinit();
+    var res = try ship_flow_ship(a, conn, &gh, &transport);
+    defer res.deinit(a);
+    try std.testing.expect(res.manual);
+    try std.testing.expectEqualStrings("https://git.4stra.dev/Astra/DevAgents-Beats/compare", res.url);
+    try std.testing.expectEqualStrings(git_credential_timeout_message, res.note.?);
+    try std.testing.expectEqual(@as(i64, 0), try countPrRows(conn));
+    const calls = try callsJoined(a);
+    defer a.free(calls);
+    const pushed = std.mem.indexOf(u8, calls, "git push -u origin") orelse return error.TestUnexpectedResult;
+    const credential = std.mem.indexOf(u8, calls, "git credential fill") orelse return error.TestUnexpectedResult;
+    try std.testing.expect(pushed < credential);
 }

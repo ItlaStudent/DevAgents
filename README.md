@@ -1,20 +1,31 @@
 # DevAgents
 
-[Español](README.es.md)
+![DevAgents](docs/img/devagents-portada.png)
 
-**DevAgents is a free, open-source agentic development environment (ADE) in beta.** The graphical app is for 64-bit Windows 10/11; the engine, CLI, and MCP server also run on Linux. Work with one model in Direct mode or distribute an order across several models in Orchestrated and Hive modes. Capabilities and their limits are listed below.
+**Run one agent or coordinate a team with reviewable results.**
 
-> **Documentation snapshot: 23 Nov 2026.** The source code is public under Apache-2.0; there are no published binaries or installer yet: today you build from source. An installable package has been built and tested on the development machine; a clean-machine walkthrough is pending. [Package report](docs/evidencia/FASE0-20261110/T4-informe-20261113.txt).
+[![License Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-blue)](LICENSE)
+![Windows 10/11](https://img.shields.io/badge/desktop-Windows%2010%2F11-blue)
+![Version 0.1.0 beta](https://img.shields.io/badge/version-0.1.0%20beta-amber)
 
-![DevAgents — multi-agent orchestrator, local and verifiable](docs/img/devagents-portada.png)
+[Español](README.es.md) · **English**
 
-![DevAgents app mockup](docs/img/devagents-maqueta.png)
+DevAgents is a free, open-source agentic development environment for 64-bit Windows 10/11, with an engine, CLI, and MCP server that also run on Linux.
 
-![Orchestration diagram: one central agent distributes work across models and agents](docs/img/devagents-esquema.png)
+> **Documentation snapshot: 30 Nov 2026.** Build from source. The development package has been tested on the development machine, with clean-machine installation still pending. [Package report](docs/evidencia/FASE0-20261110/T4-informe-20261113.txt)
 
-[App screenshot](docs/img/devagents-cabina.png), taken on 10 Nov 2026 on the development machine.
+![DevAgents desktop with a project, a Direct conversation, and context controls](docs/img/readme-cabina.png)
 
-The graphical interface is available in English and Spanish (chosen in Settings); the CLI help also answers in English with `DEVAGENTS_LANG=en`, although the rest of the CLI output remains in Spanish.
+Screenshots from the Windows debug app on 30 Nov 2026 with a sample project. The conversation and Codex turn use local test doubles. The lesson shows a guided Student lesson generated from the sample project.
+
+| | |
+| --- | --- |
+| **Direct with Codex**<br>See the external agent’s activity while a turn runs.<br>[![Live Codex activity in Direct mode](docs/img/readme-directo.png)](docs/img/readme-directo.png) | **Student route**<br>Follow the map of lessons, practice, and checkpoints.<br>[![Student learning route](docs/img/readme-student-ruta.png)](docs/img/readme-student-ruta.png) |
+| **Student lesson**<br>Work through a topic step by step with excerpts from the project.<br>[![Student lesson with a source excerpt](docs/img/readme-student-leccion.png)](docs/img/readme-student-leccion.png) | **Governance and budget**<br>Choose how models are routed and set an allowance for paid calls.<br>[![Governance and budget settings](docs/img/readme-gobernanza.png)](docs/img/readme-gobernanza.png) |
+
+**Also:** [User guide](docs/USER-GUIDE.md) · [Change history](https://github.com/ItlaStudent/DevAgents/commits/main/)
+
+The desktop interface, including Student, is available in English and Spanish. CLI help is available in English with `DEVAGENTS_LANG=en`. The CLI and MCP language limits are listed below.
 
 ## What you can do today
 
@@ -24,15 +35,16 @@ The graphical interface is available in English and Spanish (chosen in Settings)
 - **Best of N**: compare solutions from several providers in separate spaces.
 - **DevAgents mode**: the main agent delegates independent parts to subagents.
 - **APIs and local models**: register API providers and connect Ollama.
-- **External CLIs**: use Claude Code, Codex, Gemini CLI, or OpenCode with their configuration and model access.
+- **External agents**: use Codex, Claude Code, OpenCode, or Gemini CLI in Direct mode with live activity and an alert after 15 seconds without events. Codex can request approval during its turn through `codex app-server`.
 - **Accounts and project rules**: isolated Codex and Claude Code accounts, quota rotation, and editable project rules.
 - **Native MCP and CLI**: `devagents-mcp.exe` over stdio and `devagents.exe` as the CLI, with files, terminal, Git, plans, and spaces.
-- **Agent browser**: tools to inspect and interact with pages and with an app server.
+- **Agent browser**: inspect pages, interact with them, and manage app previews. External agents can use the integrated browser via a governed MCP bridge scoped to each order, with site approvals in the app.
 - **Order graph**: see tasks, audits, parallel groups, memory, and replanning.
 - **Package and diagnostics**: an installable package on the development machine and a `doctor` command to inspect the environment.
 - **Updater**: notify about releases and apply on exit, with consent and no active orders.
 - **Forge delivery**: prepare a branch, commit, and pull request after approval.
-- **Student mode** (turned on in Settings › Student mode): study a folder or a project with a topic route, step-by-step lessons that cite your files, practice, a lab, notes with spaced review, and a tutor. The placement exam is optional. Studies are saved in the folder's `.student/`. See the [user guide](docs/USER-GUIDE.md#student-mode).
+- **Student mode** (Settings › Student mode): study a folder or project with a topic map in its own tab, an optional placement exam, and full-screen lessons with excerpts in **In your sources**. Use practice, a lab, notes with spaced review, and a tutor. Studies are saved in the folder’s `.student/`. [User guide](docs/USER-GUIDE.md#student-mode)
+- **Stop and slash commands**: Stop ended an active turn in under two seconds in the desktop E2E test. Use `/cost`, `/context`, `/todos`, and `/doctor` to check spending, context, tasks, and diagnostics.
 
 The piece-by-piece detail, with status and evidence, is in the [capability table](#evidence-and-status-of-each-piece) and the [user guide](docs/USER-GUIDE.md).
 
@@ -94,7 +106,9 @@ No session upload to a DevAgents-owned server was found in the reviewed code. Th
 
 ## Tests and CI
 
-There is continuous integration on GitHub Actions (`.github/workflows/ci.yml`, actions pinned by commit SHA): every push and PR runs formatting, secrets, build, types, interface, bridge, and quick tests; the full suite runs nightly. **The nightly run has been red since 21 Nov 2026** (21 and 22 Nov) because of one integration test in the Codex profile that only fails in the hosted runner's environment (`external_cli_policy.test.RELOJ Codex profile integration accepts resolved local sandbox writers`; on 22 Nov, 1 of 2547 tests; the rest pass). The test has not been excluded: from this version on it prints the sandbox identifiers before failing, to locate the cause on the hosted runner. The latest complete suite on the development machine, dated **23 Nov 2026** and run on this version's code, finished with **151/151 steps, 2565/2573 tests passed, and 8 skipped**. [Suite summary](docs/evidencia/FASE1-20261121/OP-suite-20261123.txt); the run history is in [GitHub Actions](https://github.com/ItlaStudent/DevAgents/actions).
+GitHub Actions runs format, secret, build, type, interface, bridge, and quick-test checks on pushes and pull requests. The full suite runs nightly. **The GitHub nightly run has been red since 21 Nov 2026**. A Windows runner without Codex lacked the sandbox group required by a profile test. This source tree records an explicit skip reason for that case and includes the failure details in the logs. The fix was exercised locally. Confirmation on a hosted nightly run is pending. [GitHub Actions](https://github.com/ItlaStudent/DevAgents/actions)
+
+Run `zig build test` for the standard suite or `zig build test-e2e-cabina` for the build target that also runs 13 end-to-end desktop flows on Windows. The latter drives the debug WebView2 app with disposable data and local test doubles, covering startup, chat, Stop, approvals, Student, settings, and multiple windows.
 
 ## Known limitations
 
@@ -103,10 +117,11 @@ Everything below is still unresolved today; none of these lines is a verified fe
 - There are no published binaries or installer, and no publisher certificate: builds are from source and every update requires accepting "no verifiable signature."
 - The graphical app is Windows-only; there is no Linux interface.
 - An order with a real model on Linux is untested live; Debian 12 has not been measured.
-- Best of N, real forge delivery, real account login and rotation, the new browser tools inside WebView2, and a complete update from a published release are untested live.
+- Best of N, real forge delivery, real account login and rotation, the browser tools inside WebView2 with a real model, and a complete update from a published release are untested live.
 - Hive with an intentional audit failure and correction, governance without false alarms, and MCP from a real external IDE are pending walkthroughs.
 - i18n of the CLI runtime and MCP descriptions is incomplete (the CLI help does answer in English with `DEVAGENTS_LANG=en`).
-- The nightly CI suite is red because of the failure described above.
+- An external CLI turn adds about 4–6 seconds of measured overhead in a test project with roughly 5,000 files.
+- A full end-to-end run with a real local model, including browser navigation, interaction, and return of the screenshot to the model, remains unverified.
 - Verification pending items and each piece's limits are in the [capability table](#evidence-and-status-of-each-piece); details of this documentation review are in the [T10 report](docs/evidencia/FASE0-20261110/T10-sol-informe.txt).
 
 ## Evidence and status of each piece
@@ -120,11 +135,11 @@ Everything below is still unresolved today; none of these lines is a verified fe
 | **Hive** | Choose several models and their roles to build and audit. | Live walkthrough on 20 Nov 2026: a real order with 4 free models from 2 vendors, file delivery verified on disk, and the semantic gate passed. An audit-failure-and-correction run is still pending. [Integral validation](docs/evidencia/FASE1-20261120/VALIDACION-INTEGRAL-20261120.txt). |
 | **Best of N** | Compare solutions from several providers in separate spaces. | Built; not tested live. [Code review](docs/evidencia/FASE0-20261110/T10-sol-informe.txt). |
 | **DevAgents mode** | The main agent delegates independent parts to subagents. | Evidence records two integrated subtasks; built-in delegation has one level. [Review A16–A17](docs/evidencia/FASE0-20261110/R3-anuncio-contra-codigo-20261112.txt). |
-| **APIs and local models** | Register API providers and connect Ollama. | APIs used in real orders; Ollama tested live on 17 Nov 2026. [Review A7 and A12](docs/evidencia/FASE0-20261110/R3-anuncio-contra-codigo-20261112.txt). |
-| **External CLIs** | Use Claude Code, Codex, Gemini CLI, or OpenCode with their configuration. | Real matrix: 9 permission combinations with Claude Code, Codex, and OpenCode; Gemini CLI lacks a verified real order. [Matrix output](docs/evidencia/FASE0-20261110/T2-matriz/matriz-1.log). |
+| **APIs and local models** | Register API providers and connect Ollama. | APIs used in real orders; Ollama connection tested live on 17 Nov 2026. A complete tool workflow with a real local model is pending. [Review A7 and A12](docs/evidencia/FASE0-20261110/R3-anuncio-contra-codigo-20261112.txt). |
+| **External CLIs** | Run Codex, Claude Code, OpenCode, or Gemini CLI in Direct mode with live activity. Codex can request approval during a turn. | Real matrix: 9 permission combinations with Claude Code, Codex, and OpenCode; Gemini CLI lacks a verified real order. [Matrix output](docs/evidencia/FASE0-20261110/T2-matriz/matriz-1.log). |
 | **Accounts and project rules** | Isolated accounts, quota rotation, and per-project rules. | Built and tested with doubles; real login and rotation not tested live. [T7 report](docs/evidencia/FASE0-20261110/T7-informe-20261113.txt). |
 | **Native MCP and CLI** | `devagents-mcp.exe` over stdio; `devagents.exe` aliases `devagents-core.exe`. MCP exposes 117 tools; the CLI help answers in English with `DEVAGENTS_LANG=en`. | Protocol and tools checked through tests and a stdio client; not tested live from a real external IDE. [Surface and limits](docs/MCP-SURFACE-MAP.md), [stdio test](docs/evidencia/FASE0-20261110/QA-B-mcp-real.txt). |
-| **Agent browser** | 15 tools to inspect and interact with pages. | Host and Chromium tests; the walkthrough with a real order inside WebView2 is pending. [T6 report](docs/evidencia/FASE0-20261110/T6-informe-20261113.txt). |
+| **Agent browser** | 15 tools to inspect and interact with pages. | Host and Chromium tests, plus an in-app MCP bridge walkthrough using a Codex double. A real-model browser run remains pending. [T6 report](docs/evidencia/FASE0-20261110/T6-informe-20261113.txt). |
 | **Order graph** | Tasks, audits, parallel groups, memory, and replanning using engine events. | Events and rendering tested; the T8 screenshot is synthetic. [Report](docs/evidencia/FASE0-20261110/T8-eventos-y-grafo.txt), [synthetic screenshot](docs/evidencia/FASE0-20261110/T8-grafo-sintetico.png). |
 | **Package and diagnostics** | Installable package on the development machine and `doctor` command. | Installation and smoke test on the development machine; clean machine and publication pending. [T4 report](docs/evidencia/FASE0-20261110/T4-informe-20261113.txt). |
 | **Updater** | Notify about releases and apply on exit, with consent. | Components tested; no live complete update. There is no publisher certificate: every update requires accepting "no verifiable signature." [T5 report](docs/evidencia/FASE0-20261110/T5-informe-20261113.txt). |

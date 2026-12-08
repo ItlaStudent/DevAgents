@@ -2,6 +2,7 @@ pub const posix_process = if (@import("builtin").os.tag == .windows) struct {} e
 pub const posix_stat = if (@import("builtin").os.tag == .windows) struct {} else @import("posix_stat.zig");
 pub const posix_files = if (@import("builtin").os.tag == .windows) struct {} else @import("posix_files.zig");
 pub const platform = @import("platform.zig");
+pub const win_job = @import("win_job.zig");
 const std = @import("std");
 
 /// HTTP/TLS client with SSE streaming.

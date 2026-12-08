@@ -1,39 +1,16 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const windows = std.os.windows;
+const win_job = @import("providers").win_job;
 
-extern "kernel32" fn CreateJobObjectW(?*anyopaque, ?[*:0]const u16) callconv(.winapi) ?windows.HANDLE;
-extern "kernel32" fn SetInformationJobObject(windows.HANDLE, c_int, *const anyopaque, u32) callconv(.winapi) c_int;
 extern "kernel32" fn QueryInformationJobObject(windows.HANDLE, c_int, *anyopaque, u32, ?*u32) callconv(.winapi) c_int;
-extern "kernel32" fn AssignProcessToJobObject(windows.HANDLE, windows.HANDLE) callconv(.winapi) c_int;
 extern "kernel32" fn TerminateJobObject(windows.HANDLE, u32) callconv(.winapi) c_int;
-extern "kernel32" fn ResumeThread(windows.HANDLE) callconv(.winapi) u32;
 extern "kernel32" fn CloseHandle(windows.HANDLE) callconv(.winapi) c_int;
 extern "kernel32" fn WaitForSingleObject(windows.HANDLE, u32) callconv(.winapi) u32;
 const Sleep = @import("platform.zig").sleep;
 extern "kernel32" fn GetLastError() callconv(.winapi) u32;
 extern "kernel32" fn IsProcessInJob(windows.HANDLE, windows.HANDLE, *c_int) callconv(.winapi) c_int;
 
-// Same Win32 job layout and KILL_ON_JOB_CLOSE policy as executor.zig.
-const BasicLimits = extern struct {
-    process_time: i64 = 0,
-    job_time: i64 = 0,
-    flags: u32 = 0x2000,
-    minimum_working_set: usize = 0,
-    maximum_working_set: usize = 0,
-    active_process_limit: u32 = 0,
-    affinity: usize = 0,
-    priority_class: u32 = 0,
-    scheduling_class: u32 = 0,
-};
-const ExtendedLimits = extern struct {
-    basic: BasicLimits = .{},
-    io_counters: [6]u64 = @splat(0),
-    process_memory_limit: usize = 0,
-    job_memory_limit: usize = 0,
-    peak_process_memory: usize = 0,
-    peak_job_memory: usize = 0,
-};
 const Accounting = extern struct {
     total_user_time: i64 = 0,
     total_kernel_time: i64 = 0,
@@ -72,11 +49,7 @@ pub const ProcessTree = struct {
 
     pub fn init() error{SpawnFailed}!ProcessTree {
         if (builtin.os.tag != .windows) return .{};
-        const handle = CreateJobObjectW(null, null) orelse return error.SpawnFailed;
-        errdefer _ = CloseHandle(handle);
-        const limits: ExtendedLimits = .{};
-        if (SetInformationJobObject(handle, 9, &limits, @sizeOf(ExtendedLimits)) == 0) return error.SpawnFailed;
-        return .{ .handle = handle };
+        return .{ .handle = try win_job.create() };
     }
 
     pub fn attachAndResume(self: *ProcessTree, child: *std.process.Child) error{SpawnFailed}!void {
@@ -85,8 +58,7 @@ pub const ProcessTree = struct {
             self.pgid = @intCast(child.id orelse return error.SpawnFailed);
             return;
         }
-        if (AssignProcessToJobObject(self.handle.?, child.id.?) == 0) return error.SpawnFailed;
-        if (ResumeThread(child.thread_handle) == 0xffffffff) return error.SpawnFailed;
+        return win_job.attachAndResume(self.handle.?, child.id.?, child.thread_handle);
     }
 
     pub fn parentExited(_: *const ProcessTree, child: *const std.process.Child) bool {

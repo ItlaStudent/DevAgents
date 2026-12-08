@@ -153,6 +153,96 @@ pub fn getOrderRootOverride(buf: *[4096]u8) ?[]const u8 {
     return buf[0..n];
 }
 
+// G5R9-04: activar un proyecto no espera a la limpieza de temporales. El
+// recorrido corre en un hilo desacoplado con su propio presupuesto; si una
+// enumeración se cuelga (unidad de red), solo se cuelga ese hilo. Cada hilo
+// trabaja sobre una copia de la raíz guardada en una ranura estática (no usa
+// memoria que la activación libere), solo borra dentro de esa raíz y nunca hay
+// dos sobre la misma. Abandonarlo al cerrar es seguro: no toca CoreState y la
+// DLL del motor no se descarga nunca (shell/host/test_bridge.cpp exige que el
+// host no llame a FreeLibrary); ExitProcess lo termina.
+const SaveCleanupSlot = struct {
+    busy: bool = false,
+    len: usize = 0,
+    path: [4096]u8 = undefined,
+};
+const save_cleanup_max_threads = 4;
+var save_cleanup_slots: [save_cleanup_max_threads]SaveCleanupSlot = @splat(.{});
+var save_cleanup_mutex: sync.Mutex = .init();
+/// Las pruebas activan raíces de cwd a menudo; solo las que miden la limpieza
+/// la encienden, para que un recorrido de fondo no toque los fixtures de otras.
+pub var save_cleanup_on_activation: bool = !@import("builtin").is_test;
+/// Solo pruebas: corre en el hilo de limpieza antes de recorrer la raíz.
+pub var save_cleanup_test_hook: ?*const fn () void = null;
+
+fn sameCleanupRoot(a: []const u8, b: []const u8) bool {
+    return if (@import("builtin").os.tag == .windows) std.ascii.eqlIgnoreCase(a, b) else std.mem.eql(u8, a, b);
+}
+
+fn reserveSaveCleanup(root: []const u8) error{ CleanupRunning, CleanupThreadsBusy, NameTooLong }!*SaveCleanupSlot {
+    save_cleanup_mutex.lock();
+    defer save_cleanup_mutex.unlock();
+    if (root.len > save_cleanup_slots[0].path.len) return error.NameTooLong;
+    var free: ?*SaveCleanupSlot = null;
+    for (&save_cleanup_slots) |*slot| {
+        if (!slot.busy) {
+            if (free == null) free = slot;
+        } else if (sameCleanupRoot(slot.path[0..slot.len], root)) return error.CleanupRunning;
+    }
+    const slot = free orelse return error.CleanupThreadsBusy;
+    @memcpy(slot.path[0..root.len], root);
+    slot.len = root.len;
+    slot.busy = true;
+    return slot;
+}
+
+fn releaseSaveCleanup(slot: *SaveCleanupSlot) void {
+    save_cleanup_mutex.lock();
+    defer save_cleanup_mutex.unlock();
+    slot.busy = false;
+}
+
+fn runSaveCleanup(slot: *SaveCleanupSlot) void {
+    defer releaseSaveCleanup(slot);
+    if (save_cleanup_test_hook) |hook| hook();
+    confined_fs.cleanupSaveTemporaries(std.heap.page_allocator, slot.path[0..slot.len]);
+}
+
+fn scheduleSaveCleanup(root: []const u8) void {
+    if (!save_cleanup_on_activation) return;
+    const slot = reserveSaveCleanup(root) catch |e| {
+        // Otra pasada sobre la misma raíz ya está en curso, o hay demasiadas
+        // colgadas: los huérfanos se revisan en la próxima activación.
+        std.log.info("limpieza de temporales no lanzada: {s}", .{@errorName(e)});
+        return;
+    };
+    const thread = std.Thread.spawn(.{}, runSaveCleanup, .{slot}) catch |e| {
+        releaseSaveCleanup(slot);
+        std.log.warn("no se pudo lanzar la limpieza de temporales: {s}", .{@errorName(e)});
+        return;
+    };
+    thread.detach();
+}
+
+/// Limpiezas de temporales en curso (las colgadas cuentan).
+pub fn saveCleanupsRunning() usize {
+    save_cleanup_mutex.lock();
+    defer save_cleanup_mutex.unlock();
+    var n: usize = 0;
+    for (save_cleanup_slots) |slot| n += @intFromBool(slot.busy);
+    return n;
+}
+
+/// Espera a que no quede ninguna limpieza en curso; false si vence el plazo.
+pub fn waitSaveCleanupIdle(timeout_ms: u64) bool {
+    const deadline = GetTickCount64() +| timeout_ms;
+    while (saveCleanupsRunning() != 0) {
+        if (GetTickCount64() >= deadline) return false;
+        @import("platform.zig").sleep(5);
+    }
+    return true;
+}
+
 pub fn setWorkspaceRoot(path: []const u8) void {
     setWorkspaceRootChecked(path) catch |e| {
         // Los consumidores C-ABI usan la variante checked y muestran last_error.
@@ -188,6 +278,7 @@ pub fn setWorkspaceRootChecked(path: []const u8) !void {
         const checked = try confined_fs.strictNewPath(a, effective);
         defer a.free(checked);
     }
+    scheduleSaveCleanup(owned);
     workspace_mutex.lock();
     defer workspace_mutex.unlock();
     if (workspace_root_owned) |old| {
@@ -350,6 +441,10 @@ pub fn effectiveRoot(buf: *[4096]u8) []const u8 {
 /// Missing explicit spaces/projects remain errors; never choose another root.
 pub fn ensureExternalRoot(a: std.mem.Allocator, io: std.Io, path: []const u8) !void {
     _ = io;
+    return prepareExternalRoot(a, path);
+}
+
+pub fn prepareExternalRoot(a: std.mem.Allocator, path: []const u8) !void {
     const policy = @import("external_cli_policy.zig");
     var existing = confined_fs.Root.init(a, path) catch |e| switch (e) {
         error.FileNotFound => {
@@ -363,13 +458,28 @@ pub fn ensureExternalRoot(a: std.mem.Allocator, io: std.Io, path: []const u8) !v
             };
             var created = try confined_fs.Root.init(a, path);
             defer created.deinit();
-            try policy.checkAcl(created.dir().handle);
+            try policy.checkWorkspaceAcl(created.dir().handle, null);
             return;
         },
         else => return e,
     };
     defer existing.deinit();
-    if (std.ascii.eqlIgnoreCase(std.fs.path.basename(path), WORKSPACE_ROOT)) try policy.checkAcl(existing.dir().handle);
+    try checkExistingExternalRoot(path, &existing, null);
+}
+
+fn checkExistingExternalRoot(path: []const u8, root: *const confined_fs.Root, blocker: ?[]u8) !void {
+    if (std.ascii.eqlIgnoreCase(std.fs.path.basename(path), WORKSPACE_ROOT)) try @import("external_cli_policy.zig").checkWorkspaceAcl(root.dir().handle, blocker);
+}
+
+pub fn inspectExternalRoot(a: std.mem.Allocator, path: []const u8, blocker: []u8) !void {
+    var existing = confined_fs.Root.init(a, path) catch |err| {
+        if (err != error.FileNotFound or !std.ascii.eqlIgnoreCase(std.fs.path.basename(path), WORKSPACE_ROOT)) return err;
+        var parent = try confined_fs.Root.init(a, std.fs.path.dirname(path) orelse return err);
+        parent.deinit();
+        return;
+    };
+    defer existing.deinit();
+    try checkExistingExternalRoot(path, &existing, blocker);
 }
 
 // FS por API Win32 DIRECTA (no std.Io.Threaded). El executor threaded de std.Io provoca
@@ -909,22 +1019,21 @@ fn writeOneFileInRoot(
     defer allocator.free(relative);
     try hooks.check(allocator, .pre_edit, path, "", root.canonical);
     {
-        const editing = drift_edit.looksLikeEdit(content);
-        var file = root.openMutation(relative, if (editing) .existing else .open_or_create) catch |e| {
-            if (editing and e == error.FileNotFound) return error.EditWithoutTarget;
-            return workspaceMutationError(e);
-        };
-        defer file.deinit();
-        if (editing) {
+        if (drift_edit.looksLikeEdit(content)) {
+            var file = root.openMutation(relative, .edit) catch |e| {
+                if (e == error.FileNotFound) return error.EditWithoutTarget;
+                return workspaceMutationError(e);
+            };
+            defer file.deinit();
             const previous = try file.readAlloc(allocator, MAX_LECTURA);
             defer allocator.free(previous);
             const blocks = try drift_edit.parseBlocks(allocator, content);
             defer allocator.free(blocks);
             const edited = try drift_edit.apply(allocator, previous, blocks);
             defer allocator.free(edited);
-            try writeFileRaw(allocator, &file, edited);
+            try writeFileRaw(allocator, root, relative, edited, &file);
         } else {
-            try writeFileRaw(allocator, &file, content);
+            try writeFileRaw(allocator, root, relative, content, null);
         }
     }
     // Formatters may replace the file: release its mutation handle first.
@@ -932,10 +1041,10 @@ fn writeOneFileInRoot(
     return path;
 }
 
-fn writeFileRaw(allocator: std.mem.Allocator, file: *confined_fs.Mutation, content: []const u8) !void {
+fn writeFileRaw(allocator: std.mem.Allocator, root: *const confined_fs.Root, relative: []const u8, content: []const u8, existing: ?*confined_fs.Mutation) !void {
     const data = try unescapeIfDoubleEscaped(allocator, content);
     defer allocator.free(data);
-    try file.writeAll(data);
+    root.replaceFile(relative, data, existing) catch |e| return workspaceMutationError(e);
 }
 
 fn unescapeIfDoubleEscaped(allocator: std.mem.Allocator, content: []const u8) ![]u8 {
@@ -2204,6 +2313,151 @@ test "S2: una raíz que YA es devagents-workspace no se duplica" {
     try std.testing.expect(std.mem.endsWith(u8, root, WORKSPACE_ROOT));
     const doble = WORKSPACE_ROOT ++ "\\" ++ WORKSPACE_ROOT;
     try std.testing.expect(std.mem.indexOf(u8, root, doble) == null);
+}
+
+test "G4h workspace activation bounds temporary cleanup in a large tree" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDir(io, WORKSPACE_ROOT, .default_dir);
+    var project = try tmp.dir.openDir(io, WORKSPACE_ROOT, .{});
+    defer project.close(io);
+    const deep = "d/" ** (confined_fs.cleanup_max_depth + 1);
+    try project.createDirPath(io, deep ++ "leaf");
+    const beyond_limit = try confined_fs.siblingTemporary(a, deep ++ "leaf/target.txt");
+    defer a.free(beyond_limit);
+    try project.writeFile(io, .{ .sub_path = beyond_limit, .data = "beyond depth limit" });
+    var fixture_name: [32]u8 = undefined;
+    for (0..4352) |i| {
+        const name = try std.fmt.bufPrint(&fixture_name, "file-{d:0>5}", .{i});
+        try project.writeFile(io, .{ .sub_path = name, .data = "fixture" });
+    }
+    const path = try tmp.dir.realPathFileAlloc(io, WORKSPACE_ROOT, a);
+    defer a.free(path);
+    defer setWorkspaceRoot(WORKSPACE_ROOT);
+    SaveCleanupGate.arm(false);
+    defer SaveCleanupGate.disarm();
+    const start = std.Io.Clock.awake.now(io);
+    try setWorkspaceRootChecked(path);
+    const elapsed = start.durationTo(std.Io.Clock.awake.now(io)).toMilliseconds();
+    std.debug.print("G4h: activación de 4352 archivos y árbol profundo en {d} ms\n", .{elapsed});
+    try std.testing.expect(elapsed < confined_fs.cleanup_max_ms);
+    var current: [4096]u8 = undefined;
+    try std.testing.expectEqualStrings(path, effectiveRoot(&current));
+    // La pasada de fondo también respeta su presupuesto y su límite de niveles.
+    try std.testing.expect(waitSaveCleanupIdle(confined_fs.cleanup_max_ms * 5));
+    try project.access(io, beyond_limit, .{});
+}
+
+/// G5R9-04: retiene el hilo de limpieza para comprobar que la activación no lo
+/// espera. Las pruebas corren en un solo hilo; los hilos de limpieza no.
+const SaveCleanupGate = struct {
+    var open = std.atomic.Value(bool).init(true);
+    var entered = std.atomic.Value(usize).init(0);
+
+    fn hold() void {
+        _ = entered.fetchAdd(1, .acq_rel);
+        while (!open.load(.acquire)) @import("platform.zig").sleep(2);
+    }
+
+    fn arm(blocking: bool) void {
+        open.store(!blocking, .release);
+        entered.store(0, .release);
+        save_cleanup_test_hook = hold;
+        save_cleanup_on_activation = true;
+    }
+
+    fn release() void {
+        open.store(true, .release);
+    }
+
+    fn disarm() void {
+        release();
+        if (!waitSaveCleanupIdle(10_000)) std.debug.print("G5R9-04: una limpieza de prueba sigue viva\n", .{});
+        save_cleanup_on_activation = false;
+        save_cleanup_test_hook = null;
+    }
+
+    fn waitEntered(count: usize) bool {
+        const deadline = GetTickCount64() +| 10_000;
+        while (entered.load(.acquire) < count) {
+            if (GetTickCount64() >= deadline) return false;
+            @import("platform.zig").sleep(2);
+        }
+        return true;
+    }
+};
+
+test "G5R9-04 activation returns while the temporary cleanup is blocked in the background" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "proyecto/nested");
+    const orphan = try confined_fs.siblingTemporary(a, "proyecto/nested/target.txt");
+    defer a.free(orphan);
+    const notes = "proyecto/.devagents-save-notas.tmp";
+    try tmp.dir.writeFile(io, .{ .sub_path = orphan, .data = "orphan" });
+    try tmp.dir.writeFile(io, .{ .sub_path = notes, .data = "notas del usuario" });
+    const path = try tmp.dir.realPathFileAlloc(io, "proyecto", a);
+    defer a.free(path);
+    defer setWorkspaceRoot(WORKSPACE_ROOT);
+    SaveCleanupGate.arm(true);
+    defer SaveCleanupGate.disarm();
+
+    // El hilo de limpieza queda retenido como una enumeración colgada: la
+    // activación vuelve igual y la raíz ya es la nueva.
+    try setWorkspaceRootChecked(path);
+    try std.testing.expect(SaveCleanupGate.waitEntered(1));
+    var current: [4096]u8 = undefined;
+    const expected = try std.fmt.allocPrint(a, "{s}" ++ std.fs.path.sep_str ++ "{s}", .{ path, WORKSPACE_ROOT });
+    defer a.free(expected);
+    try std.testing.expectEqualStrings(expected, effectiveRoot(&current));
+    try tmp.dir.access(io, orphan, .{});
+    try std.testing.expectEqual(@as(usize, 1), saveCleanupsRunning());
+    // Reactivar la misma raíz no lanza una segunda pasada en paralelo.
+    try setWorkspaceRootChecked(path);
+    try std.testing.expectEqual(@as(usize, 1), saveCleanupsRunning());
+
+    SaveCleanupGate.release();
+    try std.testing.expect(waitSaveCleanupIdle(10_000));
+    try std.testing.expectEqual(@as(usize, 1), SaveCleanupGate.entered.load(.acquire));
+    try std.testing.expectError(error.FileNotFound, tmp.dir.access(io, orphan, .{}));
+    try tmp.dir.access(io, notes, .{});
+}
+
+test "G5R9-04 a background cleanup only deletes inside its own root when another project is activated" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "uno");
+    try tmp.dir.createDirPath(io, "dos");
+    const first = try confined_fs.siblingTemporary(a, "uno/target.txt");
+    defer a.free(first);
+    const second = try confined_fs.siblingTemporary(a, "dos/target.txt");
+    defer a.free(second);
+    const outside = try confined_fs.siblingTemporary(a, "target.txt");
+    defer a.free(outside);
+    for ([_][]const u8{ first, second, outside }) |name| try tmp.dir.writeFile(io, .{ .sub_path = name, .data = "orphan" });
+    const uno = try tmp.dir.realPathFileAlloc(io, "uno", a);
+    defer a.free(uno);
+    const dos = try tmp.dir.realPathFileAlloc(io, "dos", a);
+    defer a.free(dos);
+    defer setWorkspaceRoot(WORKSPACE_ROOT);
+    SaveCleanupGate.arm(true);
+    defer SaveCleanupGate.disarm();
+
+    try setWorkspaceRootChecked(uno);
+    try setWorkspaceRootChecked(dos);
+    try std.testing.expect(SaveCleanupGate.waitEntered(2));
+    try std.testing.expectEqual(@as(usize, 2), saveCleanupsRunning());
+    SaveCleanupGate.release();
+    try std.testing.expect(waitSaveCleanupIdle(10_000));
+    try std.testing.expectError(error.FileNotFound, tmp.dir.access(io, first, .{}));
+    try std.testing.expectError(error.FileNotFound, tmp.dir.access(io, second, .{}));
+    try tmp.dir.access(io, outside, .{});
 }
 
 test "E5.20 E-129: carpeta absoluta elegida fuera del cwd conserva S2 y sandbox" {

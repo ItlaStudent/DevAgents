@@ -276,7 +276,7 @@ module.exports = async function browserFocus() {
     assert.deepEqual(await evaluate('window.panel.enginePlan'),{provider:'Cohere',model:'command'},'CK-CAB-023 el planificador queda intacto');
     assert.equal(await evaluate("document.querySelector('#sel-model').value"),'agent:claude-code|claude-code','CK-PRV-003 el selector único refleja la CLI elegida');
     assert.equal(await evaluate("window.panel.engineExec.model"),'claude-code','CK-CAB-023 la CLI sigue fijada en el pin real de ejecutor');
-    const chipText = await evaluate("document.querySelector('#model-chip-label').innerText");
+    const chipText = await evaluate("document.querySelector('#model-chip-label').dataset.summary");
     assert.match(chipText,/command/,'CK-CAB-023 el chip muestra el planificador');
     assert.match(chipText,/Claude Code/,'CK-CAB-023 el chip muestra el ejecutor');
     console.log('CK-CAB-023 CHIP=' + chipText);
@@ -317,7 +317,7 @@ module.exports = async function browserFocus() {
     await evaluate('new Promise(resolve=>setTimeout(resolve,80))');
     assert.deepEqual(await evaluate('window.pinCalls'),[['exec','agent:claude-code','claude-code']],'CK-CAB-023 (r2) con planificador automático la CLI solo fija el ejecutor');
     assert.deepEqual(await evaluate('window.panel.enginePlan'),{provider:'',model:''},'CK-CAB-023 (r2) el planificador sigue automático');
-    const chipAuto = await evaluate("document.querySelector('#model-chip-label').innerText");
+    const chipAuto = await evaluate("document.querySelector('#model-chip-label').dataset.summary");
     assert.match(chipAuto,/^Ejecutor: Claude Code/,'CK-CAB-023 (r2) el chip nombra el ejecutor');
     assert.equal(await evaluate("document.querySelector('#sel-model').value"),'agent:claude-code|claude-code','CK-PRV-003 Modelo refleja CLI con planificador automático');
 
@@ -338,7 +338,7 @@ module.exports = async function browserFocus() {
     await evaluate('new Promise(resolve=>setTimeout(resolve,80))');
     assert.deepEqual(await evaluate('window.pinCalls'),[['exec','agent:claude-code','claude-code'],['plan','','']],'CK-CAB-023 (r2) el pin viejo incompatible se limpia al elegir la CLI');
     assert.deepEqual(await evaluate('window.panel.enginePlan'),{provider:'',model:''},'CK-CAB-023 (r2) el planificador vuelve a automático');
-    const chipHealed = await evaluate("document.querySelector('#model-chip-label').innerText");
+    const chipHealed = await evaluate("document.querySelector('#model-chip-label').dataset.summary");
     assert.match(chipHealed,/^Ejecutor: Claude Code/,'CK-CAB-023 (r2) el chip ya no muestra el pin inválido');
     assert.equal(await evaluate("document.querySelector('#sel-model').value"),'agent:claude-code|claude-code','CK-PRV-003 Modelo refleja CLI tras limpiar planificador incompatible');
 

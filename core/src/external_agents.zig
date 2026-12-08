@@ -5,7 +5,9 @@ const planner = @import("planner.zig");
 const sandbox = @import("sandbox.zig");
 const worker_backend = @import("worker_backend.zig");
 const headless_adapter = @import("headless_adapter.zig");
+const external_session = @import("external_session.zig");
 const acp_client = @import("acp_client.zig");
+const codex_app_server = @import("codex_app_server.zig");
 const executor = @import("executor.zig");
 const db = @import("db.zig");
 const health = @import("health.zig");
@@ -87,6 +89,10 @@ pub const AgentMeta = struct {
     display: []const u8,
     manufacturer: Manufacturer,
     acp_argv: ?[]const []const u8,
+    /// Argumentos para levantar el agente por su servidor de apps con
+    /// aprobaciones en el turno (hoy solo `codex app-server`). null = la
+    /// orden va por la ruta headless/ACP de siempre.
+    appserver_argv: ?[]const []const u8 = null,
 };
 
 /// Los cuatro CLIs de E5.01/E5.07. Versiones verificadas en evidencia:
@@ -95,7 +101,7 @@ pub const AgentMeta = struct {
 /// claude y codex no exponen ACP en esta versión (E5.01).
 pub const AGENTS = [_]AgentMeta{
     .{ .cli_id = "claude-code", .exe = "claude", .display = "Claude Code", .manufacturer = .anthropic, .acp_argv = null },
-    .{ .cli_id = "codex", .exe = "codex", .display = "Codex", .manufacturer = .openai, .acp_argv = null },
+    .{ .cli_id = "codex", .exe = "codex", .display = "Codex", .manufacturer = .openai, .acp_argv = null, .appserver_argv = &.{"app-server"} },
     .{ .cli_id = "gemini-cli", .exe = "gemini", .display = "Gemini CLI", .manufacturer = .google, .acp_argv = &.{"--acp"} },
     .{ .cli_id = "opencode", .exe = "opencode", .display = "OpenCode", .manufacturer = .opencode, .acp_argv = &.{"acp"} },
 };
@@ -703,7 +709,11 @@ fn detectCandidatesCollect(allocator: std.mem.Allocator, capture: headless_adapt
                     var reason: []u8 = try allocator.dupe(u8, cli_policy.rejectionReason(e));
                     defer allocator.free(reason);
                     if (e == error.CliWritableByOthers) {
-                        if (try cli_policy.aclBlocker(allocator, path)) |blocker| {
+                        if (cli_policy.lastBinaryAclDetail().len > 0) {
+                            const longer = try std.fmt.allocPrint(allocator, "{s}: {s}", .{ reason, cli_policy.lastBinaryAclDetail() });
+                            allocator.free(reason);
+                            reason = longer;
+                        } else if (try cli_policy.aclBlocker(allocator, path)) |blocker| {
                             defer allocator.free(blocker);
                             const who = try cli_policy.describeBlocker(allocator, blocker);
                             defer allocator.free(who);
@@ -794,7 +804,7 @@ fn ownDetected(a: std.mem.Allocator, meta: AgentMeta, path: []const u8, version:
     const display = try a.dupe(u8, meta.display);
     errdefer a.free(display);
     const exe = try a.dupe(u8, path);
-    return .{ .provider = provider, .cli = cli, .display = display, .exe = exe, .version = version, .acp = meta.acp_argv != null, .manufacturer = meta.manufacturer, .detected_at_ms = nowMillis(), .selection_reason = if (forced) "external_agent_paths: ruta forzada por el usuario" else "mayor versión semver entre instalaciones canónicas confiables (ACL comprobada)" };
+    return .{ .provider = provider, .cli = cli, .display = display, .exe = exe, .version = version, .acp = meta.acp_argv != null, .manufacturer = meta.manufacturer, .detected_at_ms = nowMillis(), .selection_reason = if (forced) "external_agent_paths: ruta forzada por el usuario" else "mayor versión semver entre las instalaciones verificadas al detectar" };
 }
 
 fn enrichDetected(a: std.mem.Allocator, capture: headless_adapter.CaptureFn, d: *DetectedAgent) !void {
@@ -1700,7 +1710,29 @@ pub const RunRequest = struct {
     /// default` (sin interfaz deniega editar y ejecutar). OpenCode no tiene
     /// modo de solo lectura: se le niega la terminal (`deny_shell`).
     read_only: bool = false,
+    /// A2: puente MCP por orden — navegador integrado y herramientas de
+    /// archivo gobernadas vía `devagents-mcp` efímero en loopback. Solo se
+    /// rellena cuando la orden tiene servicio de navegador y la tarea no es
+    /// de planificación; cada CLI lo recibe en su configuración del turno.
+    order_bridge: ?headless_adapter.OrderBridge = null,
+    /// G5-01: el puente por orden se cierra ANTES de restaurar el árbol y
+    /// recoger los cambios del turno. El llamador cede aquí el cierre de su
+    /// `OrderBridgeSession` (ver `closeOrderBridgeSession`): el adaptador lo
+    /// invoca tras matar el CLI y antes del snapshot final, así ninguna
+    /// tools/call queda en vuelo durante la medición. Idempotente: el
+    /// llamador sigue teniendo su defer de respaldo.
+    bridge_close_ctx: ?*anyopaque = null,
+    bridge_close_fn: ?*const fn (ctx: ?*anyopaque) void = null,
 };
+
+/// Cierre cedido por el llamador (G5-01/N1): `ctx` es `*?OrderBridgeSession`.
+/// Enmudece el puente. La guarda de restauración espera los despachos en
+/// vuelo. La sesión, el Bearer y el exe siguen vivos entre intentos.
+/// El `defer` del llamador libera la sesión al terminar toda la corrida.
+pub fn closeOrderBridgeSession(ctx: ?*anyopaque) void {
+    const slot: *?OrderBridgeSession = @ptrCast(@alignCast(ctx orelse return));
+    if (slot.*) |*session| session.suspendSession();
+}
 
 /// Resultado de una corrida de agente externo: lo que el ledger y el
 /// WorkerResult necesitan. Todos los campos owned (deinit con el allocator).
@@ -1727,6 +1759,8 @@ pub const RunOutcome = struct {
     /// Artefactos del diff del worktree validados por el sandbox.
     artifacts: []worker_backend.Artifact,
     env_warnings: [][]u8 = &.{},
+    /// Tiempos por etapa de la corrida (null = camino sin desglose medido).
+    stage_ms: ?headless_adapter.StageTimes = null,
 
     pub fn deinit(self: *RunOutcome, allocator: std.mem.Allocator) void {
         for (self.artifacts) |*a| a.deinit(allocator);
@@ -1829,12 +1863,109 @@ pub fn defaultRun(
     const explicit_model = if (req.model) |m| !std.mem.eql(u8, m, req.meta.cli_id) and !std.mem.eql(u8, m, "default") else false;
     var pinned_req = req;
     pinned_req.exe_path = verified.path;
+    var bridge_sink: BridgeEventSink = undefined;
+    var session_guard: external_session.RunGuard = undefined;
+    if (req.order_bridge) |bridge| {
+        if (req.resume_session) |id| if (!external_session.validIdForRun(id, bridge.token)) return error.InvalidSessionId;
+        if (req.session_sink) |sink| {
+            session_guard = .{ .token = bridge.token, .target = sink };
+            pinned_req.session_sink = session_guard.sink();
+        }
+    }
+    if (req.order_bridge) |bridge| if (req.event_sink) |sink| {
+        bridge_sink = .{ .allocator = allocator, .token = bridge.token, .target = sink };
+        pinned_req.event_sink = .{ .ctx = &bridge_sink, .callFn = BridgeEventSink.call };
+    };
     // OpenCode uses run --format json even without a model pin: this is the
     // verified session-resume protocol. Gemini keeps its ACP path.
-    if (req.meta.acp_argv != null and acpAllowed(req.meta.cli_id, explicit_model, cli_policy.envPresent))
-        return runAcp(allocator, io, task, pinned_req, sb, &launch);
-    return runHeadless(allocator, io, task, pinned_req, sb, &launch);
+    // `codex app-server`: aprobaciones accept/decline/cancel dentro del turno
+    // (el headless `codex exec` no las ofrece de forma estable).
+    var outcome = if (req.meta.acp_argv != null and acpAllowed(req.meta.cli_id, explicit_model, cli_policy.envPresent))
+        try runAcp(allocator, io, task, pinned_req, sb, &launch)
+    else if (appServerAllowed(req))
+        try runAppServer(allocator, io, task, pinned_req, sb, &launch)
+    else
+        try runHeadless(allocator, io, task, pinned_req, sb, &launch);
+    errdefer outcome.deinit(allocator);
+    // Una CLI puede repetir la configuración en un diagnóstico. El ledger
+    // guarda el detalle y la declaración, además del argv censurado.
+    if (req.order_bridge) |bridge| {
+        for ([_]*[]u8{ &outcome.argv_censored, &outcome.detail, &outcome.declaration, &outcome.agent_version }) |field| {
+            if (std.mem.indexOf(u8, field.*, bridge.token) == null) continue;
+            const masked = try @import("debug_dump.zig").redactExact(allocator, field.*, bridge.token);
+            allocator.free(field.*);
+            field.* = masked;
+        }
+    }
+    return outcome;
 }
+
+const BridgeEventSink = struct {
+    allocator: std.mem.Allocator,
+    token: []const u8,
+    target: headless_adapter.EventSink,
+
+    fn call(ctx: *anyopaque, kind: headless_adapter.EventKind, text: []const u8) void {
+        const self: *BridgeEventSink = @ptrCast(@alignCast(ctx));
+        if (std.mem.indexOf(u8, text, self.token) == null) return self.target.call(kind, text);
+        const masked = @import("debug_dump.zig").redactExact(self.allocator, text, self.token) catch {
+            return self.target.call(.warning, "order_bridge_redaction_failed: se descartó una salida que contenía el token del puente");
+        };
+        defer self.allocator.free(masked);
+        self.target.call(kind, masked);
+    }
+};
+
+/// Un puente vivo y el material prestado a la CLI durante su turno.
+pub const OrderBridgeSession = struct {
+    const bridge_mod = @import("order_tool_bridge.zig");
+    bridge: *bridge_mod.Bridge,
+    token: [64]u8,
+    url_buf: [64]u8 = undefined,
+    exe: []u8,
+    allocator: std.mem.Allocator,
+
+    pub fn start(cfg: bridge_mod.Bridge.Config, io: std.Io) !OrderBridgeSession {
+        const exe = try bridge_mod.mcpServerExePath(cfg.allocator, io);
+        errdefer cfg.allocator.free(exe);
+        var token: [64]u8 = undefined;
+        defer std.crypto.secureZero(u8, &token);
+        const bridge = try bridge_mod.Bridge.start(cfg, &token);
+        return .{ .bridge = bridge, .token = token, .exe = exe, .allocator = cfg.allocator };
+    }
+
+    pub fn config(self: *OrderBridgeSession) headless_adapter.OrderBridge {
+        return .{
+            .url = self.bridge.url(&self.url_buf),
+            .token = &self.token,
+            .server_exe = self.exe,
+            .read_only = self.bridge.read_only,
+            .resume_ctx = self,
+            .resume_fn = resumeSession,
+            .drain_fn = drainSession,
+        };
+    }
+
+    fn resumeSession(ctx: ?*anyopaque) void {
+        const self: *OrderBridgeSession = @ptrCast(@alignCast(ctx orelse return));
+        self.bridge.resumeBridge();
+    }
+
+    fn suspendSession(self: *OrderBridgeSession) void {
+        self.bridge.suspendBridge();
+    }
+
+    fn drainSession(ctx: ?*anyopaque) bool {
+        const self: *OrderBridgeSession = @ptrCast(@alignCast(ctx.?));
+        return self.bridge.suspendAndDrain(bridge_mod.Bridge.drain_timeout_ms);
+    }
+
+    pub fn deinit(self: *OrderBridgeSession) void {
+        self.allocator.free(self.exe);
+        self.bridge.deinit();
+        std.crypto.secureZero(u8, &self.token);
+    }
+};
 
 fn censorArgv(allocator: std.mem.Allocator, argv: []const []const u8, getenv: ?headless_adapter.GetEnvFn) ![]u8 {
     var joined = std.ArrayList(u8).empty;
@@ -1861,6 +1992,17 @@ fn runHeadless(
     profile.inherit_personal_context = req.inherit_personal_context;
     profile.deny_shell = req.deny_shell or req.read_only;
     profile.read_only = req.read_only;
+    // Codex -c y Claude --mcp-config registran el servidor por nombre de
+    // variable; runAttempt añade el Bearer al entorno del hijo.
+    var bridge_argv: ?[][]const u8 = null;
+    defer if (bridge_argv) |argv| {
+        for (argv) |arg| allocator.free(@constCast(arg));
+        allocator.free(argv);
+    };
+    if (req.order_bridge) |bridge| {
+        bridge_argv = try buildOrderBridgeArgv(allocator, req.meta.cli_id, bridge);
+        profile.extra_argv = bridge_argv;
+    }
     var effort_config: ?[]u8 = null;
     defer if (effort_config) |value| allocator.free(value);
     if (req.reasoning_effort) |effort| {
@@ -1914,6 +2056,9 @@ fn runHeadless(
         .environ_map = req.environ_map,
         .is_cancelled_fn = req.is_cancelled_fn,
         .cancelled_ctx = req.cancelled_ctx,
+        .order_bridge = req.order_bridge,
+        .bridge_close_ctx = req.bridge_close_ctx,
+        .bridge_close_fn = req.bridge_close_fn,
     });
     errdefer report.deinit(allocator);
 
@@ -1943,7 +2088,12 @@ fn runHeadless(
         .detail = detail,
         .artifacts = report.artifacts,
         .env_warnings = report.env_warnings,
+        .stage_ms = report.stage_ms,
     };
+}
+
+fn appServerAllowed(req: RunRequest) bool {
+    return req.meta.appserver_argv != null;
 }
 
 /// Puente update_sink de ACP → EventSink del streaming DevAgents.
@@ -1952,9 +2102,17 @@ const AcpEventBridge = struct {
     /// Último texto de agent_message observado (declaración del agente).
     last_text: std.ArrayList(u8),
     allocator: std.mem.Allocator,
+    /// Reloj del connect y marca del primer evento de sesión (diagnóstico).
+    t0_ms: u64 = 0,
+    first_ms: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
+    /// true = concatenar los deltas de content (app-server emite delta a
+    /// delta); false = quedarse con el último chunk (ACP session/update).
+    accumulate_content: bool = false,
 
     fn onEvent(ctx: ?*anyopaque, ev: *const acp_client.SessionEvent) void {
         const self: *AcpEventBridge = @ptrCast(@alignCast(ctx.?));
+        if (self.t0_ms != 0 and self.first_ms.load(.acquire) == 0)
+            self.first_ms.store(GetTickCount64() -| self.t0_ms, .release);
         const kind: headless_adapter.EventKind = switch (ev.kind) {
             .content => .content,
             .reasoning => .reasoning,
@@ -1962,12 +2120,17 @@ const AcpEventBridge = struct {
             .plan => .plan,
             .usage => .status,
             .user_echo => .raw,
+            .other => if (std.mem.eql(u8, ev.variant, "warning")) .warning else .status,
             else => .status,
         };
         if (ev.text) |t| {
             if (ev.kind == .content and t.len > 0) {
-                self.last_text.clearRetainingCapacity();
-                self.last_text.appendSlice(self.allocator, t) catch {};
+                if (self.accumulate_content) {
+                    self.last_text.appendSlice(self.allocator, t) catch {};
+                } else {
+                    self.last_text.clearRetainingCapacity();
+                    self.last_text.appendSlice(self.allocator, t) catch {};
+                }
             }
             if (self.sink) |s| s.call(kind, t);
         }
@@ -1982,6 +2145,7 @@ fn runAcp(
     sb: sandbox.Sandbox,
     launch: *const executor.BatchLaunch,
 ) anyerror!RunOutcome {
+    const runAcp_started = GetTickCount64();
     const snapshot_ctx: headless_adapter.SnapshotContext = .{ .diagnostic = req.snapshot_diagnostic, .sink = req.event_sink };
     @import("workspace.zig").ensureExternalRoot(allocator, io, req.worktree) catch |e| {
         snapshot_ctx.reportRoot(allocator, req.worktree, e);
@@ -1990,13 +2154,18 @@ fn runAcp(
     // Captura sobre el handle retenido y compuerta ACL antes de lanzar nada.
     var permissions = try headless_adapter.capturePermissions(allocator, req.worktree, snapshot_ctx);
     defer permissions.deinit();
+    if (req.order_bridge) |bridge| bridge.guardRestore(&permissions);
+    const permissions_ms = GetTickCount64() -| runAcp_started;
     var restore_attempted = false;
     // El transporte ACP no devuelve si su árbol quedó atascado: se compara la
     // cuenta global (un falso positivo solo cancela una restauración).
     const stuck_before = process_tree.ProcessTree.stuck_total.load(.acquire);
-    return runAcpInner(allocator, io, task, req, sb, launch, &permissions, &restore_attempted, stuck_before) catch |e| {
+    return runAcpInner(allocator, io, task, req, sb, launch, &permissions, &restore_attempted, stuck_before, permissions_ms) catch |e| {
         // The inner scope has already killed/closed the ACP transport on error.
-        if (!restore_attempted) try headless_adapter.restoreWorkspace(allocator, &permissions, .{ .profile = headless_adapter.profileById(req.meta.cli_id) orelse return error.UnknownCli, .worktree = req.worktree, .event_sink = req.event_sink }, snapshot_ctx, process_tree.ProcessTree.stuck_total.load(.acquire) != stuck_before);
+        if (!restore_attempted) {
+            if (req.bridge_close_fn) |close| close(req.bridge_close_ctx);
+            try headless_adapter.restoreWorkspace(allocator, &permissions, .{ .profile = headless_adapter.profileById(req.meta.cli_id) orelse return error.UnknownCli, .worktree = req.worktree, .event_sink = req.event_sink }, snapshot_ctx, process_tree.ProcessTree.stuck_total.load(.acquire) != stuck_before);
+        }
         return e;
     };
 }
@@ -2011,9 +2180,13 @@ fn runAcpInner(
     permissions: *@import("workspace_acl.zig").Snapshot,
     restore_attempted: *bool,
     stuck_before: u32,
+    permissions_ms: u64,
 ) anyerror!RunOutcome {
     _ = task;
     const started = GetTickCount64();
+    // N1: reabre el puente que la restauración anterior enmudeció (rotación
+    // de cuenta o relanzamiento); la sesión y el Bearer son los de la corrida.
+    if (req.order_bridge) |bridge| bridge.resumeBridge();
     const capture = req.capture_fn orelse defaultCapture;
     const getenv = req.getenv orelse headless_adapter.defaultGetEnv;
     const acp_argv = req.meta.acp_argv.?;
@@ -2021,8 +2194,12 @@ fn runAcpInner(
     // del agente externo, que se trata como código no confiable.
     // La raíz ya pasó la compuerta ACL y la captura en `runAcp`.
     const snapshot_ctx: headless_adapter.SnapshotContext = .{ .diagnostic = req.snapshot_diagnostic, .sink = req.event_sink };
+    const baseline_t0 = GetTickCount64();
     var baseline = try headless_adapter.captureArtifactBaselineContext(allocator, io, capture, req.worktree, null, snapshot_ctx);
     defer baseline.deinit(allocator);
+    var stage: headless_adapter.StageTimes = .{ .permissions_ms = permissions_ms };
+    const baseline_t1 = GetTickCount64();
+    stage.baseline_ms = baseline_t1 -| baseline_t0;
 
     // ACP comparte exactamente el launch retenido del request, sin volver
     // a seleccionar Node/JS por PATH ni comprobar otra cadena distinta.
@@ -2041,7 +2218,9 @@ fn runAcpInner(
         for (warns.items) |w| allocator.free(w);
         warns.deinit(allocator);
     }
+    stage.prepare_ms = GetTickCount64() -| baseline_t1;
 
+    const connect_t0 = GetTickCount64();
     var client = acp_client.AcpClient.connectWithEnv(allocator, argv, req.worktree, 60 * 1000, req.environ_map) catch |e| {
         return switch (e) {
             error.OutOfMemory => error.OutOfMemory,
@@ -2062,9 +2241,20 @@ fn runAcpInner(
         .sink = req.event_sink,
         .last_text = .empty,
         .allocator = allocator,
+        .t0_ms = connect_t0,
+        .first_ms = std.atomic.Value(u64).init(0),
     };
     defer bridge.last_text.deinit(allocator);
     client.update_sink = .{ .ctx = &bridge, .func = AcpEventBridge.onEvent };
+
+    // A2: el puente por orden viaja en session/new (mcpServers), la vía que
+    // ACP define para ello — aplica a Gemini (`--acp`) y OpenCode (`acp`).
+    var acp_mcp_json: ?[]u8 = null;
+    defer if (acp_mcp_json) |j| allocator.free(j);
+    if (req.order_bridge) |order_bridge| {
+        acp_mcp_json = try buildOrderBridgeAcpJson(allocator, order_bridge);
+        client.mcp_servers_json = acp_mcp_json;
+    }
 
     try client.initialize();
     _ = try client.sessionNew(req.worktree);
@@ -2078,8 +2268,12 @@ fn runAcpInner(
     stop = res.stop_reason;
 
     const duration = GetTickCount64() -| started;
-    const timed_out = prompt_err != null and prompt_err.? == error.Timeout;
-    const cancelled = client.cancelled_local or stop == .cancelled;
+    const cancelled = client.cancelled_local or stop == .cancelled or
+        (if (prompt_err) |e| e == error.Cancelled else false);
+    const timed_out = !cancelled and (if (prompt_err) |e| e == error.Timeout else false);
+    const first_ms = bridge.first_ms.load(.acquire);
+    stage.first_event_ms = if (first_ms == 0) null else first_ms;
+    stage.process_ms = duration;
 
     const version = try allocator.dupe(u8, client.agent_info.version);
     errdefer allocator.free(version);
@@ -2088,15 +2282,23 @@ fn runAcpInner(
     client.deinit();
     client_live = false;
     restore_attempted.* = true;
+    if (req.bridge_close_fn) |close| close(req.bridge_close_ctx);
+    const restore_t0 = GetTickCount64();
     try headless_adapter.restoreWorkspace(allocator, permissions, .{ .profile = headless_adapter.profileById(req.meta.cli_id) orelse return error.UnknownCli, .worktree = req.worktree, .event_sink = req.event_sink }, snapshot_ctx, process_tree.ProcessTree.stuck_total.load(.acquire) != stuck_before);
+    stage.restore_ms = GetTickCount64() -| restore_t0;
 
     // Artefactos del diff (igual que headless): nada cuenta si el sandbox
     // rechaza una ruta — el fallo se propaga y la tarea falla honesto.
+    const changes_t0 = GetTickCount64();
     const artifacts = try headless_adapter.collectArtifactChangesContext(allocator, io, capture, req.worktree, baseline, sb, snapshot_ctx);
     errdefer {
         for (artifacts) |*a| a.deinit(allocator);
         allocator.free(artifacts);
     }
+    stage.changes_ms = GetTickCount64() -| changes_t0;
+    stage.total_ms = GetTickCount64() -| started;
+    stage.report_ms = stage.total_ms -| (stage.env_ms + stage.baseline_ms + stage.prepare_ms +
+        stage.permissions_ms + stage.process_ms + stage.restore_ms + stage.changes_ms);
 
     const success = prompt_err == null and !cancelled and stop == .end_turn;
     const declaration = try allocator.dupe(u8, bridge.last_text.items);
@@ -2125,7 +2327,565 @@ fn runAcpInner(
         .detail = detail,
         .artifacts = artifacts,
         .env_warnings = try warns.toOwnedSlice(allocator),
+        .stage_ms = stage,
     };
+}
+
+// ── Codex por `codex app-server` ─────────────────────────────────────────
+// Mismo molde que runAcp: la raíz ya pasó compuerta ACL y captura; la línea
+// base precede al arranque del servidor; el puente por orden viaja en
+// thread/start `config` (mcp_servers), y las aprobaciones del turno pasan
+// por la seam permission_fn con solo accept/decline/cancel.
+
+fn runAppServer(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    task: planner.PlannedTask,
+    req: RunRequest,
+    sb: sandbox.Sandbox,
+    launch: *const executor.BatchLaunch,
+) anyerror!RunOutcome {
+    const runAs_started = GetTickCount64();
+    const snapshot_ctx: headless_adapter.SnapshotContext = .{ .diagnostic = req.snapshot_diagnostic, .sink = req.event_sink };
+    @import("workspace.zig").ensureExternalRoot(allocator, io, req.worktree) catch |e| {
+        snapshot_ctx.reportRoot(allocator, req.worktree, e);
+        return e;
+    };
+    var permissions = try headless_adapter.capturePermissions(allocator, req.worktree, snapshot_ctx);
+    defer permissions.deinit();
+    const permissions_ms = GetTickCount64() -| runAs_started;
+    var restore_attempted = false;
+    const stuck_before = process_tree.ProcessTree.stuck_total.load(.acquire);
+    return runAppServerInner(allocator, io, task, req, sb, launch, &permissions, &restore_attempted, permissions_ms) catch |e| {
+        if (!restore_attempted) {
+            if (req.bridge_close_fn) |close| close(req.bridge_close_ctx);
+            try headless_adapter.restoreWorkspace(allocator, &permissions, .{ .profile = headless_adapter.profileById(req.meta.cli_id) orelse return error.UnknownCli, .worktree = req.worktree, .event_sink = req.event_sink }, snapshot_ctx, process_tree.ProcessTree.stuck_total.load(.acquire) != stuck_before);
+        }
+        return e;
+    };
+}
+
+fn runAppServerInner(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    task: planner.PlannedTask,
+    req: RunRequest,
+    sb: sandbox.Sandbox,
+    launch: *const executor.BatchLaunch,
+    permissions: *@import("workspace_acl.zig").Snapshot,
+    restore_attempted: *bool,
+    permissions_ms: u64,
+) anyerror!RunOutcome {
+    if (req.order_bridge) |bridge| bridge.guardRestore(permissions);
+    const started = GetTickCount64();
+    // N1: misma reanudación del puente que en ACP/headless.
+    if (req.order_bridge) |bridge| bridge.resumeBridge();
+    const capture = req.capture_fn orelse defaultCapture;
+    const getenv = req.getenv orelse headless_adapter.defaultGetEnv;
+    const as_argv = req.meta.appserver_argv.?;
+    const snapshot_ctx: headless_adapter.SnapshotContext = .{ .diagnostic = req.snapshot_diagnostic, .sink = req.event_sink };
+    const baseline_t0 = GetTickCount64();
+    var baseline = try headless_adapter.captureArtifactBaselineContext(allocator, io, capture, req.worktree, null, snapshot_ctx);
+    defer baseline.deinit(allocator);
+    var stage: headless_adapter.StageTimes = .{ .permissions_ms = permissions_ms };
+    const baseline_t1 = GetTickCount64();
+    stage.baseline_ms = baseline_t1 -| baseline_t0;
+
+    const prefix = try copyLaunchPrefix(allocator, launch);
+    defer freeSpawnPrefix(allocator, prefix);
+    var argv = try allocator.alloc([]const u8, prefix.len + as_argv.len);
+    defer allocator.free(argv);
+    @memcpy(argv[0..prefix.len], prefix);
+    @memcpy(argv[prefix.len..], as_argv);
+    stage.prepare_ms = GetTickCount64() -| baseline_t1;
+
+    const connect_t0 = GetTickCount64();
+    // A1 (G5-04): el app-server recibe el MISMO entorno aislado de contexto
+    // personal que la vía headless (`external_context.environment`), no el
+    // entorno crudo del llamador; el token del puente se añade encima.
+    var parent_env: ?std.process.Environ.Map = null;
+    defer if (parent_env) |*env| env.deinit();
+    const parent = req.environ_map orelse blk: {
+        parent_env = try @import("platform.zig").environ().createMap(allocator);
+        break :blk &parent_env.?;
+    };
+    var child_env_map = try @import("external_context.zig").environment(allocator, io, parent, req.meta.cli_id, req.worktree, req.inherit_personal_context);
+    defer child_env_map.deinit();
+    if (!req.inherit_personal_context and std.mem.eql(u8, req.meta.cli_id, "codex")) {
+        @import("external_context.zig").checkCodexGlobals(allocator, io, &child_env_map) catch |e| {
+            if (req.event_sink) |sink| sink.call(.warning, "external_context_blocked: Codex no se lanzó porque tienes instrucciones personales (AGENTS.md en tu carpeta de Codex) y DevAgents, por defecto, no se las pasa; Codex no permite omitir solo esas. Pulsa «Heredar mis instrucciones» o actívalo en Configuración › Agentes externos. Tus habilidades, MCP y sesión no se tocaron.");
+            return e;
+        };
+    }
+    if (req.order_bridge) |order_bridge| try order_bridge.putToken(&child_env_map);
+    const child_env: ?*const std.process.Environ.Map = &child_env_map;
+    var client = codex_app_server.CodexAppServer.connectWithEnv(allocator, argv, req.worktree, 60 * 1000, child_env) catch |e| {
+        return switch (e) {
+            error.OutOfMemory => error.OutOfMemory,
+            error.UnsafeBatchArgument => error.UnsafeBatchArgument,
+            else => error.SpawnFailed,
+        };
+    };
+    defer client.deinit();
+
+    client.permission_fn = req.permission_fn;
+    client.permission_ctx = req.permission_ctx;
+    client.is_cancelled_fn = req.is_cancelled_fn;
+    client.cancelled_ctx = req.cancelled_ctx;
+    client.worktree = req.worktree;
+
+    var bridge = AcpEventBridge{
+        .sink = req.event_sink,
+        .last_text = .empty,
+        .allocator = allocator,
+        .t0_ms = connect_t0,
+        .first_ms = std.atomic.Value(u64).init(0),
+        .accumulate_content = true,
+    };
+    defer bridge.last_text.deinit(allocator);
+    client.update_sink = .{ .ctx = &bridge, .func = AcpEventBridge.onEvent };
+
+    // Pin de modelo solo si es explícito (misma regla que el pin headless).
+    if (req.model) |m| {
+        if (!std.mem.eql(u8, m, req.meta.cli_id) and !std.mem.eql(u8, m, "default"))
+            client.model = m;
+    }
+    client.reasoning_effort = req.reasoning_effort;
+
+    client.sandbox = if (req.read_only) .read_only else .workspace_write;
+    client.deny_shell = req.deny_shell;
+    if (req.read_only) {
+        if (req.event_sink) |sink| sink.call(.status, "permisos: planificación en solo lectura");
+    }
+
+    const as_config_json = try buildAppServerConfigJson(allocator, req.order_bridge, req.deny_shell);
+    defer if (as_config_json) |j| allocator.free(j);
+    client.config_json = as_config_json;
+
+    // Misma política de prompt que headless: reglas del proyecto y, sin
+    // herencia personal, el prompt de contexto del worktree (G5-04).
+    const ruled_description = try (@import("project_rules.zig").Context{}).withCliBlock(allocator, req.prompt);
+    defer allocator.free(ruled_description);
+    const context_prompt = if (!req.inherit_personal_context and std.mem.eql(u8, req.meta.cli_id, "codex"))
+        try @import("external_context.zig").projectPrompt(allocator, io, req.worktree, ruled_description)
+    else
+        null;
+    defer if (context_prompt) |p| allocator.free(p);
+    const launch_prompt = context_prompt orelse ruled_description;
+
+    const fallback: ?[]const u8 = fallback: {
+        const unconfirmed = "codex app-server no confirmó solo lectura; se intenta codex exec";
+        client.initialize() catch |e| {
+            if (!req.read_only or e == error.OutOfMemory or e == error.PermissionViolation) return e;
+            break :fallback unconfirmed;
+        };
+        if (req.resume_session) |sid| {
+            client.threadResume(sid, req.worktree) catch |e| {
+                if (e == error.OutOfMemory or e == error.PermissionViolation) return e;
+                if (req.read_only and e == error.RestrictionsUnconfirmed) break :fallback unconfirmed;
+                break :fallback "codex app-server no pudo reanudar el hilo; se intenta codex exec resume";
+            };
+            const adopted = client.thread_id orelse return error.ProtocolError;
+            if (!std.mem.eql(u8, adopted, sid))
+                break :fallback "codex app-server devolvió otro hilo; se intenta codex exec resume";
+        } else {
+            client.threadStart(req.worktree) catch |e| {
+                if (!req.read_only or e == error.OutOfMemory or e == error.PermissionViolation) return e;
+                break :fallback unconfirmed;
+            };
+        }
+        break :fallback null;
+    };
+    if (fallback) |reason| {
+        restore_attempted.* = true;
+        try closeAppServerAndRestore(&client, allocator, req, permissions, snapshot_ctx);
+        if (req.resume_session) |sid| {
+            if (req.session_sink) |sink| try sink.call(.restart, sid, reason);
+        }
+        if (req.event_sink) |sink| sink.call(.warning, reason);
+        return runHeadless(allocator, io, task, req, sb, launch);
+    }
+    const argv_censored = try censorArgv(allocator, argv, req.getenv);
+    errdefer allocator.free(argv_censored);
+
+    var warns = try headless_adapter.billingEnvWarnings(allocator, getenv);
+    errdefer {
+        for (warns.items) |w| allocator.free(w);
+        warns.deinit(allocator);
+    }
+    // Checkpoint del hilo para la próxima reanudación (mismo contrato que
+    // inspectJsonLine de headless: saved siempre, resumed si coincide).
+    if (client.thread_id) |tid| {
+        if (@import("external_session.zig").validId(tid)) {
+            if (req.session_sink) |sink| {
+                try sink.call(.saved, tid, "");
+                if (req.resume_session != null) try sink.call(.resumed, tid, "");
+            }
+        }
+    }
+
+    var turn_status: ?[]u8 = null;
+    var prompt_err: ?anyerror = null;
+    const res = client.runTurn(launch_prompt, req.timeout_ms) catch |e| blk: {
+        prompt_err = e;
+        break :blk null;
+    };
+    turn_status = res;
+    defer {
+        if (turn_status) |s| allocator.free(s);
+    }
+
+    const duration = GetTickCount64() -| started;
+    const timed_out = prompt_err != null and prompt_err.? == error.Timeout;
+    const status_str = turn_status orelse "";
+    // G5-11: la cancelación observada (propia o externa) manda sobre un
+    // `completed` tardío; TurnCancelled cuenta como cancelado, no timeout.
+    const externally_cancelled = if (req.is_cancelled_fn) |f| f(req.cancelled_ctx) else false;
+    const permission_violation = if (prompt_err) |err| err == error.PermissionViolation else false;
+    const cancelled = !permission_violation and (client.cancelled_local or externally_cancelled or
+        std.mem.eql(u8, status_str, "interrupted"));
+    const turn_ok = std.mem.eql(u8, status_str, "completed");
+    const first_ms = bridge.first_ms.load(.acquire);
+    stage.first_event_ms = if (first_ms == 0) null else first_ms;
+    stage.process_ms = duration;
+
+    const version = try allocator.dupe(u8, if (client.agent_version.len > 0) client.agent_version else "app-server");
+    errdefer allocator.free(version);
+    const last_error = if (client.last_error) |value| try allocator.dupe(u8, value) else null;
+    defer if (last_error) |value| allocator.free(value);
+    restore_attempted.* = true;
+    const restore_t0 = GetTickCount64();
+    try closeAppServerAndRestore(&client, allocator, req, permissions, snapshot_ctx);
+    stage.restore_ms = GetTickCount64() -| restore_t0;
+
+    const changes_t0 = GetTickCount64();
+    const artifacts = try headless_adapter.collectArtifactChangesContext(allocator, io, capture, req.worktree, baseline, sb, snapshot_ctx);
+    errdefer {
+        for (artifacts) |*a| a.deinit(allocator);
+        allocator.free(artifacts);
+    }
+    stage.changes_ms = GetTickCount64() -| changes_t0;
+    stage.total_ms = GetTickCount64() -| started;
+    stage.report_ms = stage.total_ms -| (stage.env_ms + stage.baseline_ms + stage.prepare_ms +
+        stage.permissions_ms + stage.process_ms + stage.restore_ms + stage.changes_ms);
+
+    const success = prompt_err == null and !cancelled and turn_ok;
+    const declaration = try allocator.dupe(u8, bridge.last_text.items);
+    errdefer allocator.free(declaration);
+    const detail = if (permission_violation)
+        try allocator.dupe(u8, codex_app_server.SHELL_VIOLATION)
+    else if (last_error) |le|
+        try std.fmt.allocPrint(allocator, "codex-app-server status={s} err={s}", .{ status_str, le })
+    else
+        try std.fmt.allocPrint(allocator, "codex-app-server status={s}", .{status_str});
+    errdefer allocator.free(detail);
+
+    return .{
+        .success = success,
+        .timed_out = timed_out,
+        .turn_limited = false,
+        .cancelled = cancelled,
+        .exit_code = null,
+        .duration_ms = duration,
+        .turns = 1,
+        .prompt_tokens = 0,
+        .completion_tokens = 0,
+        .agent_version = version,
+        .argv_censored = argv_censored,
+        .declaration = declaration,
+        .detail = detail,
+        .artifacts = artifacts,
+        .env_warnings = try warns.toOwnedSlice(allocator),
+        .stage_ms = stage,
+    };
+}
+
+fn closeAppServerAndRestore(
+    client: *@import("codex_app_server.zig").CodexAppServer,
+    allocator: std.mem.Allocator,
+    req: RunRequest,
+    permissions: *@import("workspace_acl.zig").Snapshot,
+    snapshot_ctx: headless_adapter.SnapshotContext,
+) !void {
+    const stopped = client.close();
+    if (req.bridge_close_fn) |close| close(req.bridge_close_ctx);
+    try headless_adapter.restoreWorkspace(allocator, permissions, .{
+        .profile = headless_adapter.profileById(req.meta.cli_id) orelse return error.UnknownCli,
+        .worktree = req.worktree,
+        .event_sink = req.event_sink,
+    }, snapshot_ctx, !stopped);
+}
+
+fn buildAppServerConfigJson(a: std.mem.Allocator, bridge: ?headless_adapter.OrderBridge, deny_shell: bool) !?[]u8 {
+    if (bridge == null and !deny_shell) return null;
+    const Features = struct { shell_tool: bool = false, unified_exec: bool = false };
+    const McpServers = struct {
+        devagents: struct {
+            command: []const u8,
+            env: struct {
+                DEVAGENTS_ORDER_BRIDGE_URL: []const u8,
+                DEVAGENTS_ORDER_BRIDGE_READ_ONLY: []const u8,
+            },
+            env_vars: [1][]const u8,
+        },
+    };
+    return try std.json.Stringify.valueAlloc(a, .{
+        .features = if (deny_shell) @as(?Features, .{}) else null,
+        .mcp_servers = if (bridge) |b| @as(?McpServers, .{ .devagents = .{
+            .command = b.server_exe,
+            .env = .{
+                .DEVAGENTS_ORDER_BRIDGE_URL = b.url,
+                .DEVAGENTS_ORDER_BRIDGE_READ_ONLY = if (b.read_only) "1" else "0",
+            },
+            .env_vars = .{headless_adapter.OrderBridge.token_env},
+        } }) else null,
+    }, .{ .emit_null_optional_fields = false });
+}
+
+test "A2 app-server: config del puente por orden en thread/start" {
+    const a = std.testing.allocator;
+    const bridge: headless_adapter.OrderBridge = .{
+        .url = "http://127.0.0.1:9",
+        .token = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+        .server_exe = "devagents-mcp.exe",
+        .read_only = true,
+    };
+    const cfg = (try buildAppServerConfigJson(a, bridge, true)).?;
+    defer a.free(cfg);
+    try std.testing.expect(std.mem.indexOf(u8, cfg, "\"mcp_servers\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, cfg, "devagents-mcp.exe") != null);
+    try std.testing.expect(std.mem.indexOf(u8, cfg, "\"env_vars\":[\"DEVAGENTS_ORDER_BRIDGE_TOKEN\"]") != null);
+    try std.testing.expect(std.mem.indexOf(u8, cfg, bridge.token) == null);
+    try std.testing.expect(std.mem.indexOf(u8, cfg, "\"features\":{\"shell_tool\":false,\"unified_exec\":false}") != null);
+    try std.testing.expect((try buildAppServerConfigJson(a, null, false)) == null);
+}
+
+test "G4b-codex: deny_shell keeps the app-server route" {
+    const meta: AgentMeta = .{ .cli_id = "codex", .exe = "codex", .display = "Codex", .manufacturer = .openai, .acp_argv = null, .appserver_argv = &.{"app-server"} };
+    var req: RunRequest = .{ .meta = meta, .prompt = "test", .worktree = ".", .timeout_ms = 1000, .max_turns = 1 };
+    try std.testing.expect(appServerAllowed(req));
+    req.deny_shell = true;
+    try std.testing.expect(appServerAllowed(req));
+}
+
+fn testCodexDenyShell(scenario: enum { start, resume_thread, approvals, violation }) !void {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    const bin = (try headless_adapter.defaultGetEnv(a, "BEATS_TEST_BIN_DIR")) orelse return error.MissingMockBin;
+    defer a.free(bin);
+    const exe = try std.fs.path.join(a, &.{ bin, "cli-worker-mock" ++ comptime @import("builtin").target.exeFileExt() });
+    defer a.free(exe);
+    const exe_z = try a.dupeZ(u8, exe);
+    defer a.free(exe_z);
+    const launch: executor.BatchLaunch = .{ .exe = exe_z, .prefix = &.{} };
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(root);
+    var sb = try sandbox.Sandbox.init(a, root);
+    defer sb.deinit();
+    var env = std.process.Environ.Map.init(a);
+    defer env.deinit();
+    try env.put("USERPROFILE", root);
+    try env.put("HOME", root);
+    try env.put("CODEX_HOME", root);
+    const Observer = struct {
+        edit_approvals: usize = 0,
+        other_approvals: usize = 0,
+        blocked: usize = 0,
+        violated: bool = false,
+        content: bool = false,
+
+        fn decide(raw: ?*anyopaque, _: []const u8, tool: []const u8, options: []const u8) anyerror!@import("acp_client.zig").PermissionOutcome {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            if (std.mem.indexOf(u8, tool, "\"kind\":\"edit\"") != null and std.mem.indexOf(u8, tool, "\"path\":\"edit.txt\"") != null)
+                self.edit_approvals += 1
+            else
+                self.other_approvals += 1;
+            const option = pickOption(std.testing.allocator, options, true) orelse return .cancelled;
+            defer std.testing.allocator.free(option);
+            try std.testing.expectEqualStrings("accept", option);
+            return .{ .selected = "accept" };
+        }
+
+        fn event(raw: *anyopaque, kind: headless_adapter.EventKind, msg: []const u8) void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            if (kind == .content and std.mem.eql(u8, msg, "app-server activo")) self.content = true;
+            if (kind == .warning and std.mem.eql(u8, msg, "comando bloqueado por permisos")) self.blocked += 1;
+            if (kind == .warning and std.mem.eql(u8, msg, codex_app_server.SHELL_VIOLATION)) self.violated = true;
+        }
+    };
+    var observer: Observer = .{};
+    const fixture = switch (scenario) {
+        .start => "--codex-deny-shell-start",
+        .resume_thread => "--codex-deny-shell-resume",
+        .approvals => "--codex-deny-shell-approvals",
+        .violation => "--codex-deny-shell-violation",
+    };
+    var outcome = try runAppServer(a, io, .{
+        .id = "deny-shell",
+        .task_type = .programar,
+        .department = "test",
+        .description = "test",
+        .contract_fields = &.{},
+        .depends_on = &.{},
+    }, .{
+        .meta = .{ .cli_id = "codex", .exe = "codex", .display = "Codex", .manufacturer = .openai, .acp_argv = null, .appserver_argv = &.{fixture} },
+        .prompt = "test deny_shell",
+        .worktree = root,
+        .timeout_ms = 10_000,
+        .max_turns = 1,
+        .exe_path = exe,
+        .environ_map = &env,
+        .resume_session = if (scenario == .resume_thread) "mock-thread" else null,
+        .deny_shell = true,
+        .permission_fn = Observer.decide,
+        .permission_ctx = &observer,
+        .event_sink = .{ .ctx = &observer, .callFn = Observer.event },
+    }, sb, &launch);
+    defer outcome.deinit(a);
+
+    const thread_request = try tmp.dir.readFileAlloc(io, "thread-request.json", a, .limited(8192));
+    defer a.free(thread_request);
+    try std.testing.expect(std.mem.indexOf(u8, thread_request, "\"config\":{\"features\":{\"shell_tool\":false,\"unified_exec\":false}}") != null);
+    const turn_request = try tmp.dir.readFileAlloc(io, "turn-request.json", a, .limited(8192));
+    defer a.free(turn_request);
+    for ([_][]const u8{ thread_request, turn_request }) |request| {
+        try std.testing.expect(std.mem.indexOf(u8, request, "\"approvalPolicy\":\"untrusted\"") != null);
+    }
+    try std.testing.expectEqual(@as(usize, 0), observer.other_approvals);
+    try std.testing.expectEqual(scenario == .violation, observer.violated);
+    try std.testing.expectEqual(scenario != .violation, outcome.success);
+    try std.testing.expectEqual(scenario != .violation, observer.content);
+    if (scenario == .violation) {
+        try std.testing.expect(!outcome.cancelled and !outcome.timed_out);
+        try std.testing.expectEqualStrings(codex_app_server.SHELL_VIOLATION, outcome.detail);
+        const pids = try tmp.dir.readFileAlloc(io, "app-server.pids", a, .limited(64));
+        defer a.free(pids);
+        var ids = std.mem.splitScalar(u8, pids, ' ');
+        try process_tree.expectTestProcessStopped(try std.fmt.parseInt(u32, ids.next() orelse return error.MissingParentPid, 10));
+        try process_tree.expectTestProcessStopped(try std.fmt.parseInt(u32, ids.next() orelse return error.MissingChildPid, 10));
+    } else if (scenario == .approvals) {
+        try std.testing.expectEqual(@as(usize, 3), observer.blocked);
+        try std.testing.expectEqual(@as(usize, 0), observer.edit_approvals);
+    } else {
+        try std.testing.expectEqual(@as(usize, 1), observer.edit_approvals);
+        const edited = try tmp.dir.readFileAlloc(io, "edit.txt", a, .limited(64));
+        defer a.free(edited);
+        try std.testing.expectEqualStrings("approved edit", edited);
+    }
+}
+
+test "G4b-codex configuration: Manual start and resume stream and approve a scoped edit" {
+    if (@import("builtin").os.tag != .windows) return @import("platform.zig").skip("T9: app-server de Codex (CLI externa) con ACL del espacio y job de Windows; en Linux defaultRun se detiene antes en cli_policy.verify con ExternalCliUnavailableOnLinux");
+    try testCodexDenyShell(.start);
+    try testCodexDenyShell(.resume_thread);
+}
+
+test "G4b-codex approvals: terminal requests decline without consulting permission_fn" {
+    if (@import("builtin").os.tag != .windows) return @import("platform.zig").skip("T9: app-server de Codex (CLI externa) con ACL del espacio y job de Windows; en Linux defaultRun se detiene antes en cli_policy.verify con ExternalCliUnavailableOnLinux");
+    try testCodexDenyShell(.approvals);
+}
+
+test "G4b-codex surveillance: observed command fails turn and stops app-server and descendant" {
+    if (@import("builtin").os.tag != .windows) return @import("platform.zig").skip("T9: app-server de Codex (CLI externa) con ACL del espacio y job de Windows; en Linux defaultRun se detiene antes en cli_policy.verify con ExternalCliUnavailableOnLinux");
+    try testCodexDenyShell(.violation);
+}
+
+test "G4-codex G5-07 G5-04: verified app-server shutdown before exec fallback and checkpoint" {
+    if (@import("builtin").os.tag != .windows) return @import("platform.zig").skip("T9: app-server de Codex (CLI externa) con ACL del espacio y job de Windows; en Linux defaultRun se detiene antes en cli_policy.verify con ExternalCliUnavailableOnLinux");
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    const bin = (try headless_adapter.defaultGetEnv(a, "BEATS_TEST_BIN_DIR")) orelse return error.MissingMockBin;
+    defer a.free(bin);
+    const exe = try std.fs.path.join(a, &.{ bin, "cli-worker-mock" ++ comptime @import("builtin").target.exeFileExt() });
+    defer a.free(exe);
+    const exe_z = try a.dupeZ(u8, exe);
+    defer a.free(exe_z);
+    const launch: executor.BatchLaunch = .{ .exe = exe_z, .prefix = &.{} };
+
+    const Observer = struct {
+        dir: std.Io.Dir,
+        saw_closed: bool = false,
+        saw_restart: bool = false,
+        bad_checkpoint: bool = false,
+        close_error: ?anyerror = null,
+
+        fn close(raw: ?*anyopaque) void {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            if (self.saw_closed or self.close_error != null) return;
+            self.verifyClosed() catch |e| {
+                self.close_error = e;
+                return;
+            };
+            self.saw_closed = true;
+        }
+
+        fn verifyClosed(self: *@This()) !void {
+            const test_io = std.testing.io;
+            const test_allocator = std.testing.allocator;
+            const pid_bytes = try self.dir.readFileAlloc(test_io, "app-server.pid", test_allocator, .limited(32));
+            defer test_allocator.free(pid_bytes);
+            const pid = try std.fmt.parseInt(u32, pid_bytes, 10);
+            try process_tree.expectTestProcessStopped(pid);
+            try self.dir.writeFile(test_io, .{ .sub_path = "app-server.closed", .data = "verified" });
+        }
+
+        fn getenv(_: std.mem.Allocator, _: []const u8) anyerror!?[]u8 {
+            return null;
+        }
+
+        fn session(raw: *anyopaque, kind: @import("external_session.zig").Kind, id: ?[]const u8, _: []const u8) anyerror!void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            if (kind == .restart) self.saw_restart = true;
+            if (!std.mem.eql(u8, id orelse "", "expected-checkpoint")) self.bad_checkpoint = true;
+        }
+    };
+    for ([_][]const u8{ "--codex-fallback-different", "--codex-fallback-rejected", "--codex-fallback-unconfirmed" }) |scenario| {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        const root = try tmp.dir.realPathFileAlloc(io, ".", a);
+        defer a.free(root);
+        var sb = try sandbox.Sandbox.init(a, root);
+        defer sb.deinit();
+        var env = std.process.Environ.Map.init(a);
+        defer env.deinit();
+        try env.put("USERPROFILE", root);
+        try env.put("HOME", root);
+        var observer: Observer = .{ .dir = tmp.dir };
+        const read_only = std.mem.eql(u8, scenario, "--codex-fallback-unconfirmed");
+        const req: RunRequest = .{
+            .meta = .{ .cli_id = "codex", .exe = "codex", .display = "Codex", .manufacturer = .openai, .acp_argv = null, .appserver_argv = &.{scenario} },
+            .worktree = root,
+            .prompt = "test fallback",
+            .timeout_ms = 5000,
+            .max_turns = 1,
+            .detected_version = "mock",
+            .exe_path = exe,
+            .environ_map = &env,
+            .getenv = Observer.getenv,
+            .resume_session = if (read_only) null else "expected-checkpoint",
+            .read_only = read_only,
+            .bridge_close_fn = Observer.close,
+            .bridge_close_ctx = &observer,
+            .session_sink = .{ .ctx = &observer, .callFn = Observer.session },
+        };
+        var outcome = try runAppServer(a, io, .{
+            .id = "fallback",
+            .task_type = .programar,
+            .department = "test",
+            .description = "test",
+            .contract_fields = &.{},
+            .depends_on = &.{},
+        }, req, sb, &launch);
+        defer outcome.deinit(a);
+        if (observer.close_error) |e| return e;
+        try std.testing.expect(observer.saw_closed);
+        try std.testing.expectEqual(!read_only, observer.saw_restart);
+        try std.testing.expect(!observer.bad_checkpoint);
+        try std.testing.expect(outcome.success);
+        try std.testing.expectEqualStrings("fallback finished", outcome.declaration);
+    }
 }
 
 // ── Coste (E5.08): usage_records con categoría subscription ────────────────
@@ -2223,6 +2983,12 @@ pub fn classifyPermission(
         return if (found) .allow else .ask;
     }
 
+    // Ampliación de permisos del sandbox (Codex app-server
+    // item/permissions/requestApproval): SIEMPRE tarjeta — el perfil
+    // entero (fs + red) debe verse antes de conceder nada, y el accept
+    // solo vale con alcance de una petición (G5-05).
+    if (std.mem.eql(u8, kind, "permission_escalation")) return .ask;
+
     if (std.mem.eql(u8, kind, "think")) return .allow;
 
     // execute / fetch / switch_mode / other / ausente → comando gobernado.
@@ -2266,25 +3032,19 @@ pub fn pickOption(allocator: std.mem.Allocator, options_json: []const u8, allow:
     var parsed = std.json.parseFromSlice(std.json.Value, allocator, options_json, .{}) catch return null;
     defer parsed.deinit();
     if (parsed.value != .array) return null;
-    var fallback: ?[]const u8 = null;
     for (parsed.value.array.items) |opt| {
         if (opt != .object) continue;
         const o = opt.object;
         const oid = if (o.get("optionId")) |v| (if (v == .string) v.string else "") else "";
         const kind = if (o.get("kind")) |v| (if (v == .string) v.string else "") else "";
         if (oid.len == 0) continue;
-        const is_allow_opt = std.mem.startsWith(u8, kind, "allow");
-        if (allow and is_allow_opt) {
-            if (std.mem.eql(u8, kind, "allow_once")) return dupStr(allocator, oid);
-            if (fallback == null) fallback = oid;
-        } else if (!allow and !is_allow_opt and kind.len > 0) {
-            if (std.mem.eql(u8, kind, "reject_once")) return dupStr(allocator, oid);
-            if (fallback == null) fallback = oid;
-        } else if (!allow and kind.len == 0) {
-            if (fallback == null) fallback = oid;
-        }
+        // El veredicto de gobernanza es por ESTA llamada —
+        // elegir «allow_always»/«reject_always» ampliaría el permiso concedido.
+        // Solo valen las opciones *_once; si el agente no las ofrece, se
+        // cancela (null) en vez de persistir la decisión.
+        if (allow and std.mem.eql(u8, kind, "allow_once")) return dupStr(allocator, oid);
+        if (!allow and std.mem.eql(u8, kind, "reject_once")) return dupStr(allocator, oid);
     }
-    if (fallback) |f| return dupStr(allocator, f);
     return null;
 }
 
@@ -2597,6 +3357,20 @@ test "classifyPermission: comandos por modo de gobernanza" {
     try testing.expectEqual(PermissionVerdict.deny, classifyPermission(a, "not json", sb, .{}));
 }
 
+test "G5-05 classifyPermission: permission_escalation siempre pide tarjeta con el perfil entero" {
+    const a = testing.allocator;
+    var sb = try sandbox.Sandbox.init(a, "C:\\wt");
+    defer sb.deinit();
+    // El JSON sintético del app-server lleva el perfil completo en
+    // rawInput.permissions; en NINGÚN modo se autoaprueba una ampliación
+    // del sandbox (fs fuera del worktree o red).
+    const tc = "{\"kind\":\"permission_escalation\",\"title\":\"ampliación de permisos del sandbox\",\"rawInput\":{\"permissions\":{\"fileSystem\":{\"entries\":[{\"path\":\"C:\\\\fuera\",\"access\":\"write\"}]},\"network\":{\"enabled\":true}}}}";
+    try testing.expect(std.mem.indexOf(u8, tc, "C:\\\\fuera") != null);
+    try testing.expectEqual(PermissionVerdict.ask, classifyPermission(a, tc, sb, .{}));
+    try testing.expectEqual(PermissionVerdict.ask, classifyPermission(a, tc, sb, .{ .mode = .bypass }));
+    try testing.expectEqual(PermissionVerdict.ask, classifyPermission(a, tc, sb, .{ .mode = .autonomous }));
+}
+
 test "pickOption: allow_once preferido; reject para deny" {
     const a = testing.allocator;
     const opts = "[{\"optionId\":\"r1\",\"kind\":\"reject_once\"},{\"optionId\":\"a1\",\"kind\":\"allow_always\"},{\"optionId\":\"a2\",\"kind\":\"allow_once\"}]";
@@ -2608,6 +3382,9 @@ test "pickOption: allow_once preferido; reject para deny" {
     try testing.expectEqualStrings("r1", rej);
     // Sin opción de la clase pedida → null (cancelled).
     try testing.expect(pickOption(a, "[{\"optionId\":\"a\",\"kind\":\"allow_once\"}]", false) == null);
+    // «always» ampliaría el permiso — solo valen las *_once.
+    try testing.expect(pickOption(a, "[{\"optionId\":\"aa\",\"kind\":\"allow_always\"}]", true) == null);
+    try testing.expect(pickOption(a, "[{\"optionId\":\"ra\",\"kind\":\"reject_always\"}]", false) == null);
 }
 
 // ── Resolución de shims .cmd (E5.08): los CLIs npm solo existen como .cmd ──
@@ -2716,6 +3493,8 @@ test "VG1 H19: fake claude on PATH outside double directories cannot be detected
     defer a.free(double);
     try test_cli_guard.checkArgv(a, &.{ "cmd.exe", "/d", "/s", "/c", double });
     try testing.expectError(error.TestRealCliForbidden, test_cli_guard.checkArgv(a, &.{ "cmd.exe", "/d", "/s", "/c", fx.shim }));
+    // La huella git del árbol no es un CLI de agente: pasa con el guardián activo.
+    try test_cli_guard.checkArgv(a, &.{ "git", "rev-parse", "--show-toplevel" });
     const meta = metaForCliId("claude-code").?;
     try testing.expect((try detectOne(a, discoveryCapture, meta, null)) == null);
     try testing.expectError(error.TestRealCliForbidden, detectCandidates(a, discoveryCapture, meta, &.{fx.shim}, true));
@@ -3164,4 +3943,187 @@ test "SEC2 external dispatch prefix uses retained launch without resolving again
     try testing.expectEqualStrings(prefix[0], copied[1]);
     try testing.expect(copied[0].ptr != launch.exe.ptr);
     try testing.expect(copied[1].ptr != launch.prefix[0].ptr);
+}
+
+// ── Puente MCP por orden (A2) ──────────────────────────────────────────────
+
+/// Cadena JSON entrecomillada (para --mcp-config de Claude y session/new de
+/// ACP). Devuelve slice owned.
+fn jsonQuote(a: std.mem.Allocator, s: []const u8) ![]u8 {
+    return std.json.Stringify.valueAlloc(a, s, .{});
+}
+
+/// Literal TOML entrecomillado para `-c key=value` de Codex (escapa `\` y `"`).
+fn tomlString(a: std.mem.Allocator, s: []const u8) ![]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(a);
+    try out.append(a, '"');
+    for (s) |c| {
+        if (c == '\\' or c == '"') try out.append(a, '\\');
+        try out.append(a, c);
+    }
+    try out.append(a, '"');
+    return out.toOwnedSlice(a);
+}
+
+/// Argumentos de línea de órdenes que registran el puente en Codex
+/// (`-c mcp_servers.devagents.*`, TOML) y Claude Code (`--mcp-config` JSON de
+/// una línea). Solo los CLIs con flag verificado en su --help; OpenCode va
+/// por OPENCODE_CONFIG_CONTENT y Gemini por .gemini/settings.json del
+/// worktree (headless_adapter.runAttempt). Null para ACP (session/new) y
+/// para CLIs sin vía en turno.
+fn buildOrderBridgeArgv(a: std.mem.Allocator, cli_id: []const u8, bridge: headless_adapter.OrderBridge) !?[][]const u8 {
+    const is_codex = std.mem.eql(u8, cli_id, "codex");
+    const is_claude = std.mem.eql(u8, cli_id, "claude-code");
+    if (!is_codex and !is_claude) return null;
+    var argv = std.ArrayList([]const u8).empty;
+    errdefer {
+        for (argv.items) |s| a.free(s);
+        argv.deinit(a);
+    }
+    const ro = if (bridge.read_only) "1" else "0";
+    if (is_codex) {
+        const exe = try tomlString(a, bridge.server_exe);
+        defer a.free(exe);
+        const url = try tomlString(a, bridge.url);
+        defer a.free(url);
+        const token = "[\"" ++ headless_adapter.OrderBridge.token_env ++ "\"]";
+        const ro_v = try tomlString(a, ro);
+        defer a.free(ro_v);
+        const keys = [_][]const u8{
+            "command",
+            "env.DEVAGENTS_ORDER_BRIDGE_URL",
+            "env_vars",
+            "env.DEVAGENTS_ORDER_BRIDGE_READ_ONLY",
+        };
+        const vals = [_][]const u8{ exe, url, token, ro_v };
+        for (keys, vals) |key, val| {
+            // Todo item del argv devuelto es owned: ni literales ni slices
+            // prestadas, el llamador libera cada elemento.
+            try argv.append(a, try a.dupe(u8, "-c"));
+            try argv.append(a, try std.fmt.allocPrint(a, "mcp_servers.devagents.{s}={s}", .{ key, val }));
+        }
+    } else {
+        const exe = try jsonQuote(a, bridge.server_exe);
+        defer a.free(exe);
+        const url = try jsonQuote(a, bridge.url);
+        defer a.free(url);
+        const token = "\"" ++ headless_adapter.OrderBridge.token_reference ++ "\"";
+        const ro_v = try jsonQuote(a, ro);
+        defer a.free(ro_v);
+        const cfg = try std.fmt.allocPrint(a, "{{\"mcpServers\":{{\"devagents\":{{\"command\":{s},\"args\":[],\"env\":{{\"DEVAGENTS_ORDER_BRIDGE_URL\":{s},\"DEVAGENTS_ORDER_BRIDGE_TOKEN\":{s},\"DEVAGENTS_ORDER_BRIDGE_READ_ONLY\":{s}}}}}}}}}", .{ exe, url, token, ro_v });
+        try argv.append(a, try a.dupe(u8, "--mcp-config"));
+        try argv.append(a, cfg);
+    }
+    return try argv.toOwnedSlice(a);
+}
+
+/// `mcpServers` de session/new (ACP): command/args/env con env como array de
+/// {name,value} según la especificación del protocolo. Slice owned.
+fn buildOrderBridgeAcpJson(a: std.mem.Allocator, bridge: headless_adapter.OrderBridge) ![]u8 {
+    const exe = try jsonQuote(a, bridge.server_exe);
+    defer a.free(exe);
+    const url = try jsonQuote(a, bridge.url);
+    defer a.free(url);
+    const token = try jsonQuote(a, bridge.token);
+    defer a.free(token);
+    const ro_v = try jsonQuote(a, if (bridge.read_only) "1" else "0");
+    defer a.free(ro_v);
+    const url_n = try jsonQuote(a, "DEVAGENTS_ORDER_BRIDGE_URL");
+    defer a.free(url_n);
+    const token_n = try jsonQuote(a, "DEVAGENTS_ORDER_BRIDGE_TOKEN");
+    defer a.free(token_n);
+    const ro_n = try jsonQuote(a, "DEVAGENTS_ORDER_BRIDGE_READ_ONLY");
+    defer a.free(ro_n);
+    return std.fmt.allocPrint(a, "[{{\"name\":\"devagents\",\"command\":{s},\"args\":[],\"env\":[{{\"name\":{s},\"value\":{s}}},{{\"name\":{s},\"value\":{s}}},{{\"name\":{s},\"value\":{s}}}]}}]", .{ exe, url_n, url, token_n, token, ro_n, ro_v });
+}
+
+test "A2 puente: argv por CLI (codex -c TOML, claude --mcp-config JSON)" {
+    const a = std.testing.allocator;
+    const bridge: headless_adapter.OrderBridge = .{
+        .url = "http://127.0.0.1:4321",
+        .token = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+        .server_exe = "C:\\devagents\\devagents-mcp.exe",
+        .read_only = false,
+    };
+    const codex_argv = (try buildOrderBridgeArgv(a, "codex", bridge)).?;
+    defer {
+        for (codex_argv) |s| a.free(@constCast(s));
+        a.free(@constCast(codex_argv));
+    }
+    var saw_config = false;
+    for (codex_argv, 0..) |arg, i| {
+        if (std.mem.eql(u8, arg, "-c") and i + 1 < codex_argv.len) {
+            const kv = codex_argv[i + 1];
+            if (std.mem.eql(u8, kv, "mcp_servers.devagents.env_vars=[\"DEVAGENTS_ORDER_BRIDGE_TOKEN\"]")) saw_config = true;
+        }
+    }
+    try std.testing.expect(saw_config);
+
+    const claude_argv = (try buildOrderBridgeArgv(a, "claude-code", bridge)).?;
+    defer {
+        for (claude_argv) |s| a.free(@constCast(s));
+        a.free(@constCast(claude_argv));
+    }
+    var saw_mcp = false;
+    for (claude_argv, 0..) |arg, i| {
+        if (std.mem.eql(u8, arg, "--mcp-config") and i + 1 < claude_argv.len) {
+            const cfg = claude_argv[i + 1];
+            try std.testing.expect(std.mem.indexOf(u8, cfg, "\"mcpServers\"") != null);
+            try std.testing.expect(std.mem.indexOf(u8, cfg, "devagents-mcp.exe") != null);
+            try std.testing.expect(std.mem.indexOf(u8, cfg, "DEVAGENTS_ORDER_BRIDGE_URL") != null);
+            try std.testing.expect(std.mem.indexOf(u8, cfg, headless_adapter.OrderBridge.token_reference) != null);
+            saw_mcp = true;
+        }
+    }
+    try std.testing.expect(saw_mcp);
+
+    // Los CLIs sin flag de configuración en línea no reciben argv de puente.
+    try std.testing.expect((try buildOrderBridgeArgv(a, "opencode", bridge)) == null);
+    try std.testing.expect((try buildOrderBridgeArgv(a, "gemini-cli", bridge)) == null);
+}
+
+test "SOL token: el argv de Codex no lleva el Bearer" {
+    try expectBridgeTokenAbsentFromArgv("codex");
+}
+
+test "SOL token: el argv de Claude Code no lleva el Bearer" {
+    try expectBridgeTokenAbsentFromArgv("claude-code");
+}
+
+fn expectBridgeTokenAbsentFromArgv(cli: []const u8) !void {
+    const a = testing.allocator;
+    const bridge: headless_adapter.OrderBridge = .{
+        .url = "http://127.0.0.1:4321",
+        .token = "0123456789abcdef" ** 4,
+        .server_exe = "devagents-mcp.exe",
+    };
+    const argv = (try buildOrderBridgeArgv(a, cli, bridge)).?;
+    defer {
+        for (argv) |arg| a.free(arg);
+        a.free(argv);
+    }
+    for (argv) |arg| try testing.expect(std.mem.indexOf(u8, arg, bridge.token) == null);
+}
+
+test "N2: BridgeEventSink redacta el Bearer del puente en los eventos del turno" {
+    const a = std.testing.allocator;
+    const token = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    var seen = std.ArrayList(u8).empty;
+    defer seen.deinit(a);
+    const Collector = struct {
+        fn call(ctx: ?*anyopaque, kind: headless_adapter.EventKind, text: []const u8) void {
+            _ = kind;
+            const self: *std.ArrayList(u8) = @ptrCast(@alignCast(ctx.?));
+            self.appendSlice(std.testing.allocator, text) catch {};
+            self.append(std.testing.allocator, '\n') catch {};
+        }
+    };
+    const sink = headless_adapter.EventSink{ .ctx = &seen, .callFn = Collector.call };
+    var bridge_sink = BridgeEventSink{ .allocator = a, .token = token, .target = sink };
+    const evil = try std.fmt.allocPrint(a, "config del puente: Bearer {{{s}}} fin", .{token});
+    defer a.free(evil);
+    BridgeEventSink.call(&bridge_sink, .content, evil);
+    try std.testing.expect(std.mem.indexOf(u8, seen.items, token) == null);
+    try std.testing.expect(std.mem.indexOf(u8, seen.items, "[REDACTADO]") != null);
 }

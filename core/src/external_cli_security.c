@@ -468,11 +468,13 @@ static BOOL append_sid_line(PSID sid, char *out, DWORD capacity) {
   return ok;
 }
 
+enum writer_policy { STRICT_WRITERS, INSTALLATION_WRITERS, WORKSPACE_WRITERS };
+
 /* Shared by retained-handle checks and synthetic descriptor tests. */
 static int inspect_acl(PSECURITY_DESCRIPTOR descriptor, char *signals,
                        DWORD capacity, BOOL owner_only, BOOL codex_profile,
                        const CodexSandboxResolver *resolver, char *blocker,
-                       DWORD blocker_capacity, BOOL accept_orphans,
+                       DWORD blocker_capacity, enum writer_policy writers,
                        char *orphans, DWORD orphans_capacity) {
   CodexSandbox sandbox = {0};
   BOOL sandbox_loaded = FALSE;
@@ -589,11 +591,10 @@ static int inspect_acl(PSECURITY_DESCRIPTOR descriptor, char *signals,
     }
     if (!(ace->Mask & writes))
       continue;
-    /* B1c (11-nov): OWNER RIGHTS (S-1-3-4) only grants to whoever owns the
-     * object, and the owner already passed trusted_principal above, so in the
-     * binary gate it is not a foreign writer. The strict gate (working
-     * folders) keeps treating it as one: unchanged behaviour there. */
-    if (accept_orphans && IsWellKnownSid(sid, WinCreatorOwnerRightsSid))
+    /* OWNER RIGHTS names only the owner already verified above. The profile
+     * gate retains its separate policy. Orphan SIDs still block workspaces. */
+    if (writers != STRICT_WRITERS &&
+        IsWellKnownSid(sid, WinCreatorOwnerRightsSid))
       continue;
     if (!trusted_principal(sid, user->User.Sid, installer)) {
       /* CODEX_HOME/auth.json and, by owner decision of 10-nov (USUARIO-NUEVO,
@@ -624,7 +625,7 @@ static int inspect_acl(PSECURITY_DESCRIPTOR descriptor, char *signals,
         if (!writer)
           continue;
       }
-      if (accept_orphans && orphan_principal(sid) == 1) {
+      if (writers == INSTALLATION_WRITERS && orphan_principal(sid) == 1) {
         /* Listed once per SID; a full buffer is an error, not a silent cut. */
         BOOL listed = FALSE;
         if (orphans && orphans_capacity) {
@@ -664,7 +665,7 @@ done:
 
 static int inspect_handle(HANDLE file, char *signals, DWORD capacity,
                           BOOL owner_only, BOOL codex_profile, char *blocker,
-                          DWORD blocker_capacity, BOOL accept_orphans,
+                          DWORD blocker_capacity, enum writer_policy writers,
                           char *orphans, DWORD orphans_capacity) {
   PSECURITY_DESCRIPTOR descriptor = NULL;
   /* INVALID_HANDLE_VALUE is also the process pseudo-handle on Windows;
@@ -678,7 +679,7 @@ static int inspect_handle(HANDLE file, char *signals, DWORD capacity,
     return -1;
   int result = inspect_acl(descriptor, signals, capacity, owner_only,
                            codex_profile, NULL, blocker, blocker_capacity,
-                           accept_orphans, orphans, orphans_capacity);
+                           writers, orphans, orphans_capacity);
   LocalFree(descriptor);
   return result;
 }
@@ -689,12 +690,18 @@ static int inspect_handle(HANDLE file, char *signals, DWORD capacity,
  * installation, and the cost of a false accept is a foreign writer inside the
  * tree the agent governs. */
 int da_cli_acl_inspect(HANDLE file, char *signals, DWORD capacity) {
-  return inspect_handle(file, signals, capacity, FALSE, TRUE, NULL, 0, FALSE,
-                        NULL, 0);
+  return inspect_handle(file, signals, capacity, FALSE, TRUE, NULL, 0,
+                        STRICT_WRITERS, NULL, 0);
 }
 
 int da_codex_profile_acl_safe(HANDLE file) {
-  return inspect_handle(file, NULL, 0, FALSE, TRUE, NULL, 0, FALSE, NULL, 0);
+  return inspect_handle(file, NULL, 0, FALSE, TRUE, NULL, 0, STRICT_WRITERS,
+                        NULL, 0);
+}
+
+int da_workspace_acl_inspect(HANDLE file, char *blocker, DWORD capacity) {
+  return inspect_handle(file, NULL, 0, FALSE, TRUE, blocker, capacity,
+                        WORKSPACE_WRITERS, NULL, 0);
 }
 
 int da_cli_acl_safe(HANDLE file) { return da_cli_acl_inspect(file, NULL, 0); }
@@ -704,22 +711,23 @@ int da_cli_acl_safe(HANDLE file) { return da_cli_acl_inspect(file, NULL, 0); }
  * line. */
 int da_cli_binary_acl_inspect(HANDLE file, char *signals, DWORD capacity,
                               char *orphans, DWORD orphans_capacity) {
-  return inspect_handle(file, signals, capacity, FALSE, TRUE, NULL, 0, TRUE,
-                        orphans, orphans_capacity);
+  return inspect_handle(file, signals, capacity, FALSE, TRUE, NULL, 0,
+                        INSTALLATION_WRITERS, orphans, orphans_capacity);
 }
 
 /* Same verdict as the binary gate; on 0 also names the foreign writer. */
 int da_cli_acl_blocker(HANDLE file, char *blocker, DWORD capacity) {
   if (blocker && capacity)
     blocker[0] = '\0';
-  return inspect_handle(file, NULL, 0, FALSE, TRUE, blocker, capacity, TRUE,
-                        NULL, 0);
+  return inspect_handle(file, NULL, 0, FALSE, TRUE, blocker, capacity,
+                        INSTALLATION_WRITERS, NULL, 0);
 }
 
 /* Ancestors above the installation root have a trusted owner requirement,
  * while their ordinary directory write grants are outside the ACL gate. */
 int da_cli_owner_safe(HANDLE file) {
-  return inspect_handle(file, NULL, 0, TRUE, FALSE, NULL, 0, FALSE, NULL, 0);
+  return inspect_handle(file, NULL, 0, TRUE, FALSE, NULL, 0, STRICT_WRITERS,
+                        NULL, 0);
 }
 
 #include "private_data_security.h"
@@ -777,7 +785,7 @@ DWORD da_private_data_write_new(const WCHAR *path, const void *data,
 /* Test seam: parses real Win32 descriptors, using the production scanner. */
 static int inspect_sddl(const WCHAR *sddl, char *signals, DWORD capacity,
                         BOOL owner_only, BOOL codex_profile,
-                        BOOL accept_orphans, char *orphans,
+                        enum writer_policy writers, char *orphans,
                         DWORD orphans_capacity) {
   PSECURITY_DESCRIPTOR descriptor = NULL;
   if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(
@@ -785,31 +793,32 @@ static int inspect_sddl(const WCHAR *sddl, char *signals, DWORD capacity,
     return -1;
   int result =
       inspect_acl(descriptor, signals, capacity, owner_only, codex_profile,
-                  NULL, NULL, 0, accept_orphans, orphans, orphans_capacity);
+                  NULL, NULL, 0, writers, orphans, orphans_capacity);
   LocalFree(descriptor);
   return result;
 }
 
 /* Same policy as the strict retained-handle gate (da_cli_acl_inspect). */
 int da_cli_acl_sddl(const WCHAR *sddl, char *signals, DWORD capacity) {
-  return inspect_sddl(sddl, signals, capacity, FALSE, TRUE, FALSE, NULL, 0);
+  return inspect_sddl(sddl, signals, capacity, FALSE, TRUE, STRICT_WRITERS,
+                      NULL, 0);
 }
 
 /* B1: same policy as the binary gate (da_cli_binary_acl_inspect). */
 int da_cli_binary_acl_sddl(const WCHAR *sddl, char *orphans,
                            DWORD orphans_capacity) {
-  return inspect_sddl(sddl, NULL, 0, FALSE, TRUE, TRUE, orphans,
+  return inspect_sddl(sddl, NULL, 0, FALSE, TRUE, INSTALLATION_WRITERS, orphans,
                       orphans_capacity);
 }
 
 #ifdef DA_TEST_SEAMS
 int da_codex_profile_acl_sddl(const WCHAR *sddl) {
-  return inspect_sddl(sddl, NULL, 0, FALSE, TRUE, FALSE, NULL, 0);
+  return inspect_sddl(sddl, NULL, 0, FALSE, TRUE, STRICT_WRITERS, NULL, 0);
 }
 #endif /* DA_TEST_SEAMS */
 
 int da_cli_owner_sddl(const WCHAR *sddl) {
-  return inspect_sddl(sddl, NULL, 0, TRUE, FALSE, FALSE, NULL, 0);
+  return inspect_sddl(sddl, NULL, 0, TRUE, FALSE, STRICT_WRITERS, NULL, 0);
 }
 
 #ifdef DA_TEST_SEAMS
@@ -883,7 +892,7 @@ int da_codex_profile_acl_fixture(const WCHAR *sddl, DWORD scenario) {
                                          sandbox_identity_fixture,
                                          NULL};
   result = inspect_acl(descriptor, NULL, 0, FALSE, TRUE, &resolver, NULL, 0,
-                       FALSE, NULL, 0);
+                       STRICT_WRITERS, NULL, 0);
 done:
   if (descriptor)
     LocalFree(descriptor);

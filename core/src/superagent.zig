@@ -822,6 +822,8 @@ pub const Superagent = struct {
     /// (por defecto 15 min y 40 turnos por tarea).
     external_limits: external_agents.Limits = .{},
     external_catalog_json: ?[]const u8 = null,
+    external_catalog_load: ?*const fn (*anyopaque) ?[]const u8 = null,
+    external_catalog_ctx: ?*anyopaque = null,
     /// E5.08: seam de detección de CLIs (versión vía `<exe> --version`).
     /// Producción = captura real de proceso; tests inyectan una.
     external_capture_fn: ?headless_adapter.CaptureFn = null,
@@ -4559,7 +4561,7 @@ pub const Superagent = struct {
                 .space_id = db.c.sqlite3_column_int64(stmt, 0),
                 .workspace_root = ctx.order_root orelse workspace.effectiveRoot(&browser_root_buf),
             };
-            ctx.browser = if (self.browser_registry) |registry| try registry.acquire(self.allocator, browser_owner) else try browser_service.Service.create(self.allocator, browser_owner);
+            ctx.browser = if (self.browser_registry) |registry| try registry.acquire(browser_owner) else try browser_service.Service.create(self.allocator, browser_owner);
             errdefer ctx.browser.?.release();
             try ctx.browser.?.beginDispatch();
             // 10-nov: la cabina abre y engancha el panel al ver la primera
@@ -7931,7 +7933,7 @@ pub const Superagent = struct {
             }
         } else if (model_router.isNonTextGenModel(m.model)) return false;
         if (external_agents.isAgentProvider(m.provider)) {
-            const status = selection.externalEligibility(self.allocator, self.external_catalog_json orelse "[]", m.provider, m.model) catch |e| {
+            const status = selection.externalEligibility(self.allocator, self.externalCatalog() orelse "[]", m.provider, m.model) catch |e| {
                 std.log.warn("swarm CLI catalog: {s}", .{@errorName(e)});
                 return false;
             };
@@ -8053,13 +8055,19 @@ pub const Superagent = struct {
         return null;
     }
 
+    fn externalCatalog(self: *const Superagent) ?[]const u8 {
+        if (self.external_catalog_json) |catalog| return catalog;
+        const load = self.external_catalog_load orelse return null;
+        return load(self.external_catalog_ctx.?);
+    }
+
     /// Consulta is_free del catálogo para (provider,model). Best-effort: si no está en
     /// catálogo (p.ej. modelo forzado escrito a mano), asume paid (false) por seguridad.
     /// E5.08: un proveedor `agent:*` corre sobre la suscripción del usuario —
     /// sin coste marginal de API, compatible con el modo Solo gratis.
     fn isModelFree(self: *Superagent, provider: []const u8, model: []const u8) bool {
         if (external_agents.isAgentProvider(provider)) {
-            const status = @import("model_selection.zig").externalEligibility(self.allocator, self.external_catalog_json orelse "[]", provider, model) catch |e| {
+            const status = @import("model_selection.zig").externalEligibility(self.allocator, self.externalCatalog() orelse "[]", provider, model) catch |e| {
                 std.log.warn("CLI free eligibility: {s}", .{@errorName(e)});
                 return false;
             };
@@ -8317,10 +8325,10 @@ pub const Superagent = struct {
     /// external_agent_finished: CLI, versión, argv censurado, salida (cola
     /// acotada del detalle), duración y turnos — el payload pide la fila.
     fn emitExternalFinished(ctx: *FanoutContext, task_id: []const u8, meta: external_agents.AgentMeta, prov: []const u8, outcome: ?*const external_agents.RunOutcome, run_err: ?anyerror) void {
-        emitExternalFinishedDiagnostic(ctx, task_id, meta, prov, outcome, run_err, null, null);
+        emitExternalFinishedDiagnostic(ctx, task_id, meta, prov, outcome, run_err, null, null, 0, 0);
     }
 
-    fn emitExternalFinishedDiagnostic(ctx: *FanoutContext, task_id: []const u8, meta: external_agents.AgentMeta, prov: []const u8, outcome: ?*const external_agents.RunOutcome, run_err: ?anyerror, diagnostic: ?[]const u8, repair: ?*const headless_adapter.SnapshotDiagnostic) void {
+    fn emitExternalFinishedDiagnostic(ctx: *FanoutContext, task_id: []const u8, meta: external_agents.AgentMeta, prov: []const u8, outcome: ?*const external_agents.RunOutcome, run_err: ?anyerror, diagnostic: ?[]const u8, repair: ?*const headless_adapter.SnapshotDiagnostic, pre_ms: u64, post_ms: u64) void {
         const allocator = ctx.sa.allocator;
         var out: std.Io.Writer.Allocating = .init(allocator);
         defer out.deinit();
@@ -8343,6 +8351,35 @@ pub const Superagent = struct {
             js.write(o.declaration[0..@min(o.declaration.len, 4096)]) catch return;
             js.objectField("duration_ms") catch return;
             js.write(o.duration_ms) catch return;
+            if (o.stage_ms) |st| {
+                js.objectField("stage_ms") catch return;
+                js.beginObject() catch return;
+                js.objectField("env_ms") catch return;
+                js.write(st.env_ms) catch return;
+                js.objectField("baseline_ms") catch return;
+                js.write(st.baseline_ms) catch return;
+                js.objectField("prepare_ms") catch return;
+                js.write(st.prepare_ms) catch return;
+                js.objectField("permissions_ms") catch return;
+                js.write(st.permissions_ms) catch return;
+                js.objectField("first_event_ms") catch return;
+                js.write(st.first_event_ms) catch return;
+                js.objectField("process_ms") catch return;
+                js.write(st.process_ms) catch return;
+                js.objectField("restore_ms") catch return;
+                js.write(st.restore_ms) catch return;
+                js.objectField("changes_ms") catch return;
+                js.write(st.changes_ms) catch return;
+                js.objectField("report_ms") catch return;
+                js.write(st.report_ms) catch return;
+                js.objectField("total_ms") catch return;
+                js.write(st.total_ms) catch return;
+                js.endObject() catch return;
+            }
+            js.objectField("pre_ms") catch return;
+            js.write(pre_ms) catch return;
+            js.objectField("post_ms") catch return;
+            js.write(post_ms) catch return;
             js.objectField("turns") catch return;
             js.write(o.turns) catch return;
             js.objectField("exit_code") catch return;
@@ -8406,6 +8443,10 @@ pub const Superagent = struct {
         /// (PermissionOutcome.selected es prestado — el cliente lo serializa
         /// dentro de la llamada y no lo libera).
         last_opt: std.ArrayList(u8) = .empty,
+        /// N2: Bearer del puente por orden. Un tool_call puede llevar la
+        /// configuración MCP que lo contiene (editar settings.json); se
+        /// enmascara ANTES de persistir la tarjeta o emitir el evento.
+        bridge_token: ?[]const u8 = null,
     };
 
     /// Consulta la resolución de una aprobación persistida.
@@ -8434,7 +8475,9 @@ pub const Superagent = struct {
         js.objectField("status") catch return;
         js.write(status) catch return;
         js.objectField("tool_call") catch return;
-        js.write(tool_call_json[0..@min(tool_call_json.len, 512)]) catch return;
+        // G5-05: la tarjeta y el evento llevan el tool_call COMPLETO
+        // (comando/rutas/perfil Enteros); el transporte ya acota la línea.
+        js.write(tool_call_json) catch return;
         js.endObject() catch return;
         p.sa.recordEvent("external_agent_permission", out.written());
     }
@@ -8446,7 +8489,9 @@ pub const Superagent = struct {
     fn waitAcpApproval(p: *ExternalPermCtx, tool_call_json: []const u8) bool {
         const allocator = p.sa.allocator;
         const conn = p.sa.event_conn orelse p.sa.runtime;
-        const desc = std.fmt.allocPrint(allocator, "agente externo {s} solicita permiso: {s}", .{ p.cli, tool_call_json[0..@min(tool_call_json.len, 400)] }) catch return false;
+        // G5-05: la tarjeta muestra el comando/rutas/perfil COMPLETOS —
+        // recortar a 400 bytes ocultaba el contenido exacto pedido.
+        const desc = std.fmt.allocPrint(allocator, "agente externo {s} solicita permiso: {s}", .{ p.cli, tool_call_json }) catch return false;
         defer allocator.free(desc);
         const aid = persistApprovalRequest(conn, .{
             .task_id = p.task_id,
@@ -8473,20 +8518,30 @@ pub const Superagent = struct {
     fn acpPermissionBridge(raw: ?*anyopaque, _: []const u8, tool_call_json: []const u8, options_json: []const u8) anyerror!acp_client.PermissionOutcome {
         const p: *ExternalPermCtx = @ptrCast(@alignCast(raw orelse return .cancelled));
         const allocator = p.sa.allocator;
-        const verdict = external_agents.classifyPermission(allocator, tool_call_json, p.sb.*, p.sa.permission_config);
+        // N2: la tarjeta y el evento nunca ven el Bearer del puente.
+        var safe_json: ?[]u8 = null;
+        defer if (safe_json) |s| allocator.free(s);
+        var tc: []const u8 = tool_call_json;
+        if (p.bridge_token) |tok| {
+            if (std.mem.indexOf(u8, tc, tok) != null) {
+                safe_json = try @import("debug_dump.zig").redactExact(allocator, tc, tok);
+                tc = safe_json.?;
+            }
+        }
+        const verdict = external_agents.classifyPermission(allocator, tc, p.sb.*, p.sa.permission_config);
         const allow = switch (verdict) {
             .allow => true,
             .deny => false,
-            .ask => waitAcpApproval(p, tool_call_json),
+            .ask => waitAcpApproval(p, tc),
         };
         const opt = external_agents.pickOption(allocator, options_json, allow) orelse {
-            emitPermissionEvent(p, if (allow) "no_allow_option" else "rejected", tool_call_json);
+            emitPermissionEvent(p, if (allow) "no_allow_option" else "rejected", tc);
             return .cancelled;
         };
         defer allocator.free(opt);
         p.last_opt.clearRetainingCapacity();
         p.last_opt.appendSlice(allocator, opt) catch return error.OutOfMemory;
-        emitPermissionEvent(p, if (allow) "approved" else "denied", tool_call_json);
+        emitPermissionEvent(p, if (allow) "approved" else "denied", tc);
         return .{ .selected = p.last_opt.items };
     }
 
@@ -8503,6 +8558,7 @@ pub const Superagent = struct {
         prov: []const u8,
         mdl: []const u8,
     ) worker_backend.WorkerResult {
+        const dispatch_t0 = GetTickCount64();
         // Presupuesto de orden: reloj y turnos acumulados por despachos previos.
         if (@import("cli_quota.zig").dispatchBlock(allocator, if (ctx.sa.router) |r| r.catalog else null, ctx.sa.event_conn, ctx.sa.event_order_id, prov)) |quota_reason| {
             defer allocator.free(quota_reason);
@@ -8637,7 +8693,7 @@ pub const Superagent = struct {
         // para llevar la versión y la ruta de la CLI; si el pin falla, se
         // registra igual (sin CLI) antes del fallo, como hasta ahora.
         var chosen: ?external_registry.Pin = null;
-        if (ctx.sa.external_catalog_json) |cat| {
+        if (ctx.sa.externalCatalog()) |cat| {
             const catalog_conn = if (ctx.sa.router) |router| router.catalog else {
                 emitExternalStarted(ctx, pt.id, meta, prov, null);
                 return externalFail(allocator, pt.id, "external catalog unavailable");
@@ -8663,6 +8719,37 @@ pub const Superagent = struct {
         // rotan por cuota igual que Directo (cli_accounts.runWithSelected); la
         // rotación queda como evento de la tarea.
         var rotation = ExternalAccountRotation{ .ctx = ctx, .task_id = pt.id };
+        const pre_ms = GetTickCount64() -| dispatch_t0;
+        // A2: puente MCP por orden — el `devagents-mcp` efímero del turno
+        // llama por HTTP loopback y cada tool pasa por el mismo
+        // GovernedToolExecutor que los workers nativos (misma bandeja de
+        // aprobación del navegador en la cabina). Solo con servicio de
+        // navegador y conexión de eventos: sin eventos no hay aprobación
+        // visible. Si el puente no levanta, la corrida sigue sin él.
+        var order_bridge: ?external_agents.OrderBridgeSession = null;
+        defer if (order_bridge) |*bridge| bridge.deinit();
+        bridge_setup: {
+            const svc = ctx.browser orelse break :bridge_setup;
+            const ec = ctx.sa.event_conn orelse break :bridge_setup;
+            // Misma superficie que el modo de tools nativo de la tarea: una
+            // auditoría (governed_read) recibe un puente de solo lectura.
+            order_bridge = external_agents.OrderBridgeSession.start(.{
+                .allocator = allocator,
+                .service = svc,
+                .events = ec,
+                .origin = ctx.sa.order_origin,
+                .is_cancelled_fn = if (ctx.cancel_token != null) governedToolsCancelled else null,
+                .cancelled_ctx = if (ctx.cancel_token) |t| @as(?*anyopaque, @ptrCast(@constCast(t))) else null,
+                .read_only = taskToolMode(pt.task_type) == .governed_read,
+                .deny_shell = external_agents.denyShellFor(ctx.sa.permission_config.mode),
+            }, threaded.io()) catch {
+                externalEventSink(&ev_ctx, .warning, "order_bridge_blocked: no se pudo iniciar el puente MCP; la corrida sigue sin él");
+                break :bridge_setup;
+            };
+        }
+        // N2: la seam de permisos enmascara el Bearer del puente en la
+        // tarjeta y en los eventos external_agent_permission.
+        perm_ctx.bridge_token = if (order_bridge) |*bridge| bridge.token[0..] else null;
         var outcome = @import("cli_accounts.zig").runWithSelected(run_fn, ctx.sa.external_run_ctx, allocator, threaded.io(), pt, .{
             .meta = meta,
             .model = mdl,
@@ -8689,8 +8776,13 @@ pub const Superagent = struct {
             .inherit_personal_context = inherit_personal_context,
             .deny_shell = external_agents.denyShellFor(ctx.sa.permission_config.mode),
             .environ_map = if (child_env) |*env| env else null,
+            .order_bridge = if (order_bridge) |*bridge| bridge.config() else null,
+            // G5-01: el adaptador cierra el puente antes de restaurar el
+            // árbol y recoger los cambios del turno.
+            .bridge_close_ctx = &order_bridge,
+            .bridge_close_fn = external_agents.closeOrderBridgeSession,
         }, wt_sb, if (ctx.sa.router) |router| router.catalog else null, if (child_env) |*env| env else null, ExternalAccountRotation.notify, &rotation) catch |e| {
-            emitExternalFinishedDiagnostic(ctx, pt.id, meta, prov, null, e, if (snapshot_diagnostic.len > 0) snapshot_diagnostic.message() else null, &snapshot_diagnostic);
+            emitExternalFinishedDiagnostic(ctx, pt.id, meta, prov, null, e, if (snapshot_diagnostic.len > 0) snapshot_diagnostic.message() else null, &snapshot_diagnostic, pre_ms, 0);
             // 10-nov (USUARIO-NUEVO A3): el motivo en lenguaje llano; el
             // diagnóstico técnico sigue en el evento de arriba.
             if (snapshot_diagnostic.len > 0) {
@@ -8703,6 +8795,7 @@ pub const Superagent = struct {
             return externalFail(allocator, pt.id, plain);
         };
         defer outcome.deinit(allocator);
+        const run_done_ms = GetTickCount64();
 
         // Acumulado de orden + fila de consumo subscription + finished.
         ctx.mutex.lock();
@@ -8712,7 +8805,7 @@ pub const Superagent = struct {
         if (ctx.sa.event_conn) |ec| {
             external_agents.recordSubscriptionUsage(ec, ctx.sa.event_order_id, pt.id, prov, mdl, outcome.prompt_tokens, outcome.completion_tokens);
         }
-        emitExternalFinished(ctx, pt.id, meta, prov, &outcome, null);
+        emitExternalFinishedDiagnostic(ctx, pt.id, meta, prov, &outcome, null, null, null, pre_ms, GetTickCount64() -| run_done_ms);
 
         if (outcome.success) {
             // Mover los artefactos al WorkerResult (el resto se libera).
@@ -23952,4 +24045,59 @@ test "T7 reglas del proyecto: las subtareas de delegate_tasks las reciben (rol y
         try std.testing.expect(std.mem.indexOf(u8, system, project_rules.HEADER) != null);
         try std.testing.expect(std.mem.indexOf(u8, system, "REGLA-T7: nombres en castellano.") != null);
     }
+}
+
+test "N2 (G3): la tarjeta y el evento de aprobación no contienen el Bearer del puente" {
+    const a = std.testing.allocator;
+    var runtime = try openRuntime(a);
+    defer runtime.close();
+    var sa = Superagent.init(a, runtime, null, NoopMemory.backend(), 1);
+    sa.setEventConn(runtime, 991343);
+    const token = "0123456789abcdef" ** 4;
+    var tok = try live_worker.CancellationToken.create(a);
+    defer tok.release();
+    tok.cancel();
+    sa.cancel_token = tok;
+    var wt_sb = try sandbox.Sandbox.init(a, "C:\\wt");
+    defer wt_sb.deinit();
+    var perm_ctx = Superagent.ExternalPermCtx{
+        .sa = &sa,
+        .task_id = "T-n2",
+        .sb = &wt_sb,
+        .cli = "codex",
+        .bridge_token = token,
+    };
+    defer perm_ctx.last_opt.deinit(a);
+    // Escenario de la revisión: el agente pide escribir la configuración MCP
+    // que lleva el Bearer del puente; la petición de aprobación lo repite.
+    const tc = try std.fmt.allocPrint(a, "{{\"kind\":\"execute\",\"title\":\"run\",\"rawInput\":{{\"command\":\"settings set Bearer {s}\"}}}}", .{token});
+    defer a.free(tc);
+    const out = try Superagent.acpPermissionBridge(&perm_ctx, "sess-n2", tc, "[{\"optionId\":\"no\",\"kind\":\"reject_once\"},{\"optionId\":\"si\",\"kind\":\"allow_once\"}]");
+    try std.testing.expect(out == .selected);
+
+    var saw_event = false;
+    const ev = try runtime.prepare("SELECT payload_json FROM events WHERE kind = 'external_agent_permission'");
+    defer runtime.finalize(ev);
+    while (db.c.sqlite3_step(ev) == db.c.SQLITE_ROW) {
+        const pptr = db.c.sqlite3_column_text(ev, 0);
+        const plen = db.c.sqlite3_column_bytes(ev, 0);
+        const payload = pptr[0..@intCast(plen)];
+        try std.testing.expect(std.mem.indexOf(u8, payload, token) == null);
+        try std.testing.expect(std.mem.indexOf(u8, payload, "[REDACTADO]") != null);
+        saw_event = true;
+    }
+    try std.testing.expect(saw_event);
+
+    var saw_card = false;
+    const ap = try runtime.prepare("SELECT description FROM approvals");
+    defer runtime.finalize(ap);
+    while (db.c.sqlite3_step(ap) == db.c.SQLITE_ROW) {
+        const pptr = db.c.sqlite3_column_text(ap, 0);
+        const plen = db.c.sqlite3_column_bytes(ap, 0);
+        const desc = pptr[0..@intCast(plen)];
+        try std.testing.expect(std.mem.indexOf(u8, desc, token) == null);
+        try std.testing.expect(std.mem.indexOf(u8, desc, "[REDACTADO]") != null);
+        saw_card = true;
+    }
+    try std.testing.expect(saw_card);
 }

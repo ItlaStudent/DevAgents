@@ -3,6 +3,11 @@ const std = @import("std");
 const windows = std.os.windows;
 
 extern "kernel32" fn CloseHandle(hObject: windows.HANDLE) callconv(.c) c_int;
+extern "kernel32" fn PeekNamedPipe(windows.HANDLE, ?*anyopaque, u32, ?*u32, *u32, ?*u32) callconv(.winapi) c_int;
+extern "kernel32" fn GetLastError() callconv(.winapi) u32;
+extern "kernel32" fn InitializeProcThreadAttributeList(?*anyopaque, u32, u32, *usize) callconv(.winapi) c_int;
+extern "kernel32" fn UpdateProcThreadAttribute(*anyopaque, u32, usize, *const anyopaque, usize, ?*anyopaque, ?*usize) callconv(.winapi) c_int;
+extern "kernel32" fn DeleteProcThreadAttributeList(*anyopaque) callconv(.winapi) void;
 extern "kernel32" fn WaitForSingleObject(hHandle: windows.HANDLE, dwMilliseconds: u32) callconv(.c) u32;
 extern "kernel32" fn GetExitCodeProcess(hProcess: windows.HANDLE, lpExitCode: *u32) callconv(.c) c_int;
 
@@ -290,6 +295,18 @@ pub fn runCmdCaptureWin32Input(
     input: ?[]const u8,
     extra_env: ?[]const []const u8,
 ) !CmdCapture {
+    const credential_fill = argv.len == 3 and isGitArgv(argv) and std.mem.eql(u8, argv[1], "credential") and std.mem.eql(u8, argv[2], "fill");
+    return captureCommand(allocator, argv, cwd, input, extra_env, if (credential_fill) 5000 else null);
+}
+
+fn captureCommand(
+    allocator: std.mem.Allocator,
+    argv: []const []const u8,
+    cwd: ?[]const u8,
+    input: ?[]const u8,
+    extra_env: ?[]const []const u8,
+    timeout_ms: ?u32,
+) !CmdCapture {
     // T9: en POSIX argv va directo (sin linea de comandos que citar), en su
     // propio grupo de procesos y con plazo; git con fsmonitor apagado.
     if (@import("builtin").os.tag != .windows) {
@@ -305,7 +322,7 @@ pub fn runCmdCaptureWin32Input(
             i = 3;
         }
         @memcpy(full[i..], argv[1..]);
-        const result = try @import("posix_process.zig").run(allocator, full, cwd, input, extra_env, 120_000, 16 * 1024 * 1024);
+        const result = try @import("posix_process.zig").run(allocator, full, cwd, input, extra_env, timeout_ms orelse 120_000, 16 * 1024 * 1024);
         if (result.timed_out) {
             allocator.free(result.stdout);
             allocator.free(result.stderr);
@@ -348,61 +365,89 @@ pub fn runCmdCaptureWin32Input(
     var err_r: windows.HANDLE = undefined;
     var err_w: windows.HANDLE = undefined;
     if (CreatePipe(&out_r, &out_w, @ptrCast(&sa), 0) == 0) return error.PipeFailed;
-    if (CreatePipe(&err_r, &err_w, @ptrCast(&sa), 0) == 0) {
-        _ = CloseHandle(out_r);
+    defer _ = CloseHandle(out_r);
+    defer if (out_w != windows.INVALID_HANDLE_VALUE) {
         _ = CloseHandle(out_w);
-        return error.PipeFailed;
-    }
-    // El lado de lectura NO se hereda (si no, el tubo nunca da EOF).
-    _ = SetHandleInformation(out_r, HANDLE_FLAG_INHERIT, 0);
-    _ = SetHandleInformation(err_r, HANDLE_FLAG_INHERIT, 0);
+    };
+    if (CreatePipe(&err_r, &err_w, @ptrCast(&sa), 0) == 0) return error.PipeFailed;
+    defer _ = CloseHandle(err_r);
+    defer if (err_w != windows.INVALID_HANDLE_VALUE) {
+        _ = CloseHandle(err_w);
+    };
+    if (SetHandleInformation(out_r, HANDLE_FLAG_INHERIT, 0) == 0 or
+        SetHandleInformation(err_r, HANDLE_FLAG_INHERIT, 0) == 0) return error.PipeFailed;
 
-    // stdin opcional: in_r lo lee el hijo (heredable), in_w lo escribe el
-    // padre (NO heredable — si no, el hijo nunca ve EOF).
+    // Keep input below the pipe's requested capacity so writing the entire
+    // credential query cannot wait for the helper to read it.
+    const input_capacity = 4096;
     var in_r: windows.HANDLE = windows.INVALID_HANDLE_VALUE;
     var in_w: windows.HANDLE = windows.INVALID_HANDLE_VALUE;
-    if (input != null) {
-        if (CreatePipe(&in_r, &in_w, @ptrCast(&sa), 0) == 0) {
-            _ = CloseHandle(out_r);
-            _ = CloseHandle(err_r);
-            return error.PipeFailed;
-        }
-        _ = SetHandleInformation(in_w, HANDLE_FLAG_INHERIT, 0);
+    defer if (in_r != windows.INVALID_HANDLE_VALUE) {
+        _ = CloseHandle(in_r);
+    };
+    defer if (in_w != windows.INVALID_HANDLE_VALUE) {
+        _ = CloseHandle(in_w);
+    };
+    if (input) |data| {
+        if (data.len > input_capacity) return error.CaptureInputTooLarge;
+        if (CreatePipe(&in_r, &in_w, @ptrCast(&sa), input_capacity) == 0) return error.PipeFailed;
+        if (SetHandleInformation(in_w, HANDLE_FLAG_INHERIT, 0) == 0) return error.PipeFailed;
     }
 
-    var si: windows.STARTUPINFOW = std.mem.zeroes(windows.STARTUPINFOW);
-    si.cb = @sizeOf(windows.STARTUPINFOW);
-    si.dwFlags = STARTF_USESTDHANDLES;
-    si.hStdInput = in_r;
-    si.hStdOutput = out_w;
-    si.hStdError = err_w;
+    const StartupInfoEx = extern struct { info: windows.STARTUPINFOW, attributes: ?*anyopaque };
+    var startup: StartupInfoEx = std.mem.zeroes(StartupInfoEx);
+    startup.info.cb = @sizeOf(windows.STARTUPINFOW);
+    startup.info.dwFlags = STARTF_USESTDHANDLES;
+    startup.info.hStdInput = in_r;
+    startup.info.hStdOutput = out_w;
+    startup.info.hStdError = err_w;
+    var flags = CREATE_NO_WINDOW;
+    var attribute_storage: ?[]align(@alignOf(usize)) u8 = null;
+    defer if (attribute_storage) |storage| allocator.free(storage);
+    defer if (startup.attributes) |attrs| DeleteProcThreadAttributeList(attrs);
+
+    // Like Codex and ACP, own a non-inheritable KILL_ON_JOB_CLOSE job.
+    // Assign it during creation so host exit cannot strand a suspended child.
+    const job = if (timeout_ms != null) try @import("win_job.zig").create() else null;
+    defer if (job) |handle| {
+        _ = CloseHandle(handle);
+    };
+    const handles = [_]windows.HANDLE{ out_w, err_w, in_r };
+    const jobs = [_]windows.HANDLE{job orelse windows.INVALID_HANDLE_VALUE};
+    if (job != null) {
+        var bytes: usize = 0;
+        _ = InitializeProcThreadAttributeList(null, 2, 0, &bytes);
+        if (bytes == 0) return error.SpawnFailed;
+        const storage = try allocator.alignedAlloc(u8, .of(usize), bytes);
+        attribute_storage = storage;
+        if (InitializeProcThreadAttributeList(storage.ptr, 2, 0, &bytes) == 0) return error.SpawnFailed;
+        startup.attributes = storage.ptr;
+        if (UpdateProcThreadAttribute(storage.ptr, 0, 0x0002000d, &jobs, @sizeOf(@TypeOf(jobs)), null, null) == 0 or
+            UpdateProcThreadAttribute(storage.ptr, 0, 0x00020002, &handles, (if (input != null) @as(usize, 3) else 2) * @sizeOf(windows.HANDLE), null, null) == 0)
+            return error.SpawnFailed;
+        startup.info.cb = @sizeOf(StartupInfoEx);
+        flags |= 0x00080000; // EXTENDED_STARTUPINFO_PRESENT
+    }
 
     var pi: PROCESS_INFORMATION = undefined;
     // buildEnvBlock retains its ANSI contract (no CREATE_UNICODE_ENVIRONMENT).
-    const ok = CreateProcessW(null, cmd_line_z.ptr, null, null, 1, CREATE_NO_WINDOW, if (env_block) |b| b.ptr else null, if (cwd_z) |c| c.ptr else null, &si, &pi);
-    _ = CloseHandle(out_w);
-    _ = CloseHandle(err_w);
-    if (in_r != windows.INVALID_HANDLE_VALUE) _ = CloseHandle(in_r);
-    if (ok == 0) {
-        _ = CloseHandle(out_r);
-        _ = CloseHandle(err_r);
-        if (in_w != windows.INVALID_HANDLE_VALUE) _ = CloseHandle(in_w);
+    if (CreateProcessW(null, cmd_line_z.ptr, null, null, 1, flags, if (env_block) |b| b.ptr else null, if (cwd_z) |cwd_w| cwd_w.ptr else null, &startup.info, &pi) == 0)
         return error.SpawnFailed;
-    }
-    defer {
-        _ = CloseHandle(pi.hThread);
-        _ = CloseHandle(pi.hProcess);
-        _ = CloseHandle(out_r);
-        _ = CloseHandle(err_r);
-    }
-
-    // La consulta entera cabe en el buffer del tubo (protocolo credential:
-    // pocas líneas) — escribir antes de leer no puede deadlockear.
+    defer _ = CloseHandle(pi.hProcess);
+    _ = CloseHandle(pi.hThread);
+    _ = CloseHandle(out_w);
+    out_w = windows.INVALID_HANDLE_VALUE;
+    _ = CloseHandle(err_w);
+    err_w = windows.INVALID_HANDLE_VALUE;
     if (input) |data| {
+        _ = CloseHandle(in_r);
+        in_r = windows.INVALID_HANDLE_VALUE;
         var written: u32 = 0;
-        _ = WriteFile(in_w, data.ptr, @intCast(data.len), &written, null);
+        if (WriteFile(in_w, data.ptr, @intCast(data.len), &written, null) == 0 or written != data.len) return error.PipeFailed;
         _ = CloseHandle(in_w);
+        in_w = windows.INVALID_HANDLE_VALUE;
     }
+    if (timeout_ms) |ms| return captureJobOutput(allocator, pi.hProcess, out_r, err_r, ms);
 
     var stdout_buf = std.ArrayList(u8).empty;
     defer stdout_buf.deinit(allocator);
@@ -433,6 +478,54 @@ pub fn runCmdCaptureWin32Input(
         .stdout = stdout_buf.toOwnedSlice(allocator) catch return error.Oom,
         .stderr = stderr_buf.toOwnedSlice(allocator) catch return error.Oom,
     };
+}
+
+fn drainPipe(a: std.mem.Allocator, handle: windows.HANDLE, buffer: *std.ArrayList(u8)) !bool {
+    var available: u32 = 0;
+    if (PeekNamedPipe(handle, null, 0, null, &available, null) == 0) {
+        if (GetLastError() == 109) return false; // ERROR_BROKEN_PIPE
+        return error.PipeFailed;
+    }
+    if (available == 0) return false;
+    var chunk: [8192]u8 = undefined;
+    var read: u32 = 0;
+    if (ReadFile(handle, &chunk, @min(chunk.len, available), &read, null) == 0) return error.PipeFailed;
+    if (buffer.items.len + read > 16 * 1024 * 1024) return error.CaptureTooLarge;
+    try buffer.appendSlice(a, chunk[0..read]);
+    return read != 0;
+}
+
+fn captureJobOutput(a: std.mem.Allocator, process: windows.HANDLE, out: windows.HANDLE, err: windows.HANDLE, timeout_ms: u32) !CmdCapture {
+    const platform = @import("platform.zig");
+    const deadline = platform.ticks() + timeout_ms;
+    var stdout: std.ArrayList(u8) = .empty;
+    defer {
+        @memset(stdout.items, 0);
+        stdout.deinit(a);
+    }
+    var stderr: std.ArrayList(u8) = .empty;
+    defer stderr.deinit(a);
+    var exited = false;
+    while (platform.ticks() < deadline) {
+        const got_stdout = try drainPipe(a, out, &stdout);
+        const got_stderr = try drainPipe(a, err, &stderr);
+        if (exited and !got_stdout and !got_stderr) {
+            var code: u32 = undefined;
+            if (GetExitCodeProcess(process, &code) == 0) return error.SpawnFailed;
+            const captured_stdout = try stdout.toOwnedSlice(a);
+            errdefer {
+                @memset(captured_stdout, 0);
+                a.free(captured_stdout);
+            }
+            return .{ .stdout = captured_stdout, .stderr = try stderr.toOwnedSlice(a), .exit_code = code };
+        }
+        switch (WaitForSingleObject(process, if (got_stdout or got_stderr) 0 else 10)) {
+            0 => exited = true,
+            258 => {},
+            else => return error.SpawnFailed,
+        }
+    }
+    return error.Timeout; // Closing the job terminates the helper and its children.
 }
 
 /// B3: firma del runner de comandos con salida capturada. Produccion lo deja
@@ -945,4 +1038,47 @@ test "SEC2 clone URL allowlist rejects options, transports and local paths" {
     defer gh.deinit();
     try std.testing.expectError(error.CloneUrlNotAllowed, gh.cloneRepo("--upload-pack=calc", "target"));
     try std.testing.expectError(error.CloneUrlNotAllowed, gh.cloneRepo("https://github.com/o/r", "-evil"));
+}
+
+test "G4f credential capture times out and closes the descendant job" {
+    if (@import("builtin").os.tag != .windows) return @import("platform.zig").skip("T9: la prueba usa PowerShell, ping.exe y el job object de Windows (OpenProcess/TerminateProcess); en POSIX captureCommand va por posix_process.run (grupo de procesos con plazo), cubierto por B10 POSIX process captures bounded stdout/stderr, stdin, exit and timeout");
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "helper.ps1", .data =
+        \\$child = Start-Process -FilePath ping.exe -ArgumentList '-n 25 127.0.0.1' -WindowStyle Hidden -PassThru
+        \\[IO.File]::WriteAllText((Join-Path $PSScriptRoot 'helper.pids'), "$PID $($child.Id)")
+        \\$null = [Console]::In.ReadToEnd()
+        \\Start-Sleep -Seconds 20
+    });
+    const cwd = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(cwd);
+    const win = struct {
+        extern "kernel32" fn OpenProcess(u32, c_int, u32) callconv(.winapi) ?windows.HANDLE;
+        extern "kernel32" fn TerminateProcess(windows.HANDLE, u32) callconv(.winapi) c_int;
+    };
+    const start = @import("platform.zig").ticks();
+    const result = captureCommand(a, &.{ "powershell.exe", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", "helper.ps1" }, cwd, "protocol=https\n\n", null, 3000);
+    const elapsed = @import("platform.zig").ticks() - start;
+    const pid_text = try tmp.dir.readFileAlloc(io, "helper.pids", a, .limited(32));
+    defer a.free(pid_text);
+    var pids = std.mem.splitScalar(u8, pid_text, ' ');
+    var stopped = true;
+    while (pids.next()) |text| {
+        const pid = try std.fmt.parseInt(u32, text, 10);
+        if (win.OpenProcess(0x100000 | 1, 0, pid)) |process| {
+            defer _ = CloseHandle(process);
+            const state = WaitForSingleObject(process, 1000);
+            if (state == 258) _ = win.TerminateProcess(process, 1);
+            stopped = stopped and state == 0;
+        } else stopped = stopped and GetLastError() == 87;
+    }
+    try std.testing.expect(stopped);
+    if (result) |value| {
+        var capture = value;
+        capture.deinit(a);
+        return error.ExpectedCredentialTimeout;
+    } else |err| try std.testing.expectEqual(error.Timeout, err);
+    try std.testing.expect(elapsed < 4500);
 }

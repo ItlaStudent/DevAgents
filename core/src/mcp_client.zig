@@ -57,6 +57,19 @@ pub const McpTransport = struct {
     writeFn: *const fn (ctx: *anyopaque, data: []const u8) McpError!void,
     readFn: *const fn (ctx: *anyopaque, allocator: std.mem.Allocator) McpError![]u8,
     closeFn: *const fn (ctx: *anyopaque) void,
+    writeGuardedFn: ?*const fn (*anyopaque, []const u8, WriteBudget) McpError!void = null,
+    closeCheckedFn: ?*const fn (*anyopaque) bool = null,
+};
+
+pub const WriteBudget = struct {
+    deadline: u64,
+    is_cancelled_fn: ?*const fn (?*anyopaque) bool,
+    cancelled_ctx: ?*anyopaque,
+
+    fn expired(self: WriteBudget) bool {
+        return (if (self.is_cancelled_fn) |check| check(self.cancelled_ctx) else false) or
+            GetTickCount64() >= self.deadline;
+    }
 };
 
 pub const McpClient = struct {
@@ -527,7 +540,6 @@ pub const StdioTransport = struct {
     reader: std.Io.File.Reader,
     writer: std.Io.File.Writer,
     timeout_ms: u64,
-    alive: bool,
 
     /// Lanza `argv` como servidor MCP y devuelve un `McpTransport` listo para `McpClient.init`.
     /// El transporte crea y posee su propio runtime io hasta `close`.
@@ -622,7 +634,6 @@ pub const StdioTransport = struct {
             .reader = undefined,
             .writer = undefined,
             .timeout_ms = timeout_ms,
-            .alive = true,
         };
         // Crear reader/writer EN SITIO referenciando los pipes del hijo en el ctx estable.
         ctx.writer = ctx.child.stdin.?.writerStreaming(io, ctx.in_buf);
@@ -633,7 +644,41 @@ pub const StdioTransport = struct {
             .writeFn = write,
             .readFn = read,
             .closeFn = close,
+            .writeGuardedFn = writeGuarded,
+            .closeCheckedFn = closeChecked,
         };
+    }
+
+    const WriteGuard = struct {
+        tree: *process_tree.ProcessTree,
+        budget: WriteBudget,
+        done: std.atomic.Value(bool) = .init(false),
+        expired: bool = false,
+
+        fn watch(self: *WriteGuard) void {
+            while (!self.done.load(.acquire)) {
+                if (self.budget.expired()) {
+                    self.expired = true;
+                    self.tree.deinit();
+                    return;
+                }
+                Sleep(10);
+            }
+        }
+    };
+
+    // Solo el llamador escribe en el pipe. El vigilante corta el árbol
+    // si se agota el presupuesto, y se recoge antes de volver al cliente.
+    fn writeGuarded(ptr: *anyopaque, data: []const u8, budget: WriteBudget) McpError!void {
+        const self: *StdioTransport = @ptrCast(@alignCast(ptr));
+        if (budget.expired()) return error.Timeout;
+        var guard: WriteGuard = .{ .tree = &self.tree, .budget = budget };
+        const watcher = std.Thread.spawn(.{}, WriteGuard.watch, .{&guard}) catch return error.SpawnFailed;
+        const result = write(ptr, data);
+        guard.done.store(true, .release);
+        watcher.join();
+        if (guard.expired) return error.Timeout;
+        return result;
     }
 
     fn write(ptr: *anyopaque, data: []const u8) McpError!void {
@@ -703,19 +748,21 @@ pub const StdioTransport = struct {
     }
 
     fn close(ptr: *anyopaque) void {
+        _ = closeChecked(ptr);
+    }
+
+    // True acredita el cierre de ESTE árbol, sin consultar otros agentes.
+    fn closeChecked(ptr: *anyopaque) bool {
         const self: *StdioTransport = @ptrCast(@alignCast(ptr));
-        if (self.alive) {
-            // kill() termina el hijo y limpia sus pipes (idempotente, sin zombies).
-            // Usa self.io: el runtime muere DESPUÉS, nunca antes.
-            self.tree.deinit();
-            self.child.kill(self.io);
-            self.alive = false;
-        }
+        self.tree.deinit();
+        self.child.kill(self.io);
+        const stopped = !self.tree.stuck;
         self.owned_io.deinit();
         self.allocator.destroy(self.owned_io);
         self.allocator.free(self.in_buf);
         self.allocator.free(self.out_buf);
         self.allocator.destroy(self);
+        return stopped;
     }
 };
 

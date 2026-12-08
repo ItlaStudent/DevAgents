@@ -29,5 +29,11 @@ pub fn main(init: std.process.Init) !void {
         try arg_list.append(allocator, arg);
     }
 
-    try core.cli.Cli.run(allocator, arg_list.items);
+    core.cli.Cli.run(allocator, arg_list.items) catch |err| switch (err) {
+        error.InvalidUsage => {
+            std.debug.print("Argumentos inválidos. Consulta devagents help.\n", .{});
+            core.console_cp.exit(2);
+        },
+        else => return err,
+    };
 }

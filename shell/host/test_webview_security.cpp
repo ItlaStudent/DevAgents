@@ -130,10 +130,16 @@ int main() {
           }
         }
       }
-      // Close while the supervisor registry and service callbacks still live.
+      // Cierre ordenado de TODAS las ventanas mientras el
+      // registro sigue vivo. WM_QUIT saca del bucle sin destruir nada; si
+      // quedaran en m_windows, ~WindowSupervisor las destruiría con
+      // m_byHwnd ya muerto y el WM_DESTROY reentrante llamaría a ByHwnd
+      // sobre un unordered_map destruido (panic → exit 3).
+      windows.CloseSecondaries();
       if (auto *entry = windows.Primary())
         if (IsWindow(entry->hwnd))
           DestroyWindow(entry->hwnd);
+      windows.CollectDestroyedWindows();
     }
   }
   OleUninitialize();

@@ -58,16 +58,30 @@ pub const DispatchRegistry = struct {
         };
     }
 
-    pub fn deinit(self: *DispatchRegistry) void {
+    pub fn requestShutdown(self: *DispatchRegistry) void {
         self.mutex.lock();
+        defer self.mutex.unlock();
         self.closing = true;
-
-        // Keep every entry reachable while its worker finishes, but never wait
-        // for a worker while holding the mutex that finish() needs.
         for (self.entries.items) |*entry| {
             if (entry.token) |tok| tok.cancel();
         }
-        self.mutex.unlock();
+    }
+
+    pub fn shutdownDrained(self: *DispatchRegistry) bool {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        for (self.entries.items) |*entry| {
+            if (entry.thread) |thread| {
+                if (!@import("platform.zig").threadExited(thread, entry.finished)) return false;
+                thread.join();
+                entry.thread = null;
+            } else if (!entry.finished) return false;
+        }
+        return true;
+    }
+
+    pub fn deinit(self: *DispatchRegistry) void {
+        self.requestShutdown();
 
         var i: usize = 0;
         while (true) : (i += 1) {
@@ -159,7 +173,6 @@ pub const DispatchRegistry = struct {
     pub fn abortNeverStarted(self: *DispatchRegistry, order_id: i64) void {
         self.mutex.lock();
         defer self.mutex.unlock();
-        if (self.closing) return;
         var i: usize = 0;
         while (i < self.entries.items.len) {
             if (self.entries.items[i].order_id == order_id and !self.entries.items[i].finished) {
@@ -179,6 +192,7 @@ pub const DispatchRegistry = struct {
                 if (entry.token) |old| old.release();
                 token.retain();
                 entry.token = token;
+                if (self.closing) token.cancel();
                 return true;
             }
         }
@@ -199,21 +213,18 @@ pub const DispatchRegistry = struct {
         return null;
     }
 
-    pub fn setThread(self: *DispatchRegistry, order_id: i64, thread: std.Thread) void {
+    pub fn spawnThread(self: *DispatchRegistry, order_id: i64, comptime worker: anytype, args: anytype) !void {
         self.mutex.lock();
         defer self.mutex.unlock();
-        // The spawned worker may finish before its creator gets here. Select
-        // the newest matching entry and attach the handle even if finish()
-        // already marked it complete, so poll/deinit can still join it.
-        var i = self.entries.items.len;
-        while (i > 0) {
-            i -= 1;
-            const entry = &self.entries.items[i];
-            if (entry.order_id == order_id) {
-                entry.thread = thread;
+        if (self.closing) return error.Closing;
+        for (self.entries.items) |*entry| {
+            if (entry.order_id == order_id and !entry.finished and entry.thread == null) {
+                // Publish the handle before finish() or shutdown can reap it.
+                entry.thread = try std.Thread.spawn(.{}, worker, args);
                 return;
             }
         }
+        return error.DispatchNotFound;
     }
 
     /// r6 (auditoría el segundo auditor r5, P1-b): una orden puede tener a la vez
@@ -388,8 +399,7 @@ test "shutdown cancels worker and never joins while holding finish mutex" {
         }
     };
     var ctx = Ctx{ .registry = &registry, .token = token };
-    const thread = try std.Thread.spawn(.{}, Ctx.run, .{&ctx});
-    registry.setThread(1, thread);
+    try registry.spawnThread(1, Ctx.run, .{&ctx});
     registry.deinit();
 }
 
@@ -460,7 +470,7 @@ test "E3.24: tormenta de cancelaciones — 32 despachos, 8 hilos, sin deadlock n
     try std.testing.expect(!registry.hasAnyInFlight());
 }
 
-test "setThread retains handle when finish wins the race" {
+test "spawnThread registers the handle even if the worker immediately finishes" {
     const allocator = std.testing.allocator;
     var registry = DispatchRegistry.init(allocator);
     defer registry.deinit();
@@ -475,9 +485,8 @@ test "setThread retains handle when finish wins the race" {
     };
     var finished = std.atomic.Value(bool).init(false);
     var ctx = Ctx{ .registry = &registry, .finished = &finished };
-    const thread = try std.Thread.spawn(.{}, Ctx.run, .{&ctx});
+    try registry.spawnThread(2, Ctx.run, .{&ctx});
     while (!finished.load(.acquire)) std.atomic.spinLoopHint();
-    registry.setThread(2, thread);
     const snap = registry.snapshot(2);
     try std.testing.expect(snap.done);
     try std.testing.expect(snap.has_thread);

@@ -52,7 +52,10 @@ pub const Probes = struct {
     webview2_version: *const fn (a: std.mem.Allocator) ?[]u8,
     /// Ruta absoluta de git.exe (owned) o null si no está en el PATH.
     git_path: *const fn (a: std.mem.Allocator) ?[]u8,
-    /// ¿Responde algo en 127.0.0.1:11434 (Ollama)? Solo loopback.
+    workspace_check: *const fn (std.mem.Allocator, []const u8, []u8) anyerror!void = @import("workspace.zig").inspectExternalRoot,
+    context_check: ?*const fn (std.mem.Allocator, []const u8, []const u8, bool) anyerror!void = null,
+    cli_check: *const fn (std.mem.Allocator, []const u8) anyerror!void = realCliCheck,
+    /// Consulta el catálogo del servidor configurado.
     ollama_up: *const fn () bool,
     /// ¿Se puede crear y borrar un archivo en `dir`?
     dir_writable: *const fn (a: std.mem.Allocator, dir: []const u8) bool,
@@ -68,6 +71,7 @@ pub const Input = struct {
     agents_json: ?[]const u8,
     /// Claves de API activas guardadas en el catálogo.
     saved_keys: usize = 0,
+    inherit_context: ?bool = false,
     /// CLIs conocidas que NO están en `agents_json` y por qué (todas sus
     /// instalaciones descartadas, o detectada ahora con la lista desfasada).
     missing: []const MissingCli = &.{},
@@ -167,6 +171,34 @@ pub fn run(a: std.mem.Allocator, input: Input) !Report {
                 // como clave y no deben repetirse).
                 const known = knownCli(cli);
                 const id = known.id;
+                const exe = str(agent, "exe");
+                input.probes.cli_check(a, exe) catch |err| {
+                    if (err == error.OutOfMemory) return error.OutOfMemory;
+                    const policy = @import("external_cli_policy.zig");
+                    try add(a, &checks, id, .aviso, stableTitle(cli), "{s}: {s} ({s}) {s}", .{ exe, policy.rejectionReason(err), @errorName(err), if (err == error.CliWritableByOthers) policy.lastBinaryAclDetail() else "" }, "Comprueba los permisos de la instalación y de su intérprete en Propiedades › Seguridad. Retira la escritura a cuentas no autorizadas o reinstala la CLI con su instalador oficial.");
+                    continue;
+                };
+                if (input.workspace) |root| {
+                    var blocker: [768]u8 = @splat(0);
+                    input.probes.workspace_check(a, root, &blocker) catch |err| {
+                        if (err == error.OutOfMemory) return error.OutOfMemory;
+                        try add(a, &checks, id, .aviso, stableTitle(cli), "Carpeta de trabajo {s}: {s}. {s}", .{ root, @errorName(err), std.mem.sliceTo(&blocker, 0) }, "Comprueba Propiedades › Seguridad de esta carpeta y retira los permisos de modificación de las cuentas ajenas indicadas.");
+                        continue;
+                    };
+                }
+                if (input.probes.context_check) |check| {
+                    const inherit = input.inherit_context orelse {
+                        try add(a, &checks, id, .aviso, stableTitle(cli), "No se pudo comprobar el ajuste de contexto de {s}", .{display}, "Revisa Configuración › Agentes externos.");
+                        continue;
+                    };
+                    check(a, cli, input.workspace orelse ".", inherit) catch |err| {
+                        if (err == error.OutOfMemory) return error.OutOfMemory;
+                        const why = try @import("external_context.zig").plainStartFailure(a, display, err);
+                        defer a.free(why);
+                        try add(a, &checks, id, .aviso, stableTitle(cli), "{s}", .{why}, "Revisa la configuración de contexto de esta CLI en Configuración › Agentes externos.");
+                        continue;
+                    };
+                }
                 if (std.mem.eql(u8, session, "suscripcion")) {
                     routes += 1;
                     try add(a, &checks, id, .ok, stableTitle(cli), "{s} · {s} · sesión de suscripción · {s}", .{ display, version, str(agent, "exe") }, "");
@@ -234,7 +266,9 @@ pub fn run(a: std.mem.Allocator, input: Input) !Report {
     const ollama = input.probes.ollama_up();
     if (ollama) {
         routes += 1;
-        try add(a, &checks, "ollama", .ok, "Ollama", "responde en 127.0.0.1:11434", .{}, "");
+        try add(a, &checks, "ollama", .ok, "Ollama", "responde en {s}", .{ollamaConfig().base_url}, "");
+    } else {
+        try add(a, &checks, "ollama", .aviso, "Ollama", "no responde en {s}", .{ollamaConfig().base_url}, "Comprueba DEVAGENTS_OLLAMA_URL y el servidor de Ollama.");
     }
 
     // 7. ¿Hay con qué lanzar la primera orden?
@@ -374,6 +408,7 @@ pub fn runLocal(a: std.mem.Allocator) !Report {
 
     var agents_json: ?[]u8 = null;
     defer if (agents_json) |j| a.free(j);
+    var inherit_context: ?bool = null;
     var saved_keys: usize = 0;
     if (data_dir != null) {
         if (paths.catalogDb(a)) |cat_path| {
@@ -382,6 +417,7 @@ pub fn runLocal(a: std.mem.Allocator) !Report {
                 var conn = conn_value;
                 defer conn.close();
                 db.Migrator.init(a).migrate(conn, &db.catalog_schema) catch {};
+                inherit_context = @import("external_context.zig").load(conn) catch null;
                 agents_json = (registry.cached(a, conn, health.nowSeconds(conn)) catch null) orelse (registry.refresh(a, conn, null, null) catch null);
                 if (conn.prepare("SELECT COUNT(*) FROM api_keys WHERE status='active'")) |stmt| {
                     defer conn.finalize(stmt);
@@ -422,16 +458,15 @@ pub fn runLocal(a: std.mem.Allocator) !Report {
         }
     }
 
-    var threaded = std.Io.Threaded.init(a, .{});
-    defer threaded.deinit();
-    const cwd = std.Io.Dir.cwd().realPathFileAlloc(threaded.io(), ".", a) catch null;
-    defer if (cwd) |c| a.free(c);
+    var root_buf: [4096]u8 = undefined;
+    const root = @import("workspace.zig").projectOrEffectiveRoot(&root_buf);
     return run(a, .{
         .data_dir = data_dir,
         .data_dir_error = data_dir_error,
-        .workspace = cwd,
+        .workspace = root,
         .agents_json = agents_json,
         .saved_keys = saved_keys,
+        .inherit_context = inherit_context,
         .missing = missing_buf[0..missing_len],
         .probes = realProbes(),
     });
@@ -506,16 +541,48 @@ fn realGitPath(a: std.mem.Allocator) ?[]u8 {
     return a.dupe(u8, resolved) catch null;
 }
 
-fn realOllamaUp() bool {
-    var threaded = std.Io.Threaded.init(std.heap.page_allocator, .{});
+fn realContextCheck(a: std.mem.Allocator, cli: []const u8, root: []const u8, inherit: bool) !void {
+    if (inherit or (!std.mem.eql(u8, cli, "codex") and !std.mem.eql(u8, cli, "opencode"))) return;
+    const ctx = @import("external_context.zig");
+    var threaded = std.Io.Threaded.init(a, .{ .environ = @import("platform.zig").environ() });
     defer threaded.deinit();
-    const io = threaded.io();
-    const address = std.Io.net.IpAddress.parseIp4("127.0.0.1", 11434) catch return false;
-    // Sin plazo: el Zig 0.16.0 de Windows aún no lo implementa (`@panic` en
-    // netConnectIpWindows). En loopback un puerto cerrado responde enseguida.
-    var stream = address.connect(io, .{ .mode = .stream }) catch return false;
-    stream.close(io);
-    return true;
+    var parent = try @import("platform.zig").environ().createMap(a);
+    defer parent.deinit();
+    var child = try ctx.environment(a, threaded.io(), &parent, cli, root, inherit);
+    defer child.deinit();
+    if (std.mem.eql(u8, cli, "codex")) try ctx.checkCodexGlobals(a, threaded.io(), &child);
+}
+
+fn realCliCheck(a: std.mem.Allocator, path: []const u8) !void {
+    var launch = try executor.prepareBatchLaunch(a, path);
+    launch.deinit(a);
+}
+
+const providers = @import("providers");
+fn ollamaConfig() providers.providers.ProviderConfig {
+    for (providers.providers.ALL_PROVIDERS) |cfg| {
+        if (std.mem.eql(u8, cfg.name, "Ollama")) {
+            var local = cfg;
+            local.base_url = providers.providers.effectiveBaseUrl(cfg);
+            return local;
+        }
+    }
+    unreachable;
+}
+
+fn realOllamaUp() bool {
+    const a = std.heap.page_allocator;
+    var http = providers.http_client.HttpClient.init(a) catch return false;
+    defer http.deinit();
+    const conn = providers.providers.createConnector(a, &http, ollamaConfig(), "") catch return false;
+    defer conn.deinit();
+    const models = conn.listModels(a) catch return false;
+    defer a.free(models);
+    var parsed = std.json.parseFromSlice(std.json.Value, a, models, .{}) catch return false;
+    defer parsed.deinit();
+    if (parsed.value != .object) return false;
+    const data = parsed.value.object.get("data") orelse return false;
+    return data == .array;
 }
 
 fn realDirWritable(a: std.mem.Allocator, dir: []const u8) bool {
@@ -533,7 +600,7 @@ fn realDirWritable(a: std.mem.Allocator, dir: []const u8) bool {
 }
 
 pub fn realProbes() Probes {
-    return .{ .disk_free = realDiskFree, .webview2_version = realWebView2Version, .git_path = realGitPath, .ollama_up = realOllamaUp, .dir_writable = realDirWritable };
+    return .{ .context_check = realContextCheck, .disk_free = realDiskFree, .webview2_version = realWebView2Version, .git_path = realGitPath, .ollama_up = realOllamaUp, .dir_writable = realDirWritable };
 }
 
 // ── Pruebas ─────────────────────────────────────────────────────────────────
@@ -559,8 +626,10 @@ const Fake = struct {
     fn wr(_: std.mem.Allocator, _: []const u8) bool {
         return writable;
     }
+    fn acceptWorkspace(_: std.mem.Allocator, _: []const u8, _: []u8) !void {}
+    fn acceptCli(_: std.mem.Allocator, _: []const u8) !void {}
     fn probes() Probes {
-        return .{ .disk_free = disk, .webview2_version = wv, .git_path = gitp, .ollama_up = oll, .dir_writable = wr };
+        return .{ .workspace_check = acceptWorkspace, .cli_check = acceptCli, .disk_free = disk, .webview2_version = wv, .git_path = gitp, .ollama_up = oll, .dir_writable = wr };
     }
     fn reset() void {
         free = 50 * 1024 * 1024 * 1024;
@@ -700,4 +769,48 @@ test "T4 doctor: ids únicos, app empaquetada con escritura y CLI con todo desca
     }
     // OpenCode gratis es ruta: el informe está listo pese a los avisos.
     try std.testing.expect(report.ready);
+}
+
+test "G4i doctor excludes rejected cached subscription and free model" {
+    const a = std.testing.allocator;
+    Fake.reset();
+    var probes = Fake.probes();
+    probes.cli_check = struct {
+        fn reject(_: std.mem.Allocator, _: []const u8) !void {
+            return error.CliWritableByOthers;
+        }
+    }.reject;
+    const agents = "[{\"cli\":\"codex\",\"exe\":\"example.exe\",\"session\":\"suscripcion\"},{\"cli\":\"opencode\",\"models\":[{\"free\":true}]}]";
+    var report = try run(a, .{ .data_dir = "test", .agents_json = agents, .probes = probes });
+    defer report.deinit();
+    try std.testing.expect(!report.ready);
+    try std.testing.expectEqual(Status.falla, findCheck(report, "routes").?.status);
+    try std.testing.expect(std.mem.indexOf(u8, findCheck(report, "codex").?.detail, "example.exe") != null);
+}
+
+test "G4i unavailable Ollama identifies effective URL and provides no route" {
+    const a = std.testing.allocator;
+    Fake.reset();
+    var report = try run(a, .{ .data_dir = "test", .agents_json = "[]", .probes = Fake.probes() });
+    defer report.deinit();
+    const check = findCheck(report, "ollama") orelse return error.MissingOllamaDiagnosis;
+    try std.testing.expect(std.mem.startsWith(u8, check.detail, "no responde en "));
+    try std.testing.expect(std.mem.endsWith(u8, check.detail, ollamaConfig().base_url));
+    try std.testing.expect(!report.ready);
+}
+
+test "G4i existing rejected workspace blocks cached agent route" {
+    const a = std.testing.allocator;
+    Fake.reset();
+    var probes = Fake.probes();
+    probes.workspace_check = struct {
+        fn reject(_: std.mem.Allocator, _: []const u8, _: []u8) !void {
+            return error.SandboxDenied;
+        }
+    }.reject;
+    const agents = "[{\"cli\":\"codex\",\"exe\":\"codex.exe\",\"session\":\"suscripcion\"}]";
+    var report = try run(a, .{ .data_dir = "test", .workspace = "example-workspace", .agents_json = agents, .probes = probes });
+    defer report.deinit();
+    try std.testing.expect(!report.ready);
+    try std.testing.expect(std.mem.indexOf(u8, findCheck(report, "codex").?.detail, "example-workspace") != null);
 }

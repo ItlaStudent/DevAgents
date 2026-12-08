@@ -68,6 +68,10 @@ export function routeModel(args: RouteArgs): RouteModel {
   const groups: PlanStep[][] = [];
   for (let i = 0; i < args.plan.length; i += PER_MODULE) groups.push(args.plan.slice(i, i + PER_MODULE));
   const currentTopic = args.plan.find((p) => !done.has(p.topicId))?.topicId ?? null;
+  // D3: con la ruta COMPLETA, las paradas que no son leccion (practica,
+  // laboratorio, punto de control, repaso) se marcan hechas — antes quedaban
+  // «open» para siempre aunque no quedara nada por hacer.
+  const routeDone = args.plan.length > 0 && args.plan.every((p) => done.has(p.topicId));
   const modules: RouteModule[] = [];
   const nodes: RouteNode[] = [];
   let unlocked = true;
@@ -92,13 +96,13 @@ export function routeModel(args: RouteArgs): RouteModel {
         sub: st === 'done' ? 'Lección · hecha' : st === 'now' ? 'Lección por pasos · te toca' : 'Lección por pasos',
       });
     }
-    nodes.push({ kind: 'practice', module: m, title: 'Práctica del módulo', sub: 'Práctica · ejercicios con revisión', state: open ? 'open' : 'lock' });
-    nodes.push({ kind: 'lab', module: m, title: 'Laboratorio', sub: 'Laboratorio · opcional', state: open ? 'open' : 'lock' });
+    nodes.push({ kind: 'practice', module: m, title: 'Práctica del módulo', sub: 'Práctica · ejercicios con revisión', state: routeDone ? 'done' : open ? 'open' : 'lock' });
+    nodes.push({ kind: 'lab', module: m, title: 'Laboratorio', sub: 'Laboratorio · opcional', state: routeDone ? 'done' : open ? 'open' : 'lock' });
     const complete = moduleDone === items.length;
     nodes.push({
       kind: 'checkpoint', module: m, title: 'Punto de control',
       sub: complete ? 'Comprueba el módulo con la práctica' : 'Se abre al terminar el módulo',
-      state: complete ? 'open' : 'lock',
+      state: routeDone ? 'done' : complete ? 'open' : 'lock',
     });
     // El módulo siguiente se abre al pasar el punto de control de este.
     unlocked = unlocked && complete;
@@ -107,7 +111,7 @@ export function routeModel(args: RouteArgs): RouteModel {
     nodes.push({
       kind: 'review', module: groups.length - 1, title: 'Repaso espaciado',
       sub: args.dueReviews ? `Repaso · ${args.dueReviews} ${args.dueReviews === 1 ? 'ficha' : 'fichas'} hoy` : 'Repaso · vuelve antes de olvidar',
-      state: 'open',
+      state: routeDone ? 'done' : 'open',
     });
   }
   const total = args.plan.length;

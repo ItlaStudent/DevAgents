@@ -233,7 +233,7 @@ module.exports = async function composerRolesBrowser() {
     try {
       await checkModelAutomatic(controls);
       assert.deepEqual(await evaluate('nativePins.plan'),{provider:'',model:''});
-      assert.match(await evaluate("document.querySelector('#model-chip-label').textContent"),/^Automático( · .*colmena)?$/);
+      assert.match(await evaluate("document.querySelector('#model-chip-label').dataset.summary"),/^Automático( · .*colmena)?$/);
       const setters=(await evaluate('nativeTrace')).filter(r=>r[0]==='send'&&r[1]==='core.plan.setModel');
       assert.deepEqual(setters.map(r=>r[2]),[{provider:'prv003-local',model:'gpt-fixture'},{provider:'',model:''}]);
       console.log('PASS R4 recorrido compartido: tutorial, eventos físicos, CoreApi/BridgeClient y host asíncrono FIFO; modelo y Automático confirmados por núcleo');

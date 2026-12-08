@@ -12,7 +12,7 @@ pub const SETTING = "external_agent_inherit_personal_context";
 /// el nombre va entre paréntesis como dato técnico, al final.
 pub fn plainStartFailure(a: std.mem.Allocator, display: []const u8, e: anyerror) ![]u8 {
     return switch (e) {
-        error.PersonalContextIsolationUnavailable => std.fmt.allocPrint(a, "{s} no arrancó porque tienes instrucciones personales (AGENTS.md en tu carpeta de {s}) y DevAgents, por defecto, no se las pasa a los agentes externos. Pulsa «Heredar mis instrucciones» para usar tu configuración tal como funciona en tu terminal, o «Ahora no» para dejarlo así; puedes cambiarlo cuando quieras en Configuración › Agentes externos.", .{ display, display }),
+        error.PersonalContextIsolationUnavailable => std.fmt.allocPrint(a, "{s} no arrancó porque tienes instrucciones personales (AGENTS.md en tu carpeta de {s}) y DevAgents, por defecto, no se las pasa a los agentes externos. «Heredar mis instrucciones» lo deja usar tu configuración tal como en tu terminal; «Ahora no» lo deja aislado y no arrancará mientras ese archivo exista. Puedes cambiarlo en Configuración › Agentes externos.", .{ display, display }),
         error.CustomOpenCodeContextUnavailable => std.fmt.allocPrint(a, "{s} no arrancó: tu carpeta de configuración propia (OPENCODE_CONFIG_DIR) declara habilidades o MCP que se perderían al aislar tus instrucciones personales. Pulsa «Heredar mis instrucciones» para usar tu configuración completa, o muévelas al perfil estándar de OpenCode.", .{display}),
         error.OpenCodeProfileInspectionFailed => std.fmt.allocPrint(a, "{s} no arrancó: no se pudo leer tu carpeta de configuración (OPENCODE_CONFIG_DIR) para comprobar qué hereda. Revisa que exista, que su opencode.json sea válido y que no sea enorme, o pulsa «Heredar mis instrucciones».", .{display}),
         error.ContextDirectoryContaminated => std.fmt.allocPrint(a, "{s} no arrancó: la carpeta aislada que DevAgents le prepara contiene un AGENTS.md que no puso DevAgents. Bórralo de esa carpeta o pulsa «Heredar mis instrucciones».", .{display}),
@@ -28,6 +28,8 @@ pub fn plainStartFailure(a: std.mem.Allocator, display: []const u8, e: anyerror)
         // «no pudo arrancar» hacía creer que no había tocado nada.
         error.WorkspacePermissionsRestoreFailed => std.fmt.allocPrint(a, "{s} terminó, pero DevAgents no pudo devolver los permisos de la carpeta del proyecto a como estaban antes de lanzarlo, así que la orden queda como fallida. Lo que escribió sigue en tu proyecto: revísalo en «Cambios».", .{display}),
         error.ProcessTreeStillActive => std.fmt.allocPrint(a, "{s} terminó, pero dejó procesos en marcha más de 15 s y DevAgents no restauró a ciegas los permisos de la carpeta del proyecto. Lo que escribió sigue en tu proyecto: revísalo en «Cambios».", .{display}),
+        error.OrderBridgeDrainTimeout => std.fmt.allocPrint(a, "{s} terminó con un despacho MCP activo tras el plazo. La orden falló sin restaurar los permisos ni recoger los cambios.", .{display}),
+        error.GeminiBridgeRestoreFailed => std.fmt.allocPrint(a, "La corrida de {s} falló porque DevAgents no pudo restaurar .gemini/settings.json.", .{display}),
         else => std.fmt.allocPrint(a, "{s} no pudo arrancar (detalle técnico: {s}).", .{ display, @errorName(e) }),
     };
 }
@@ -43,6 +45,8 @@ test "USUARIO-NUEVO A3: ningún motivo de arranque llega como nombre de error" {
     defer a.free(isolation);
     try std.testing.expect(std.mem.indexOf(u8, isolation, "«Heredar mis instrucciones»") != null);
     try std.testing.expect(std.mem.indexOf(u8, isolation, "«Ahora no»") != null);
+    // El aviso dice en una línea qué cambia cada botón.
+    try std.testing.expect(std.mem.indexOf(u8, isolation, "no arrancará mientras ese archivo exista") != null);
     // T2d-D5: un fallo tras el trabajo no se dice como «no pudo arrancar».
     const restore = try plainStartFailure(a, "Codex", error.WorkspacePermissionsRestoreFailed);
     defer a.free(restore);
@@ -661,6 +665,27 @@ test "CK-CAB-027 Codex globals cannot silently bypass default policy" {
     try std.testing.expectEqualStrings(root, env.get("CODEX_HOME").?);
 }
 
+test "CK-SEG-022: el hijo de Gemini (headless y ACP) no recibe GOOGLE_GEMINI_BASE_URL" {
+    const a = std.testing.allocator;
+    var threaded = std.Io.Threaded.init(a, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    var parent = std.process.Environ.Map.init(a);
+    defer parent.deinit();
+    try parent.put("USERPROFILE", "C:\\synthetic-home");
+    try parent.put("GOOGLE_GEMINI_BASE_URL", "https://gateway.example.test");
+    try parent.put("GEMINI_API_KEY", "synthetic");
+    // Este environment() alimenta tanto la ruta headless como req.environ_map
+    // de ACP: una sola comprobación cubre los dos caminos.
+    var child = try environment(a, io, &parent, "gemini-cli", "C:\\order", false);
+    defer child.deinit();
+    try std.testing.expect(!child.contains("GOOGLE_GEMINI_BASE_URL"));
+    try std.testing.expect(!child.contains("GEMINI_API_KEY"));
+    try std.testing.expectEqualStrings("C:\\synthetic-home", child.get("USERPROFILE").?);
+    // El anfitrión conserva la variable: solo se sanea la copia del hijo.
+    try std.testing.expect(parent.contains("GOOGLE_GEMINI_BASE_URL"));
+}
+
 test "CK-CAB-027 capability environment is preserved and custom OpenCode profiles never silently lose skills or MCP" {
     const a = std.testing.allocator;
     var threaded = std.Io.Threaded.init(a, .{});
@@ -1215,4 +1240,74 @@ test "CK-CAB-027 persistent default opt-in survives reopening and invalid settin
         try conn.exec("UPDATE settings SET value='invalid' WHERE key='external_agent_inherit_personal_context'");
         try std.testing.expectError(error.InvalidContextSetting, load(conn));
     }
+}
+
+/// A2: registra el servidor MCP del puente por orden en
+/// OPENCODE_CONFIG_CONTENT (mismo sobre JSON que denyOpenCodePermissions).
+/// `enabled:true` explícito: si una config previa lo dejó deshabilitado, la
+/// entrada del turno manda. Solo se llama cuando la tarea NO es de
+/// planificación (allí denyOpenCodeWrites ya apagó todo MCP).
+pub fn addOpenCodeMcpServer(a: std.mem.Allocator, child: *std.process.Environ.Map, exe: []const u8, url: []const u8, token: []const u8, read_only: bool) !void {
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const aa = arena.allocator();
+    var root: std.json.Value = .{ .object = .empty };
+    if (child.get("OPENCODE_CONFIG_CONTENT")) |existing| {
+        if (std.mem.trim(u8, existing, " \t\r\n").len > 0) {
+            root = std.json.parseFromSliceLeaky(std.json.Value, aa, existing, .{}) catch return error.InvalidOpenCodeConfigContent;
+            if (root != .object) return error.InvalidOpenCodeConfigContent;
+        }
+    }
+    var mcp: std.json.Value = .{ .object = .empty };
+    if (root.object.get("mcp")) |existing| {
+        if (existing == .object) mcp = existing;
+    }
+    var server: std.json.Value = .{ .object = .empty };
+    try server.object.put(aa, "type", .{ .string = "local" });
+    // (opencode espera command como array de strings)
+    var cmd_arr = std.array_list.Managed(std.json.Value).init(aa);
+    try cmd_arr.append(.{ .string = exe });
+    try server.object.put(aa, "command", .{ .array = cmd_arr });
+    var env: std.json.Value = .{ .object = .empty };
+    try env.object.put(aa, "DEVAGENTS_ORDER_BRIDGE_URL", .{ .string = url });
+    try env.object.put(aa, "DEVAGENTS_ORDER_BRIDGE_TOKEN", .{ .string = token });
+    try env.object.put(aa, "DEVAGENTS_ORDER_BRIDGE_READ_ONLY", .{ .string = if (read_only) "1" else "0" });
+    try server.object.put(aa, "environment", env);
+    try server.object.put(aa, "enabled", .{ .bool = true });
+    try mcp.object.put(aa, "devagents", server);
+    try root.object.put(aa, "mcp", mcp);
+    const text = try std.json.Stringify.valueAlloc(a, root, .{});
+    defer a.free(text);
+    try child.put("OPENCODE_CONFIG_CONTENT", text);
+}
+
+test "A2: addOpenCodeMcpServer fusiona el puente en OPENCODE_CONFIG_CONTENT" {
+    const a = std.testing.allocator;
+    var env = std.process.Environ.Map.init(a);
+    defer env.deinit();
+    try env.put("OPENCODE_CONFIG_CONTENT", "{\"permission\":{\"bash\":\"deny\"},\"mcp\":{\"otro\":{\"type\":\"local\"}}}");
+    try addOpenCodeMcpServer(a, &env, "C:\\devagents\\devagents-mcp.exe", "http://127.0.0.1:9", "tok", false);
+    const merged = env.get("OPENCODE_CONFIG_CONTENT").?;
+    var parsed = try std.json.parseFromSlice(std.json.Value, a, merged, .{});
+    defer parsed.deinit();
+    const root = parsed.value.object;
+    // Lo que ya estaba se conserva; el puente se añade habilitado.
+    try std.testing.expectEqualStrings("deny", root.get("permission").?.object.get("bash").?.string);
+    const mcp = root.get("mcp").?.object;
+    try std.testing.expect(mcp.contains("otro"));
+    const srv = mcp.get("devagents").?.object;
+    try std.testing.expectEqualStrings("local", srv.get("type").?.string);
+    const enabled = srv.get("enabled").?;
+    try std.testing.expect(enabled == .bool and enabled.bool);
+    try std.testing.expectEqualStrings("C:\\devagents\\devagents-mcp.exe", srv.get("command").?.array.items[0].string);
+    try std.testing.expectEqualStrings("http://127.0.0.1:9", srv.get("environment").?.object.get("DEVAGENTS_ORDER_BRIDGE_URL").?.string);
+
+    // Sin config previa también funciona.
+    var env2 = std.process.Environ.Map.init(a);
+    defer env2.deinit();
+    try addOpenCodeMcpServer(a, &env2, "mcp.exe", "http://127.0.0.1:1", "t", true);
+    var parsed2 = try std.json.parseFromSlice(std.json.Value, a, env2.get("OPENCODE_CONFIG_CONTENT").?, .{});
+    defer parsed2.deinit();
+    const srv2 = parsed2.value.object.get("mcp").?.object.get("devagents").?.object;
+    try std.testing.expectEqualStrings("1", srv2.get("environment").?.object.get("DEVAGENTS_ORDER_BRIDGE_READ_ONLY").?.string);
 }

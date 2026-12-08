@@ -15,6 +15,7 @@ const { MissionControlPanel } = load('mission_control_ux', {
   '../design/icons': { icons: new Proxy({}, { get: () => () => '' }) },
   '../design/orbit_backdrop': { orbitBackdrop: () => '' },
   '../layout/layout': { updatePermissionBadge: () => {} },
+  '../external_models': require('../dist/external_models.test.cjs'),
 });
 const memory = new Map();
 global.window = { localStorage: { getItem: k => memory.get(k) ?? null, setItem: (k, v) => memory.set(k, v) }, setTimeout: fn => fn() };
@@ -371,6 +372,23 @@ assert.doesNotMatch(swarmHost.innerHTML,/caído/);
 p.renderSwarmList = () => {};
 p.container.querySelector = s => s === '#model-list' ? host : null;
 console.log('PASS CK-CAB-002 opencode free selector and swarm show Gratis without false health failures');
+// Prueba de usuario (25-nov): dentro del grupo OpenCode ninguna fila repite «OpenCode ·»,
+// la ruta de cuenta de Fireworks se acorta, y la etiqueta entera sigue en el title.
+{
+  const { modelNameInGroup } = require('../dist/external_models.test.cjs');
+  assert.equal(modelNameInGroup('OpenCode · opencode/x-free (gratis)', 'OpenCode'), 'opencode/x-free (gratis)');
+  assert.equal(modelNameInGroup('fireworks-ai/accounts/fireworks/models/kimi-k2', 'OpenCode'), 'fireworks-ai · kimi-k2');
+  assert.equal(modelNameInGroup('Codex · GPT-6.2 (tu suscripción)', 'Claude Code'), 'Codex · GPT-6.2 (tu suscripción)', 'solo quita SU grupo');
+  p.modelRows = externalModelRows([{provider:'agent:opencode',cli:'opencode',display:'OpenCode',exe:'C:/app/opencode.exe',
+    version:'1.18.25',session:'api_key',enumeration_status:'enumerated',models:[
+      {slug:'fireworks-ai/accounts/fireworks/models/kimi-k2',display_name:'fireworks-ai/accounts/fireworks/models/kimi-k2',manufacturer:'moonshot',reasoning_efforts:[],free:false},
+    ]}]);
+  p.renderModelList();
+  const names = [...host.innerHTML.matchAll(/<span class="model-item__name">([^<]*)<\/span>/g)].map(m => m[1]).filter(n => n !== 'Automático');
+  assert.deepEqual(names, ['fireworks-ai · kimi-k2'], 'la fila del grupo no repite OpenCode ni la ruta de cuenta');
+  assert.match(host.innerHTML, /title="OpenCode · fireworks-ai\/accounts\/fireworks\/models\/kimi-k2 \(facturación API: bloqueado\)/, 'el title conserva la etiqueta entera');
+  console.log('PASS nombres de modelo sin repetir el grupo, con la etiqueta entera en el title');
+}
 for (const invalid of ['{', '[]', '{"advanced":"true"}', '{"__proto__":true}']) {
   const count = notices.length;
   memory.set(key, invalid); assert.deepEqual(p.readCabinDisclosure(), {});
@@ -629,3 +647,57 @@ console.log('PASS foco visible y botones adaptables presentes en CSS de producto
   await require('./keybindings.test.cjs')();
   console.log('UX: pruebas CJS y foco Chromium PASS; 70 contrastes; catálogo sintético, cabina pendiente');
 })().catch(error => { console.error(error); process.exitCode = 1; });
+// Prueba de usuario (25-nov): una sola pista en el hilo. Con desbordamiento el
+// minimapa marca el cuerpo con has-minimap (el CSS oculta la barra nativa) y se
+// arrastra; sin desbordamiento la clase se quita y vuelve la barra.
+{
+  const mp = Object.create(MissionControlPanel.prototype);
+  const handlers = {};
+  const classes = new Set();
+  const body = { scrollHeight: 3000, clientHeight: 600, scrollTop: 0, firstElementChild: { children: [] },
+    classList: { add: c => classes.add(c), remove: c => classes.delete(c) }, addEventListener() {} };
+  const map = { style: {}, innerHTML: '', addEventListener: (type, fn) => { handlers[type] = fn; },
+    getBoundingClientRect: () => ({ top: 0, height: 600 }), setPointerCapture() {}, hasPointerCapture: () => true, releasePointerCapture() {} };
+  Object.assign(mp, { phase: 'running', minimapBound: false,
+    container: { querySelector: s => (s === '#mission-body' ? body : s === '#mission-minimap' ? map : null) } });
+  const previousListener = global.window.addEventListener;
+  global.window.addEventListener = () => {};
+  mp.updateMinimap();
+  assert.ok(classes.has('has-minimap'), 'con desbordamiento el cuerpo se marca para ocultar la barra nativa');
+  assert.equal(map.style.display, '');
+  handlers.pointerdown({ button: 0, pointerId: 7, clientY: 300, target: { closest: () => null } });
+  assert.equal(body.scrollTop, 1200, 'pulsar en mitad del minimapa centra el hilo en su mitad');
+  handlers.pointermove({ pointerId: 7, clientY: 600 });
+  assert.equal(body.scrollTop, 2700, 'arrastrar hasta abajo lleva al final');
+  handlers.pointerup({ pointerId: 7 });
+  handlers.pointermove({ pointerId: 7, clientY: 0 });
+  assert.equal(body.scrollTop, 2700, 'soltado, mover el puntero ya no desplaza');
+  handlers.pointerdown({ button: 0, pointerId: 8, clientY: 10, target: { closest: () => ({ dataset: { top: '840' } }) } });
+  assert.equal(body.scrollTop, 840, 'una marca salta a su bloque');
+  body.scrollHeight = 650;
+  mp.updateMinimap();
+  assert.ok(!classes.has('has-minimap'), 'sin desbordamiento vuelve la barra nativa');
+  global.window.addEventListener = previousListener;
+  console.log('PASS una sola pista: minimapa arrastrable y barra nativa oculta solo mientras se ve');
+}
+// Prueba de usuario (25-nov): el chip dice «Modelos»; al cambiar de modelo enseña
+// la elección un momento; el nombre completo queda en title y data-summary.
+{
+  const cp = Object.create(MissionControlPanel.prototype);
+  Object.assign(cp, { modelChipFlashUntil: 0, modelChipTimer: 0 });
+  global.window.clearTimeout = () => {};
+  const button = { title: '' };
+  const label = { dataset: {}, title: '', textContent: '', isConnected: true, closest: () => button };
+  cp.showModelChip(label, 'Automático · en colmena', 'El router elige por tarea');
+  assert.equal(label.textContent, 'Modelos', 'el primer pintado ya dice Modelos');
+  assert.equal(label.dataset.summary, 'Automático · en colmena');
+  const long = 'Codex · GPT-6.2-Sol (tu suscripción)';
+  cp.showModelChip(label, long, 'Directo: agent:codex|gpt-6.2-sol');
+  assert.equal(label.textContent, long, 'al elegir se ve la elección');
+  assert.match(button.title, /^Modelo: Codex · GPT-6\.2-Sol \(tu suscripción\)\nDirecto: agent:codex\|gpt-6\.2-sol/);
+  cp.modelChipFlashUntil = 0;
+  cp.showModelChip(label, long, 'Directo: agent:codex|gpt-6.2-sol');
+  assert.equal(label.textContent, 'Modelos', 'pasado el momento vuelve a Modelos');
+  assert.equal(label.title, `${long}\nDirecto: agent:codex|gpt-6.2-sol`);
+  console.log('PASS chip del modelo: Modelos, elección visible al cambiar y nombre completo en el tooltip');
+}

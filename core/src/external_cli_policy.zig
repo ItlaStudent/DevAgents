@@ -13,6 +13,7 @@ extern "kernel32" fn GetFileInformationByHandleEx(windows.HANDLE, c_int, *anyopa
 const CloseHandle = if (@import("builtin").os.tag == .windows) struct {
     extern "kernel32" fn CloseHandle(windows.HANDLE) callconv(.winapi) c_int;
 }.CloseHandle else @import("providers").posix_files.CloseHandle;
+extern fn da_workspace_acl_inspect(windows.HANDLE, ?[*]u8, u32) c_int;
 extern fn da_cli_acl_safe(windows.HANDLE) c_int;
 extern fn da_cli_acl_blocker(windows.HANDLE, ?[*]u8, u32) c_int;
 extern fn da_cli_owner_safe(windows.HANDLE) c_int;
@@ -94,6 +95,9 @@ fn codexHome(a: std.mem.Allocator, explicit: ?[]const u8, profile: ?[]const u8) 
 pub const ROUTING_ENV_VARS = [_][:0]const u8{
     "OPENAI_BASE_URL",         "ANTHROPIC_BASE_URL",     "ANTHROPIC_AUTH_TOKEN",
     "CLAUDE_CODE_USE_BEDROCK", "CLAUDE_CODE_USE_VERTEX",
+    // Pasarela de Gemini; sin ella un host con la variable +
+    // sesión OAuth redirige el tráfico a un gateway arbitrario.
+    "GOOGLE_GEMINI_BASE_URL",
 };
 
 /// 10-nov (USUARIO-NUEVO A1): el entorno del hijo de CUALQUIER CLI. Igual que
@@ -843,7 +847,16 @@ fn posixTrust(handle: std.posix.fd_t) !void {
 
 pub fn checkAcl(handle: std.posix.fd_t) !void {
     if (!is_windows) return posixTrust(handle);
-    switch (da_cli_acl_safe(handle)) {
+    try aclVerdict(da_cli_acl_safe(handle));
+}
+
+pub fn checkWorkspaceAcl(handle: std.posix.fd_t, blocker: ?[]u8) !void {
+    if (!is_windows) return posixTrust(handle);
+    try aclVerdict(da_workspace_acl_inspect(handle, if (blocker) |buf| buf.ptr else null, if (blocker) |buf| @intCast(buf.len) else 0));
+}
+
+fn aclVerdict(result: c_int) !void {
+    switch (result) {
         1 => {},
         0 => return error.CliWritableByOthers,
         2 => return error.CliUntrustedOwner,
@@ -1283,11 +1296,11 @@ test "RELOJ Codex profile integration accepts resolved local sandbox writers" {
     const a = std.testing.allocator;
     var identities: [8192]u8 = @splat(0);
     const resolved = da_codex_sandbox_sids(&identities, identities.len);
-    if (resolved == 0) {
-        std.debug.print("SKIP RELOJ Codex profile integration: local CodexSandboxUsers alias absent\n", .{});
-        return error.SkipZigTest;
-    }
-    // La nocturna alojada (21 y 22-nov) falló aquí sin decir con qué valor:
+    // Sin Codex instalado no existe el alias local CodexSandboxUsers: no hay
+    // integración que probar (la lógica la cubren las pruebas con SID
+    // sintéticos). Es una omisión con motivo; un SkipZigTest a secas lo cuenta
+    // el runner como infraestructura caída, y eso tenía la nocturna en rojo.
+    if (resolved == 0) return @import("platform.zig").skip("RELOJ Codex profile integration: no existe el alias local CodexSandboxUsers (Codex sin instalar); la cubren las pruebas con SID sinteticos");
     // -1 = la búsqueda del alias o de sus miembros falló (codex_sandbox_load).
     if (resolved != 1) std.debug.print("RELOJ Codex: da_codex_sandbox_sids={d} identidades='{s}'\n", .{ resolved, std.mem.sliceTo(&identities, 0) });
     try std.testing.expectEqual(@as(c_int, 1), resolved);
@@ -1698,13 +1711,33 @@ test "E5.B13 owner: current token SYSTEM Administrators TrustedInstaller accepte
         try std.testing.expectEqual(@as(c_int, 1), da_cli_owner_sddl(wide));
     }
 }
+// Read immediately on the same thread when a retained installation handle fails its ACL gate.
+threadlocal var acl_detail_buf: [8192]u8 = undefined;
+threadlocal var acl_detail_len: usize = 0;
+
+pub fn lastBinaryAclDetail() []const u8 {
+    return acl_detail_buf[0..acl_detail_len];
+}
+
+fn checkPathAcl(path: []const u8, handle: windows.HANDLE, check: AclFn) !void {
+    check(handle) catch |err| {
+        if (is_windows and check == checkBinaryAcl and err == error.CliWritableByOthers) {
+            var writer: [768]u8 = @splat(0);
+            _ = da_cli_acl_blocker(handle, &writer, writer.len);
+            const detail = std.fmt.bufPrint(&acl_detail_buf, "{s} (permiso de escritura: {s})", .{ path, std.mem.sliceTo(&writer, 0) }) catch "";
+            acl_detail_len = detail.len;
+        }
+        return err;
+    };
+}
+
 fn checkInstallation(a: std.mem.Allocator, root: *const confined.Root, trusted: []const u8, acl_fn: AclFn, owner_fn: AclFn) !void {
     if (!is_windows) return error.ExternalCliUnavailableOnLinux;
     for (root.handles.items) |h| {
         const dir = try finalName(a, h);
         defer a.free(dir);
         try owner_fn(h);
-        if (inside(trusted, dir)) try acl_fn(h);
+        if (inside(trusted, dir)) try checkPathAcl(dir, h, acl_fn);
     }
 }
 
@@ -1905,6 +1938,7 @@ fn verifyWithPolicy(a: std.mem.Allocator, path: []const u8, getenv: GetEnvFn, ac
 }
 
 fn verifyCodeWithPolicy(a: std.mem.Allocator, path: []const u8, getenv: GetEnvFn, acl_fn: AclFn, owner_fn: AclFn) !VerifiedBinary {
+    acl_detail_len = 0;
     if (!is_windows) return error.ExternalCliUnavailableOnLinux;
     const normalized = try a.dupe(u8, path);
     defer a.free(normalized);
@@ -1934,7 +1968,7 @@ fn verifyCodeWithPolicy(a: std.mem.Allocator, path: []const u8, getenv: GetEnvFn
     const canonical = try finalName(a, file);
     errdefer a.free(canonical);
     try checkCanonical(trusted, normalized, canonical);
-    try acl_fn(file);
+    try checkPathAcl(canonical, file, acl_fn);
     var signals = std.ArrayList(u8).empty;
     defer signals.deinit(a);
     var orphans = std.ArrayList(u8).empty;
@@ -2354,4 +2388,27 @@ test "E5.B13 billing: centralized variable names cover every CLI" {
     try std.testing.expect(rejectionReason(error.InvalidExternalAgentPath).len > 0);
     try std.testing.expect(rejectionReason(error.CliReparseOrAlias).len > 0);
     try std.testing.expect(rejectionReason(error.OutOfMemory).len > 0);
+}
+
+test "G4i governed workspace accepts verified owner rights but rejects foreign writers" {
+    if (!is_windows) return @import("platform.zig").skip("DACL de Windows");
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    for ([_]struct { name: []const u8, dacl: [:0]const u16, allowed: bool }{
+        .{ .name = "owner", .dacl = std.unicode.utf8ToUtf16LeStringLiteral("D:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;FA;;;OW)"), .allowed = true },
+        .{ .name = "foreign", .dacl = std.unicode.utf8ToUtf16LeStringLiteral("D:P(A;;FA;;;SY)(A;;FA;;;OW)(A;;FW;;;BU)"), .allowed = false },
+    }) |case| {
+        const p = try aclFixtureFile(a, std.testing.io, tmp.dir, case.name, case.dacl);
+        defer a.free(p);
+        const h = try openForAcl(a, p);
+        defer _ = CloseHandle(h);
+        var blocker: [768]u8 = @splat(0);
+        if (case.allowed) {
+            try checkWorkspaceAcl(h, &blocker);
+        } else {
+            try std.testing.expectError(error.CliWritableByOthers, checkWorkspaceAcl(h, &blocker));
+            try std.testing.expect(std.mem.startsWith(u8, std.mem.sliceTo(&blocker, 0), "S-1-5-32-545|"));
+        }
+    }
 }

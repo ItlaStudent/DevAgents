@@ -65,10 +65,12 @@ async function run() {
   const generic = ['MonacoEditor','DiffViewer','VerificationPanel','CatalogSessionsPanel','McpPanel','IssuesPanel','HelpPanel','OnboardingModal','ConversationControl','UiActionDispatcher','XtermTerminal'];
   const genericSource = `export function previewHtml(){throw Error('previewHtml fuera del escenario CAB031')};class Stub {constructor(){return new Proxy(this,{get:(o,k)=>k in o?o[k]:(()=>undefined)})}};`+generic.map(n=>`export {Stub as ${n}}`).join(';');
   stubbed.mission = `import { MissionControlPanel as Real } from ${JSON.stringify(path.join(__dirname,'../src/panes/mission_control.ts'))};
-    class Stub {isBusy(){return false}getActiveOrderId(){return window.fixtureOrderId}getActiveConversationId(){const s=(window.fixtureSessions||[]).find(x=>x.order_id===window.fixtureOrderId);return s?String(s.conversation_id||''):''}refreshStatus(){}setMode(){}async loadSession(id){window.fixtureOrderId=Number(id)}setSlashExtras(){} }
+    class Stub {isBusy(){return false}getActiveOrderId(){return window.fixtureOrderId}getActiveConversationId(){const s=(window.fixtureSessions||[]).find(x=>x.order_id===window.fixtureOrderId);return s?String(s.conversation_id||''):''}refreshStatus(){}setMode(){}async loadSession(id){window.fixtureOrderId=Number(id)}setSlashExtras(extras){window.slashExtras=extras} }
     class Instrumented extends Real { constructor(...args){super(...args);window.fixtureMission=this;} }
     export const MissionControlPanel = location.search.includes('vg2=1') ? Instrumented : Stub;`;
-  const irrelevant = /(?:monaco_editor|diff_viewer|verification_panel|catalog_sessions|mcp_panel|issues_panel|onboarding_help|conversation_control|ui_actions|xterm_terminal)$/;
+  // onboarding_help NO se dobla: la sección 13 ejercita /doctor sobre el
+  // HelpPanel real (G5-21); solo importa tokens y doctor_view.
+  const irrelevant = /(?:monaco_editor|diff_viewer|verification_panel|catalog_sessions|mcp_panel|issues_panel|conversation_control|ui_actions|xterm_terminal)$/;
   // El empaquetado también puede fallar: ya hay un navegador que cerrar.
   try {
   const compiled = await build({entryPoints:[path.join(__dirname,'../src/main.ts')],bundle:true,write:false,format:'iife',platform:'browser',plugins:[{name:'native-fixtures',setup(b){
@@ -136,11 +138,12 @@ async function run() {
         if(method==='orderPreflight')return window.fixturePreflight??{allowed:true,issues:[],message:'',subscription_notice:''};
         const values={listDir:{root:window.fixtureRoot,entries:[]},gitBranch:{isRepo:true,branch:'fixture'},gitStatus:{isRepo:true,files:[]},remoteStatus:{running:window.fixtureRemote,url:'',pid:0},
           listSessions:window.fixtureSessions||[],listProviders:[],listKeys:[],listArtifacts:[],pendingApprovals:window.fixtureApprovals,health:[],specialists:[],ledger:[],modelScores:[],evolution:{},
-          status:{version:'0.1.0-fixture',workspaceRoot:window.fixtureWorkspaceRoot ?? window.fixtureRoot,engineReady:true,pid:31,providerCount:0,keyCount:0,governanceMode:'hybrid'},catalogInfo:{model_count:0},getGovernance:{mode:'hybrid'},getBudget:{authorized:0},getUsageWeek:{},modelSelection:[{provider:'agent:fixture'}],
+          status:{version:'0.1.0-fixture',workspaceRoot:window.fixtureWorkspaceRoot ?? window.fixtureRoot,engineReady:true,pid:31,providerCount:0,keyCount:0,governanceMode:'hybrid'},catalogInfo:{model_count:0},getGovernance:{mode:'hybrid'},getBudget:{authorized:0,spent:0,remaining:0},getUsageWeek:{by_model:[],limited_keys:[],calls:0,total:0,prompt:0,completion:0},modelSelection:[{provider:'agent:fixture'}],
           listWebhooks:[],plugins:[],pluginsDir:{path:'C:/fixture/plugins'},skills:[],mounts:[],memoryContext:{},getPlanModel:{provider:'',model:''},getModelSelection:[],
           getCliQuotas:[{cli:'codex',format:'fixture',five_hour:{used_percent:window.fixtureQuota,reset_at:null},daily:{used_percent:null,reset_at:null},weekly:{used_percent:null,reset_at:null}}],
           getRoleModels:[],getSwarmEnabled:{enabled:true},getComposerReview:null,getExternalAgents:[],getSwarmModels:[],getExecModel:{provider:'',model:''},getAuditModel:{provider:'',model:''},
-          pickWorkspace:{cancelled:true}};
+          pickWorkspace:{cancelled:true},
+          doctor:{version:1,ready:true,checks:[{id:'datos',status:'ok',title:'Datos',detail:'carpeta de datos accesible',fix:''},{id:'git',status:'aviso',title:'Git',detail:'git no responde',fix:'instala git'}]}};
         if(!(method in values))throw Error('CoreApi fixture sin preparar: '+String(method));return values[method];
       }});
       window.settingsSubscriptions=0;const add=document.addEventListener.bind(document);document.addEventListener=(name,...args)=>{if(name==='devagents:settings-section')window.settingsSubscriptions++;return add(name,...args)};
@@ -531,6 +534,38 @@ async function run() {
       // La reevaluación encadena status → pickers → preflight: se sondea.
       for(let i=0;i<40 && await nAlertas()>0;i++)await pause();
       assert.equal(await nAlertas(),0,'corregida la causa la alerta desaparece sin tocar nada');
+    });
+    await section('13 comandos / que faltaban: cost, context, todos y doctor',async()=>{
+      await evaluate(`window.slashExtras=window.slashExtras||window.fixtureMission?.slashExtras||[]`);
+      const names=await evaluate(`window.slashExtras.map(c=>c.nombre)`);
+      for(const n of ['/cost','/context','/todos','/doctor'])assert(names.includes(n),'el compositor ofrece '+n);
+      // Sin medida de contexto todavía: lo dice en vez de no hacer nada.
+      await evaluate(`(()=>{const m=document.getElementById('composer-context');if(m)m.hidden=true;window.slashExtras.find(c=>c.nombre==='/context').run();return true})()`);
+      await pause();
+      assert(await evaluate(`document.body.innerText.includes('aún no tiene medida de contexto')`),'/context sin datos avisa');
+      // /todos despliega la ventana de tareas en segundo plano si está plegada.
+      const hasCard=await evaluate(`!!document.querySelector('[data-rc-section="tareas"]')`);
+      if(hasCard){
+        await evaluate(`(()=>{const c=document.querySelector('[data-rc-section="tareas"]');c.classList.add('is-folded');window.slashExtras.find(x=>x.nombre==='/todos').run();return true})()`);
+        assert.equal(await evaluate(`document.querySelector('[data-rc-section="tareas"]').classList.contains('is-folded')`),false,'/todos despliega las tareas');
+      }else{
+        await evaluate(`window.slashExtras.find(x=>x.nombre==='/todos').run()`);
+        await pause();
+        assert(await evaluate(`document.body.innerText.includes('ventanas laterales para ver las tareas')`),'/todos sin ventanas lo dice');
+      }
+      // /cost abre Configuración en Gobernanza (efecto exigido, no solo que no lance).
+      await evaluate(`window.slashExtras.find(c=>c.nombre==='/cost').run()`);
+      for(let i=0;i<40;i++){if(await evaluate(`window.router.getCurrent()==='settings'`))break;await pause()}
+      assert.equal(await evaluate(`window.router.getCurrent()`),'settings','/cost abre la vista Configuración');
+      for(let i=0;i<40 && !(await evaluate(`!!document.querySelector('#settings-tabs [data-section="governance"][aria-current="page"]')`));i++)await pause();
+      assert(await evaluate(`!!document.querySelector('#settings-tabs [data-section="governance"][aria-current="page"]')`),'/cost deja activa la sección Gobernanza');
+      // /doctor abre la ayuda y ejecuta core.doctor(): el informe debe pintarse.
+      await evaluate(`window.slashExtras.find(x=>x.nombre==='/doctor').run()`);
+      for(let i=0;i<40 && !(await evaluate(`!!document.querySelector('#help-doctor-summary')`));i++)await pause();
+      assert(await evaluate(`!!document.querySelector('#help-doctor-summary')`),'/doctor pinta el resumen del informe');
+      assert(await evaluate(`document.querySelector('#help-doctor-summary').textContent.includes('Listo')`),'/doctor resume el estado del equipo');
+      assert(await evaluate(`!!document.querySelector('#help-topics-list [data-doctor-id="datos"]')`),'/doctor lista las comprobaciones del motor');
+      assert(await evaluate(`window.fixtureCalls.some(c=>c.method==='doctor')`),'/doctor llamó a core.doctor');
     });
     assert.deepEqual(errors,[],'sin excepciones de Chromium');
     assert.equal(failures.length,0,failures.join('\n'));

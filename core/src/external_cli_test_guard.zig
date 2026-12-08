@@ -51,5 +51,9 @@ pub fn checkArgv(a: std.mem.Allocator, argv: []const []const u8) !void {
     }
     if (argv.len >= 2 and (std.ascii.eqlIgnoreCase(base, "node.exe") or std.mem.eql(u8, base, "node")) and !std.mem.startsWith(u8, argv[1], "-"))
         return check(a, argv[1]);
+    // git no es un agente externo: la huella del árbol (rev-parse, ls-files,
+    // diff) lo usa el propio producto para cualquier orden, también con el
+    // guardián activo en una cabina de pruebas.
+    if (std.ascii.eqlIgnoreCase(base, "git") or std.ascii.eqlIgnoreCase(base, "git.exe")) return;
     try check(a, argv[0]);
 }

@@ -34,6 +34,7 @@ const browser_service = @import("browser_service.zig");
 const providers = @import("providers");
 const project_rules = @import("project_rules.zig");
 const cli_accounts = @import("cli_accounts.zig");
+const GetTickCount64 = @import("platform.zig").ticks;
 const GetFileAttributesW = if (@import("builtin").os.tag == .windows) struct {
     extern "kernel32" fn GetFileAttributesW(name: [*:0]const u16) callconv(.winapi) u32;
 }.GetFileAttributesW else @import("providers").posix_files.GetFileAttributesW;
@@ -276,17 +277,9 @@ pub const DirectPlanner = struct {
         defer if (token) |t| t.release();
         if (token) |t| {
             llm.setCancelToken(t);
-            if (self.cancel_slot) |cs| {
-                cs.mutex.lock();
-                cs.slot.* = t;
-                cs.mutex.unlock();
-            }
+            if (self.cancel_slot) |cs| cs.set(t);
         }
-        defer if (token != null) if (self.cancel_slot) |cs| {
-            cs.mutex.lock();
-            cs.slot.* = null;
-            cs.mutex.unlock();
-        };
+        defer if (token != null) if (self.cancel_slot) |cs| cs.set(null);
 
         // Herramientas solo si algún candidato las admite (medición viva).
         // El primero apto es el que responde: con herramientas la sesión no
@@ -320,7 +313,7 @@ pub const DirectPlanner = struct {
         };
         if (any_tools and self.test_live == null and self.event_order_id > 0) {
             if (self.browser_registry) |registry| {
-                if (registry.acquire(allocator, .{ .order_id = self.event_order_id, .space_id = 0, .workspace_root = root })) |service| {
+                if (registry.acquire(.{ .order_id = self.event_order_id, .space_id = 0, .workspace_root = root })) |service| {
                     if (service.beginDispatch()) |_| {
                         service.attach_grace_ms = 8000;
                         browser = service;
@@ -586,6 +579,7 @@ pub const DirectPlanner = struct {
 
     fn runExternalWith(self: *DirectPlanner, allocator: std.mem.Allocator, user_prompt: []const u8, provider: []const u8, model: []const u8, rotation: *AccountRotation) error{OutOfMemory}!Outcome {
         const call_alloc = std.heap.c_allocator;
+        const t0 = GetTickCount64();
         const meta = external_agents.metaForProvider(provider) orelse
             return failText(allocator, "Directo: no reconozco el agente «{s}». Elige otro en «Modelo».", .{provider});
         // Un CLI ejecuta y escribe con sus propios permisos: como en el
@@ -600,16 +594,8 @@ pub const DirectPlanner = struct {
 
         const token = live_worker.CancellationToken.create(call_alloc) catch null;
         defer if (token) |t| t.release();
-        if (token) |t| if (self.cancel_slot) |cs| {
-            cs.mutex.lock();
-            cs.slot.* = t;
-            cs.mutex.unlock();
-        };
-        defer if (token != null) if (self.cancel_slot) |cs| {
-            cs.mutex.lock();
-            cs.slot.* = null;
-            cs.mutex.unlock();
-        };
+        if (token) |t| if (self.cancel_slot) |cs| cs.set(t);
+        defer if (token != null) if (self.cancel_slot) |cs| cs.set(null);
 
         var threaded = std.Io.Threaded.init(call_alloc, .{ .environ = @import("platform.zig").environ() });
         defer threaded.deinit();
@@ -692,6 +678,49 @@ pub const DirectPlanner = struct {
         };
         const run = self.external.run_fn orelse external_agents.defaultRun;
         var stream = ExternalStream{ .conn = ev, .order_id = order_id };
+        var browser: ?*browser_service.Service = null;
+        defer if (browser) |service| {
+            service.cancelOrder();
+            service.release();
+        };
+        var order_bridge: ?external_agents.OrderBridgeSession = null;
+        defer if (order_bridge) |*bridge| bridge.deinit();
+        if (order_id > 0) if (self.browser_registry) |registry| if (ev) |events| {
+            bridge_setup: {
+                const service = registry.acquire(.{ .order_id = order_id, .space_id = 0, .workspace_root = root }) catch break :bridge_setup;
+                service.beginDispatch() catch {
+                    service.release();
+                    break :bridge_setup;
+                };
+                browser = service;
+                service.attach_grace_ms = 8000;
+                order_bridge = external_agents.OrderBridgeSession.start(.{
+                    .allocator = call_alloc,
+                    .service = service,
+                    .events = events,
+                    .origin = self.origin,
+                    .permission_config = self.permission_config,
+                    .deny_shell = external_agents.denyShellFor(self.permission_config.mode),
+                    .is_cancelled_fn = if (token != null) externalCancelled else null,
+                    .cancelled_ctx = if (token) |t| @ptrCast(t) else null,
+                }, threaded.io()) catch break :bridge_setup;
+            }
+            if (order_bridge == null) ExternalStream.call(&stream, .warning, "order_bridge_blocked: no se pudo iniciar el puente MCP; la corrida sigue sin él");
+        };
+        const pre_ms = GetTickCount64() -| t0;
+        // G5-07: la gobernanza de aprobaciones del agente externo es la
+        // misma que en el despacho de órdenes (tarjeta de la cabina).
+        var perm_ctx = DirectoPermCtx{
+            .conn = ev,
+            .order_id = order_id,
+            .cli = meta.cli_id,
+            .sb = &sb,
+            .permission_config = self.permission_config,
+            .allocator = call_alloc,
+            .cancel_token = token,
+            .bridge_token = if (order_bridge) |*bridge| bridge.token[0..] else null,
+        };
+        defer perm_ctx.last_opt.deinit(call_alloc);
         // T7 (f): cuenta elegida para esta CLI (carpeta propia con
         // CODEX_HOME / CLAUDE_CONFIG_DIR) y rotación ante cuota agotada. Sin
         // cuenta elegida corre con el login del sistema, como siempre.
@@ -713,7 +742,14 @@ pub const DirectPlanner = struct {
             .deny_shell = external_agents.denyShellFor(self.permission_config.mode),
             .is_cancelled_fn = if (token != null) externalCancelled else null,
             .cancelled_ctx = if (token) |t| @ptrCast(t) else null,
+            .permission_fn = directoPermissionBridge,
+            .permission_ctx = &perm_ctx,
             .environ_map = if (child_env) |*env| env else null,
+            .order_bridge = if (order_bridge) |*bridge| bridge.config() else null,
+            // G5-01: el adaptador cierra el puente antes de restaurar el
+            // árbol y recoger los cambios del turno.
+            .bridge_close_ctx = &order_bridge,
+            .bridge_close_fn = external_agents.closeOrderBridgeSession,
         }, sb, self.external.catalog_conn, if (child_env) |*env| env else null, AccountRotation.notify, rotation) catch |e| {
             recordConnEvent(ev, order_id, allocator, "directo_finished_v1", .{ .ok = false, .provider = provider, .model = model, .agent = true, .@"error" = @errorName(e) });
             if (e == error.OutOfMemory) return error.OutOfMemory;
@@ -723,6 +759,7 @@ pub const DirectPlanner = struct {
             defer allocator.free(plain);
             return failText(allocator, "Directo: {s}", .{plain});
         };
+        const run_done_ms = GetTickCount64();
         defer outcome.deinit(call_alloc);
 
         // Lo que cambió en disco, medido por el adaptador (no lo que el agente dice).
@@ -731,7 +768,7 @@ pub const DirectPlanner = struct {
             defer allocator.free(abs);
             recordConnEvent(ev, order_id, allocator, "file_written", .{ .file_path = abs, .task_id = "directo", .artifact_name = std.fs.path.basename(abs) });
         }
-        recordConnEvent(ev, order_id, allocator, "directo_finished_v1", .{ .ok = outcome.success, .provider = provider, .model = model, .agent = true, .files = outcome.artifacts.len, .turns = outcome.turns, .duration_ms = outcome.duration_ms, .cli_version = outcome.agent_version });
+        recordConnEvent(ev, order_id, allocator, "directo_finished_v1", .{ .ok = outcome.success, .provider = provider, .model = model, .agent = true, .files = outcome.artifacts.len, .turns = outcome.turns, .duration_ms = outcome.duration_ms, .cli_version = outcome.agent_version, .stage_ms = outcome.stage_ms, .pre_ms = pre_ms, .post_ms = GetTickCount64() -| run_done_ms });
 
         const said = std.mem.trim(u8, outcome.declaration, " \t\r\n");
         if (outcome.success and said.len > 0) {
@@ -1046,6 +1083,10 @@ pub const SubscriptionPlanning = struct {
 
         var root_buf: [4096]u8 = undefined;
         const root = self.workspace_root orelse (workspace.selectedProjectRoot(&root_buf) orelse workspace.effectiveRoot(&root_buf));
+        workspace.prepareExternalRoot(a, root) catch |e| {
+            if (e == error.OutOfMemory) return error.OutOfMemory;
+            return .{ .failure = try std.fmt.allocPrint(a, "{s}: carpeta de trabajo {s} ({s}). Comprueba que el proyecto existe y que solo las cuentas de confianza pueden modificar devagents-workspace.", .{ who, root, @errorName(e) }), .who = who };
+        };
         // T12 A2: planificar es de solo lectura también comprobado por fuera
         // de la CLI: huella del árbol del proyecto antes y después.
         var before = ProjectTreePrint.takeWithCap(a, root, self.tree_cap) catch |e| {
@@ -1353,6 +1394,107 @@ fn tokenCancelled(ctx: ?*anyopaque) bool {
     return token.isCancelled();
 }
 
+/// G5-07 (A4): seam de aprobaciones del agente externo en Directo — la
+/// misma gobernanza que el despacho de órdenes (classifyPermission +
+/// tarjeta de la cabina + opción por petición). Antes las peticiones de
+/// app-server/ACP de Directo se denegaban sin tarjeta.
+const DirectoPermCtx = struct {
+    conn: ?db.Connection,
+    order_id: i64,
+    cli: []const u8,
+    /// Sandbox raíz del proyecto (no el del turno).
+    sb: *const sandbox.Sandbox,
+    permission_config: executor.PermissionConfig,
+    allocator: std.mem.Allocator,
+    cancel_token: ?*const live_worker.CancellationToken = null,
+    last_opt: std.ArrayList(u8) = .empty,
+    /// N2: Bearer del puente por orden; se enmascara antes de persistir la
+    /// tarjeta o emitir external_agent_permission.
+    bridge_token: ?[]const u8 = null,
+};
+
+const DirectoApprovalState = struct { resolved: bool, approved: bool };
+
+fn directoApprovalState(conn: db.Connection, approval_id: i64) DirectoApprovalState {
+    const stmt = conn.prepare("SELECT approved, resolved FROM approvals WHERE id = ?") catch return .{ .resolved = false, .approved = false };
+    defer conn.finalize(stmt);
+    db.bindInt(stmt, 1, approval_id) catch return .{ .resolved = false, .approved = false };
+    if (db.c.sqlite3_step(stmt) != db.c.SQLITE_ROW) return .{ .resolved = false, .approved = false };
+    return .{
+        .resolved = db.c.sqlite3_column_int(stmt, 1) != 0,
+        .approved = db.c.sqlite3_column_int(stmt, 0) != 0,
+    };
+}
+
+fn emitDirectoPermEvent(p: *DirectoPermCtx, status: []const u8, tool_call_json: []const u8) void {
+    recordConnEvent(p.conn, p.order_id, p.allocator, "external_agent_permission", .{
+        .task_id = "directo",
+        .cli = p.cli,
+        .status = status,
+        .tool_call = tool_call_json,
+    });
+}
+
+/// Tarjeta de la cabina para una acción del agente externo: persiste en
+/// `approvals` y espera la resolución (tope 10 min; la cancelación de la
+/// vuelta la corta antes). Sin conexión de eventos no hay tarjeta visible:
+/// deniega (fail-closed).
+fn directoWaitApproval(p: *DirectoPermCtx, tool_call_json: []const u8) bool {
+    const allocator = p.allocator;
+    const conn = p.conn orelse return false;
+    const desc = std.fmt.allocPrint(allocator, "agente externo {s} solicita permiso: {s}", .{ p.cli, tool_call_json }) catch return false;
+    defer allocator.free(desc);
+    const aid = @import("superagent.zig").persistApprovalRequest(conn, .{
+        .task_id = "directo",
+        .description = desc,
+        .command_prefix = external_agents.ACP_APPROVAL_PREFIX,
+    }, p.order_id, health.nowMillis(conn)) catch return false;
+    emitDirectoPermEvent(p, "waiting", tool_call_json);
+    defer emitDirectoPermEvent(p, "resolved", tool_call_json);
+    const deadline = GetTickCount64() +| 10 * 60 * 1000;
+    while (GetTickCount64() < deadline) {
+        if (p.cancel_token) |t| if (t.isCancelled()) return false;
+        const st = directoApprovalState(conn, aid);
+        if (st.resolved) return st.approved;
+        @import("platform.zig").sleep(250);
+    }
+    return false;
+}
+
+/// session/request_permission (ACP) y las aprobaciones sintetizadas del
+/// app-server de Codex → misma decisión que en Orquestado/Colmena:
+/// fs dentro del proyecto → allow; fuera → deny; comandos y ampliaciones
+/// de permisos → tarjeta según el modo de permisos de la cabina.
+fn directoPermissionBridge(raw: ?*anyopaque, _: []const u8, tool_call_json: []const u8, options_json: []const u8) anyerror!@import("acp_client.zig").PermissionOutcome {
+    const p: *DirectoPermCtx = @ptrCast(@alignCast(raw orelse return .cancelled));
+    const allocator = p.allocator;
+    // N2: la tarjeta y el evento nunca ven el Bearer del puente.
+    var safe_json: ?[]u8 = null;
+    defer if (safe_json) |s| allocator.free(s);
+    var tc: []const u8 = tool_call_json;
+    if (p.bridge_token) |tok| {
+        if (std.mem.indexOf(u8, tc, tok) != null) {
+            safe_json = try @import("debug_dump.zig").redactExact(allocator, tc, tok);
+            tc = safe_json.?;
+        }
+    }
+    const verdict = external_agents.classifyPermission(allocator, tc, p.sb.*, p.permission_config);
+    const allow = switch (verdict) {
+        .allow => true,
+        .deny => false,
+        .ask => directoWaitApproval(p, tc),
+    };
+    const opt = external_agents.pickOption(allocator, options_json, allow) orelse {
+        emitDirectoPermEvent(p, if (allow) "no_allow_option" else "rejected", tc);
+        return .cancelled;
+    };
+    defer allocator.free(opt);
+    p.last_opt.clearRetainingCapacity();
+    p.last_opt.appendSlice(allocator, opt) catch return error.OutOfMemory;
+    emitDirectoPermEvent(p, if (allow) "approved" else "denied", tc);
+    return .{ .selected = p.last_opt.items };
+}
+
 fn recordDirectEvent(llm: *const live_worker.LiveLlm, allocator: std.mem.Allocator, kind: []const u8, value: anytype) void {
     const payload = std.json.Stringify.valueAlloc(allocator, value, .{}) catch return;
     defer allocator.free(payload);
@@ -1551,6 +1693,32 @@ test "B1 tarea 4: Directo añade la línea de sistema bajo la respuesta" {
     try std.testing.expectEqualStrings("He creado el archivo saludo.py con el programa." ++ FACTS_MARK ++ UNWRITTEN_NOTE, plan2.understanding);
 }
 
+test "buildUserPrompt truncates turn text at a safe boundary, never inside a markdown link" {
+    const a = std.testing.allocator;
+    var buf = std.ArrayList(u8).empty;
+    defer buf.deinit(a);
+    try buf.appendNTimes(a, 'a', 5900);
+    try buf.appendSlice(a, "[ver](https://example.com/");
+    try buf.appendNTimes(a, 'd', 200);
+    try buf.append(a, ')');
+    try buf.appendNTimes(a, 'b', 500);
+    const long_agent = buf.items;
+    var ubuf = std.ArrayList(u8).empty;
+    defer ubuf.deinit(a);
+    try ubuf.appendNTimes(a, 'u', 5900);
+    try ubuf.appendSlice(a, "[u](https://x.co/");
+    try ubuf.appendNTimes(a, 'd', 200);
+    try ubuf.append(a, ')');
+    const long_user = ubuf.items;
+    const history = [_]planner.ConversationTurn{.{ .user = long_user, .agent = long_agent }};
+    const prompt = try buildUserPrompt(a, &history, null, "sigue");
+    defer a.free(prompt);
+    try std.testing.expect(std.mem.indexOf(u8, prompt, "https://example.com") == null);
+    try std.testing.expect(std.mem.indexOf(u8, prompt, "https://x.co") == null);
+    try std.testing.expect(std.mem.indexOf(u8, prompt, "[ver]") == null);
+    try std.testing.expect(std.mem.indexOf(u8, prompt, "[u]") == null);
+}
+
 /// Prompt del usuario: conversación previa, memoria del proyecto y el mensaje.
 pub fn buildUserPrompt(allocator: std.mem.Allocator, history: []const planner.ConversationTurn, memory_context: ?[]const u8, message: []const u8) ![]u8 {
     var out: std.ArrayList(u8) = .empty;
@@ -1560,12 +1728,12 @@ pub fn buildUserPrompt(allocator: std.mem.Allocator, history: []const planner.Co
         try out.appendSlice(allocator, "[CONVERSACIÓN PREVIA]\n");
         for (history[start..]) |turn| {
             try out.appendSlice(allocator, "Usuario: ");
-            try out.appendSlice(allocator, turn.user[0..@min(turn.user.len, MAX_TURN_BYTES)]);
+            try out.appendSlice(allocator, turn.user[0..planner.safeTruncateEnd(turn.user, MAX_TURN_BYTES)]);
             try out.appendSlice(allocator, "\nAsistente: ");
             // B1: la línea de hechos es del sistema; no vuelve al modelo (ni la
             // paga en tokens ni aprende a imitarla).
             const said = stripFacts(turn.agent);
-            try out.appendSlice(allocator, said[0..@min(said.len, MAX_TURN_BYTES)]);
+            try out.appendSlice(allocator, said[0..planner.safeTruncateEnd(said, MAX_TURN_BYTES)]);
             try out.appendSlice(allocator, "\n");
         }
         try out.appendSlice(allocator, "[FIN DE LA CONVERSACIÓN PREVIA]\n\n");
@@ -1857,6 +2025,63 @@ test "CK-PUB-011 Directo con agente externo: lo lanza en la carpeta del proyecto
     var plan2 = try dp.backend().plan(a, "haz la web", &.{}, null);
     defer plan2.deinit();
     try std.testing.expectEqualStrings("Listo: creé index.html." ++ FACTS_MARK ++ UNWRITTEN_NOTE, plan2.understanding);
+}
+
+test "SOL token: una orden Directo con doble de Codex usa el puente MCP real" {
+    if (@import("builtin").os.tag != .windows) return @import("platform.zig").skip("T9: CLI externa (Codex, OpenCode, Claude, Gemini) no disponible en Linux en esta version (ExternalCliUnavailableOnLinux en external_cli_policy)");
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(root);
+    try tmp.dir.writeFile(io, .{ .sub_path = "prueba.txt", .data = "fixture-SOL-token" });
+    var registry: browser_service.Registry = .{};
+    defer registry.deinit();
+    var events = try db.Connection.open(a, ":memory:");
+    defer events.close();
+    try events.exec("CREATE TABLE events (id INTEGER PRIMARY KEY, ts INTEGER, source TEXT, kind TEXT, payload_json TEXT, order_id INTEGER)");
+    const Codex = struct {
+        fn run(_: ?*anyopaque, alloc: std.mem.Allocator, _: std.Io, _: planner.PlannedTask, req: external_agents.RunRequest, _: sandbox.Sandbox) anyerror!external_agents.RunOutcome {
+            try std.testing.expectEqualStrings("codex", req.meta.cli_id);
+            const bridge = req.order_bridge orelse return error.MissingOrderBridge;
+            const config = try @import("headless_adapter.zig").defaultGetEnv(alloc, "BEATS_TEST_BIN_DIR") orelse return error.MissingTestBinDir;
+            defer alloc.free(config);
+            const exe = try std.fs.path.join(alloc, &.{ config, std.fs.path.basename(bridge.server_exe) });
+            defer alloc.free(exe);
+            var env = try req.environ_map.?.clone(alloc);
+            defer env.deinit();
+            try bridge.putToken(&env);
+            try env.put("DEVAGENTS_ORDER_BRIDGE_URL", bridge.url);
+            const mcp = @import("mcp_client.zig");
+            const transport = try mcp.StdioTransport.connectInCwdEnv(alloc, &.{exe}, req.worktree, 5000, null, &env);
+            defer transport.closeFn(transport.ptr);
+            var client = try mcp.McpClient.init(alloc, transport, 5000);
+            const reply = try client.callTool("read_file", "{\"path\":\"prueba.txt\"}");
+            defer reply.deinit(alloc);
+            try std.testing.expect(!reply.is_error);
+            try std.testing.expect(std.mem.indexOf(u8, reply.content, "fixture-SOL-token") != null);
+            return .{
+                .success = true,
+                .agent_version = try alloc.dupe(u8, "mock"),
+                .argv_censored = try alloc.dupe(u8, "codex app-server"),
+                .declaration = try alloc.dupe(u8, "Leído por el puente MCP"),
+                .detail = try alloc.dupe(u8, "fixture"),
+                .artifacts = &.{},
+            };
+        }
+    };
+    var dp = DirectPlanner.init(a, "");
+    defer dp.deinit();
+    dp.forced_provider = "agent:codex";
+    dp.forced_model = "default";
+    dp.workspace_root = root;
+    dp.event_order_id = 7;
+    dp.browser_registry = &registry;
+    dp.external = .{ .run_fn = Codex.run, .event_conn = events };
+    var plan = try dp.backend().plan(a, "Lee prueba.txt con el puente", &.{}, null);
+    defer plan.deinit();
+    try std.testing.expectEqualStrings("Leído por el puente MCP", plan.understanding);
 }
 
 test "B1e F0.6: directo_started_v1 guarda modo de permisos, versión y ruta de la CLI detectada" {
@@ -2218,4 +2443,93 @@ test "VG2 Directo: el cierre confirma escritura y vencimiento con modelo simulad
     try std.testing.expect(std.mem.indexOf(u8, plan.understanding, "Archivos cambiados: reloj_analogico.py") != null);
     try std.testing.expect(std.mem.indexOf(u8, plan.understanding, "1 detenidos por tiempo límite") != null);
     try std.testing.expect(std.mem.indexOf(u8, plan.understanding, "relanzar en segundo plano") != null);
+}
+
+test "N2 (G3): la tarjeta y el evento de aprobación de Directo no contienen el Bearer del puente" {
+    const a = std.testing.allocator;
+    var conn = try db.Connection.open(a, ":memory:");
+    defer conn.close();
+    try conn.exec("CREATE TABLE events (id INTEGER PRIMARY KEY, ts INTEGER, source TEXT, kind TEXT, payload_json TEXT, order_id INTEGER)");
+    try conn.exec("CREATE TABLE approvals (id INTEGER PRIMARY KEY, task_id TEXT, description TEXT, approved INTEGER, resolved INTEGER, created_at INTEGER, command_prefix TEXT, exe TEXT, args_json TEXT, order_id INTEGER)");
+    const token = "0123456789abcdef" ** 4;
+    var tok = try live_worker.CancellationToken.create(a);
+    defer tok.release();
+    tok.cancel();
+    var wt_sb = try sandbox.Sandbox.init(a, "C:\\wt");
+    defer wt_sb.deinit();
+    var p = DirectoPermCtx{
+        .conn = conn,
+        .order_id = 7,
+        .cli = "codex",
+        .sb = &wt_sb,
+        .permission_config = .{},
+        .allocator = a,
+        .cancel_token = tok,
+        .bridge_token = token,
+    };
+    defer p.last_opt.deinit(a);
+    const tc = try std.fmt.allocPrint(a, "{{\"kind\":\"execute\",\"title\":\"run\",\"rawInput\":{{\"command\":\"settings set Bearer {s}\"}}}}", .{token});
+    defer a.free(tc);
+    const out = try directoPermissionBridge(&p, "sess-n2", tc, "[{\"optionId\":\"no\",\"kind\":\"reject_once\"},{\"optionId\":\"si\",\"kind\":\"allow_once\"}]");
+    try std.testing.expect(out == .selected);
+
+    var saw_event = false;
+    const ev = try conn.prepare("SELECT payload_json FROM events WHERE kind = 'external_agent_permission'");
+    defer conn.finalize(ev);
+    while (db.c.sqlite3_step(ev) == db.c.SQLITE_ROW) {
+        const pptr = db.c.sqlite3_column_text(ev, 0);
+        const plen = db.c.sqlite3_column_bytes(ev, 0);
+        const payload = pptr[0..@intCast(plen)];
+        try std.testing.expect(std.mem.indexOf(u8, payload, token) == null);
+        try std.testing.expect(std.mem.indexOf(u8, payload, "[REDACTADO]") != null);
+        saw_event = true;
+    }
+    try std.testing.expect(saw_event);
+
+    var saw_card = false;
+    const ap = try conn.prepare("SELECT description FROM approvals");
+    defer conn.finalize(ap);
+    while (db.c.sqlite3_step(ap) == db.c.SQLITE_ROW) {
+        const pptr = db.c.sqlite3_column_text(ap, 0);
+        const plen = db.c.sqlite3_column_bytes(ap, 0);
+        const desc = pptr[0..@intCast(plen)];
+        try std.testing.expect(std.mem.indexOf(u8, desc, token) == null);
+        try std.testing.expect(std.mem.indexOf(u8, desc, "[REDACTADO]") != null);
+        saw_card = true;
+    }
+    try std.testing.expect(saw_card);
+}
+
+test "G4i subscription plans inside fresh workspace" {
+    if (@import("builtin").os.tag != .windows) return @import("platform.zig").skip("T9: CLI externa (Codex, OpenCode, Claude, Gemini) no disponible en Linux en esta version (ExternalCliUnavailableOnLinux en external_cli_policy)");
+    const a = std.testing.allocator;
+    var catalog = try db.Connection.open(a, ":memory:");
+    defer catalog.close();
+    try db.Migrator.init(a).migrate(catalog, &db.catalog_schema);
+    var runtime = try db.Connection.open(a, ":memory:");
+    defer runtime.close();
+    try db.Migrator.init(a).migrate(runtime, &db.runtime_schema);
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(std.testing.io, ".", a);
+    defer a.free(root);
+    const agents = "[{\"provider\":\"agent:claude-code\",\"cli\":\"claude-code\",\"session\":\"suscripcion\",\"exe\":\"C:/fixture/claude.exe\",\"version\":\"9.9.9\",\"models\":[{\"slug\":\"sonnet\"}]}]";
+    const fresh = try std.fs.path.join(a, &.{ root, workspace.WORKSPACE_ROOT });
+    defer a.free(fresh);
+    var agent = PlanAgent{ .reply = "{\"kind\":\"chat\",\"reply\":\"hola\"}" };
+    var sub = SubscriptionPlanning.init(a);
+    defer sub.deinit();
+    sub.external.catalog_json = agents;
+    sub.external.catalog_conn = catalog;
+    sub.external.event_conn = runtime;
+    sub.external.run_fn = PlanAgent.run;
+    sub.external.run_ctx = &agent;
+    sub.workspace_root = fresh;
+    const reply = try SubscriptionPlanning.planFn(&sub, a, "system", "hola");
+    defer if (reply.text) |t| a.free(t);
+    defer if (reply.failure) |t| a.free(t);
+    try std.testing.expectEqual(@as(usize, 1), agent.calls);
+    try std.testing.expect(reply.text != null);
+    var dir = try tmp.dir.openDir(std.testing.io, workspace.WORKSPACE_ROOT, .{});
+    dir.close(std.testing.io);
 }

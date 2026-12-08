@@ -422,6 +422,18 @@ bool DocumentManager::IsBroadStartupRoot(const std::wstring &path) {
   return false;
 }
 
+// Primer arranque sin last_workspace.txt y lanzado desde
+// la instalación o una raíz amplia. La carpeta de trabajo no puede ser la del
+// propio DevAgents (cwd del proceso): se usa una carpeta neutra documentada,
+// %USERPROFILE%\DevAgents-proyectos, que el usuario puede cambiar después con
+// «Cambiar la carpeta de trabajo». Vacío si no hay perfil resoluble.
+std::wstring DocumentManager::NeutralStartupWorkspace() {
+  const std::wstring profile = EnvironmentValue(L"USERPROFILE");
+  if (profile.empty())
+    return {};
+  return profile + L"\\DevAgents-proyectos";
+}
+
 bool DocumentManager::IsAuthorizedWorkspaceRoot(
     const std::wstring &root) const {
   std::lock_guard<std::recursive_mutex> guard(m_mutex);

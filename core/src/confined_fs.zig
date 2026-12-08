@@ -7,6 +7,104 @@ const posix = @import("confined_posix.zig");
 pub const Root = if (is_windows) WinRoot else posix.Root;
 pub const Mutation = if (is_windows) WinMutation else posix.Mutation;
 
+pub threadlocal var atomic_publish_hook: ?*const fn () error{WriteFailed}!void = null;
+
+fn leafName(relative: []const u8) []const u8 {
+    return if (std.mem.lastIndexOfAny(u8, relative, "/\\")) |i| relative[i + 1 ..] else relative;
+}
+
+const save_prefix = ".devagents-save-";
+const save_suffix = ".tmp";
+const save_random_bytes = 16;
+/// Glob de Git que casa exactamente los nombres que acepta isSaveTemporaryName.
+pub const save_temporary_glob = save_prefix ++ ("[0-9a-f]" ** (2 * save_random_bytes)) ++ save_suffix;
+
+pub fn isSaveTemporaryName(name: []const u8) bool {
+    const hex_end = save_prefix.len + 2 * save_random_bytes;
+    if (name.len != hex_end + save_suffix.len or !std.mem.startsWith(u8, name, save_prefix) or
+        !std.mem.endsWith(u8, name, save_suffix)) return false;
+    for (name[save_prefix.len..hex_end]) |ch| {
+        if (!std.ascii.isDigit(ch) and (ch < 'a' or ch > 'f')) return false;
+    }
+    return true;
+}
+
+pub const cleanup_max_depth = 16;
+pub const cleanup_max_ms = 2000;
+pub const CleanupBudget = struct {
+    remaining: usize = 4096,
+    started: std.Io.Timestamp,
+    depth_limited: bool = false,
+
+    pub fn check(self: *const CleanupBudget, io: std.Io) error{CleanupLimit}!void {
+        if (self.remaining == 0 or
+            self.started.durationTo(std.Io.Clock.awake.now(io)).toMilliseconds() >= cleanup_max_ms) return error.CleanupLimit;
+    }
+
+    pub fn descend(self: *CleanupBudget, depth: usize) bool {
+        if (depth < cleanup_max_depth) return true;
+        self.depth_limited = true;
+        return false;
+    }
+};
+
+pub fn cleanupSaveTemporaries(a: std.mem.Allocator, path: []const u8) void {
+    const io = std.Io.Threaded.global_single_threaded.io();
+    var budget: CleanupBudget = .{ .started = std.Io.Clock.awake.now(io) };
+    cleanupRoot(a, io, path, &budget) catch |err| switch (err) {
+        error.FileNotFound => {},
+        error.CleanupLimit => std.log.warn("limpieza de temporales detenida por límite de entradas o tiempo", .{}),
+        else => std.log.warn("no se pudieron revisar temporales: {s}", .{@errorName(err)}),
+    };
+    if (budget.depth_limited) std.log.warn("limpieza de temporales limitada a {d} niveles", .{cleanup_max_depth});
+}
+
+fn cleanupRoot(a: std.mem.Allocator, io: std.Io, path: []const u8, budget: *CleanupBudget) !void {
+    if (is_windows) {
+        var root = try Root.init(a, path);
+        defer root.deinit();
+        try cleanupWindowsDirectory(a, io, root.dir().handle, budget, 0);
+    } else {
+        try posix.cleanupSaveTemporaries(a, io, path, budget);
+    }
+}
+
+fn cleanupWindowsDirectory(a: std.mem.Allocator, io: std.Io, dir: windows.HANDLE, budget: *CleanupBudget, depth: usize) anyerror!void {
+    var entries = (std.Io.Dir{ .handle = dir }).iterate();
+    while (true) {
+        try budget.check(io);
+        const entry = try entries.next(io) orelse break;
+        try budget.check(io);
+        budget.remaining -= 1;
+        if (std.ascii.eqlIgnoreCase(entry.name, ".git")) continue;
+        const directory = entry.kind == .directory;
+        if (!directory and (entry.kind != .file or !isSaveTemporaryName(entry.name))) continue;
+        if (directory and !budget.descend(depth)) continue;
+        validateRelative(entry.name) catch continue;
+        const access = READ_ATTRIBUTES | if (directory) TRAVERSE | LIST_DIRECTORY else DELETE_ACCESS;
+        const child = openChildSharing(a, dir, entry.name, access, 1, directory, if (directory) 1 else 0) catch continue;
+        defer _ = CloseHandle(child);
+        _ = attributes(child) catch continue;
+        if (directory) {
+            cleanupWindowsDirectory(a, io, child, budget, depth + 1) catch |err| {
+                if (err == error.CleanupLimit) return err;
+                std.log.warn("no se pudieron revisar temporales de una carpeta: {s}", .{@errorName(err)});
+            };
+        } else {
+            rejectHardLinks(child) catch continue;
+            discardTemporary(child);
+        }
+    }
+}
+
+pub fn siblingTemporary(a: std.mem.Allocator, relative: []const u8) ![]u8 {
+    const leaf_offset = if (std.mem.lastIndexOfAny(u8, relative, "/\\")) |i| i + 1 else 0;
+    var random: [save_random_bytes]u8 = undefined;
+    if (@import("platform.zig").random(null, &random, random.len, 0) != 0) return error.OpenFailed;
+    const hex = std.fmt.bytesToHex(random, .lower);
+    return std.fmt.allocPrint(a, "{s}" ++ save_prefix ++ "{s}" ++ save_suffix, .{ relative[0..leaf_offset], &hex });
+}
+
 // The name is never trusted as proof about the object read. Open each existing
 // component without following reparse points, keep ancestor handles without
 // FILE_SHARE_DELETE, and check the final name and attributes on that handle.
@@ -32,13 +130,17 @@ fn openNoFollowAccess(a: std.mem.Allocator, path: []const u8, access: u32, windo
     return openNoFollowSharing(a, path, access, 3, windows_error);
 }
 
-fn openNoFollowSharing(a: std.mem.Allocator, path: []const u8, access: u32, share: u32, windows_error: ?*u32) !windows.HANDLE {
+fn extendedPath(a: std.mem.Allocator, path: []const u8) ![:0]u16 {
     const extended = if (std.mem.startsWith(u8, path, "\\\\"))
         try std.fmt.allocPrint(a, "\\\\?\\UNC\\{s}", .{path[2..]})
     else
         try std.fmt.allocPrint(a, "\\\\?\\{s}", .{path});
     defer a.free(extended);
-    const wide = try std.unicode.utf8ToUtf16LeAllocZ(a, extended);
+    return std.unicode.utf8ToUtf16LeAllocZ(a, extended);
+}
+
+fn openNoFollowSharing(a: std.mem.Allocator, path: []const u8, access: u32, share: u32, windows_error: ?*u32) !windows.HANDLE {
+    const wide = try extendedPath(a, path);
     defer a.free(wide);
     // READ|WRITE sharing permits normal editing; omitting DELETE prevents
     // replacement/rename of every retained component (CreateFileW contract).
@@ -232,6 +334,8 @@ const WinRoot = struct {
         try validateRelative(relative);
         var result: Mutation = .{ .root = self };
         errdefer result.deinit();
+        var temporary_created = false;
+        errdefer if (temporary_created) discardTemporary(result.handle());
         var parts = std.mem.splitAny(u8, relative, "/\\");
         var parent = self.dir().handle;
         var expected = try self.allocator.dupe(u8, self.canonical);
@@ -249,13 +353,19 @@ const WinRoot = struct {
             else if (mode == .delete_file)
                 DELETE_ACCESS | READ_ATTRIBUTES
             else if (mode == .exclusive_temporary)
-                0x40000000 | DELETE_ACCESS | READ_ATTRIBUTES
+                0x40000000 | 0x40000 | DELETE_ACCESS | READ_ATTRIBUTES
+            else if (mode == .edit or mode == .replace)
+                0x80000000 | READ_ATTRIBUTES
             else if (mode == .existing) 0xc0000000 | READ_ATTRIBUTES else 0x40000000 | READ_ATTRIBUTES;
             // One component relative to a pinned parent: no pathname prefix
             // can be re-resolved through an attacker-controlled junction.
             if (@import("builtin").is_test) if (mutation_open_hook) |hook| try hook(self, relative, part);
-            const h = try openChild(self.allocator, parent, part, access, disposition, directory);
+            const h = if (last and (mode == .edit or mode == .replace))
+                try openChildSharing(self.allocator, parent, part, access, disposition, directory, 7)
+            else
+                try openChild(self.allocator, parent, part, access, disposition, directory);
             errdefer _ = CloseHandle(h);
+            errdefer if (last and mode == .exclusive_temporary) discardTemporary(h);
             const next = try std.fmt.allocPrint(self.allocator, "{s}" ++ std.fs.path.sep_str ++ "{s}", .{ expected, part });
             self.allocator.free(expected);
             expected = next;
@@ -263,6 +373,7 @@ const WinRoot = struct {
             if (directory != (attrs & DIRECTORY != 0)) return error.SandboxDenied;
             if (!directory) try rejectHardLinks(h);
             try result.handles.append(self.allocator, h);
+            temporary_created = last and mode == .exclusive_temporary;
             parent = h;
         }
         result.object = try identity(result.handle());
@@ -271,9 +382,33 @@ const WinRoot = struct {
     }
 
     pub fn writeFile(self: *const Root, relative: []const u8, data: []const u8) !void {
-        var file = try self.openMutation(relative, .open_or_create);
-        defer file.deinit();
-        try file.writeAll(data);
+        try self.replaceFile(relative, data, null);
+    }
+
+    fn openReplacement(self: *const Root, relative: []const u8) !?Mutation {
+        var file = self.openMutation(relative, .replace) catch |err| switch (err) {
+            error.FileNotFound => return null,
+            error.SharingViolation => return error.FileInUse,
+            else => return err,
+        };
+        errdefer file.deinit();
+        file.version = try captureVersion(file.handle(), try fileStamp(file.handle()));
+        return file;
+    }
+
+    pub fn replaceFile(self: *const Root, relative: []const u8, data: []const u8, existing: ?*Mutation) !void {
+        try validateRelative(relative);
+        var opened = if (existing == null) try self.openReplacement(relative) else null;
+        defer if (opened) |*file| file.deinit();
+        const target = existing orelse if (opened) |*file| file else null;
+        const sibling = try siblingTemporary(self.allocator, relative);
+        defer self.allocator.free(sibling);
+        var temporary = try self.openMutation(sibling, .exclusive_temporary);
+        defer temporary.deinit();
+        errdefer discardTemporary(temporary.handle());
+        if (target) |file| try copyAccessControl(file.handle(), temporary.handle());
+        try temporary.writeAll(data);
+        try temporary.publish(relative, target);
     }
 
     pub fn createDirPath(self: *const Root, relative: []const u8) !void {
@@ -292,10 +427,15 @@ const WinRoot = struct {
         const input = try source.open(from);
         defer _ = CloseHandle(input.handle);
         if (try attributes(input.handle) & DIRECTORY != 0) return error.SandboxDenied;
-        var output = try self.openMutation(to, .open_or_create);
+        try validateRelative(to);
+        var target = try self.openReplacement(to);
+        defer if (target) |*file| file.deinit();
+        const sibling = try siblingTemporary(self.allocator, to);
+        defer self.allocator.free(sibling);
+        var output = try self.openMutation(sibling, .exclusive_temporary);
         defer output.deinit();
-        try output.validate();
-        if (SetEndOfFile(output.handle()) == 0) return error.WriteFailed;
+        errdefer discardTemporary(output.handle());
+        if (target) |*file| try copyAccessControl(file.handle(), output.handle());
         var buffer: [65536]u8 = undefined;
         while (true) {
             var count: u32 = 0;
@@ -308,7 +448,7 @@ const WinRoot = struct {
                 offset += written;
             }
         }
-        if (SetEndOfFile(output.handle()) == 0) return error.WriteFailed;
+        try output.publish(to, if (target) |*file| file else null);
     }
 
     pub fn readFileAlloc(self: *const Root, a: std.mem.Allocator, relative: []const u8, max: usize) ![]u8 {
@@ -363,7 +503,7 @@ const WinRoot = struct {
     }
 };
 
-pub const MutationMode = enum { existing, open_or_create, exclusive, exclusive_temporary, directory, delete_file, delete_directory };
+pub const MutationMode = enum { existing, edit, replace, open_or_create, exclusive, exclusive_temporary, directory, delete_file, delete_directory };
 
 // Only tests can install this seam. It runs after lexical validation and
 // immediately before opening a component, so races need no timing guesses.
@@ -389,6 +529,10 @@ fn validateRelative(relative: []const u8) !void {
 }
 
 fn openChild(a: std.mem.Allocator, parent: windows.HANDLE, name: []const u8, access: u32, disposition: u32, directory: ?bool) !windows.HANDLE {
+    return openChildSharing(a, parent, name, access, disposition, directory, 1);
+}
+
+fn openChildSharing(a: std.mem.Allocator, parent: windows.HANDLE, name: []const u8, access: u32, disposition: u32, directory: ?bool, share: u32) !windows.HANDLE {
     const wide = try std.unicode.utf8ToUtf16LeAllocZ(a, name);
     defer a.free(wide);
     if (wide.len > 255) return error.NameTooLong;
@@ -398,7 +542,7 @@ fn openChild(a: std.mem.Allocator, parent: windows.HANDLE, name: []const u8, acc
     var handle: windows.HANDLE = undefined;
     // OPEN_IF never truncates: attributes, canonical name and link count are
     // checked on the returned handle BEFORE the first write/set-end-of-file.
-    const status = windows.ntdll.NtCreateFile(&handle, @bitCast(access | 0x100000), &object, &status_block, null, @bitCast(@as(u32, 0x80)), .{ .READ = true }, @enumFromInt(disposition), @bitCast(@as(u32, 0x00200000 | 0x20) | @as(u32, if (directory) |is_dir| (if (is_dir) 1 else 0x40) else 0)), null, 0);
+    const status = windows.ntdll.NtCreateFile(&handle, @bitCast(access | 0x100000), &object, &status_block, null, @bitCast(@as(u32, 0x80)), @bitCast(share), @enumFromInt(disposition), @bitCast(@as(u32, 0x00200000 | 0x20) | @as(u32, if (directory) |is_dir| (if (is_dir) 1 else 0x40) else 0)), null, 0);
     return switch (status) {
         .SUCCESS => handle,
         .OBJECT_NAME_NOT_FOUND, .OBJECT_PATH_NOT_FOUND => error.FileNotFound,
@@ -413,17 +557,120 @@ fn openChild(a: std.mem.Allocator, parent: windows.HANDLE, name: []const u8, acc
 
 extern "kernel32" fn SetFilePointerEx(windows.HANDLE, i64, ?*i64, u32) callconv(.winapi) c_int;
 extern "kernel32" fn SetEndOfFile(windows.HANDLE) callconv(.winapi) c_int;
+extern "kernel32" fn FlushFileBuffers(windows.HANDLE) callconv(.winapi) c_int;
 extern "kernel32" fn WriteFile(windows.HANDLE, [*]const u8, u32, *u32, ?*anyopaque) callconv(.winapi) c_int;
 extern "kernel32" fn ReadFile(windows.HANDLE, [*]u8, u32, *u32, ?*anyopaque) callconv(.winapi) c_int;
 extern "kernel32" fn GetFileSizeEx(windows.HANDLE, *i64) callconv(.winapi) c_int;
 extern "kernel32" fn SetFileInformationByHandle(windows.HANDLE, c_int, *anyopaque, u32) callconv(.winapi) c_int;
+extern "ntdll" fn NtSetInformationFile(windows.HANDLE, *windows.IO_STATUS_BLOCK, *const anyopaque, u32, c_int) callconv(.winapi) windows.NTSTATUS;
+extern "kernel32" fn BackupRead(windows.HANDLE, [*]u8, u32, *u32, c_int, c_int, *?*anyopaque) callconv(.winapi) c_int;
+extern "kernel32" fn BackupSeek(windows.HANDLE, u32, u32, *u32, *u32, *?*anyopaque) callconv(.winapi) c_int;
+extern "kernel32" fn BackupWrite(windows.HANDLE, [*]const u8, u32, *u32, c_int, c_int, *?*anyopaque) callconv(.winapi) c_int;
+extern "advapi32" fn GetSecurityInfo(windows.HANDLE, u32, u32, ?*?*anyopaque, ?*?*anyopaque, *?*anyopaque, ?*?*anyopaque, *?*anyopaque) callconv(.winapi) u32;
+extern "advapi32" fn SetSecurityInfo(windows.HANDLE, u32, u32, ?*anyopaque, ?*anyopaque, ?*anyopaque, ?*anyopaque) callconv(.winapi) u32;
+extern "advapi32" fn GetSecurityDescriptorControl(*anyopaque, *u16, *u32) callconv(.winapi) c_int;
+
+pub const SaveHash = std.crypto.hash.Blake3;
+pub const SaveDigest = [SaveHash.digest_length]u8;
+const FileStamp = struct { id: Identity, size: u64, mtime: i64 };
+const FileVersion = struct { stamp: FileStamp, digest: SaveDigest };
+const BasicInfo = extern struct { created: i64, accessed: i64, written: i64, changed: i64, attributes: u32 };
+
+fn basicInfo(handle: windows.HANDLE) !BasicInfo {
+    var info: BasicInfo = undefined;
+    if (GetFileInformationByHandleEx(handle, 0, &info, @sizeOf(BasicInfo)) == 0) return error.OpenFailed;
+    return info;
+}
+
+fn fileStamp(handle: windows.HANDLE) !FileStamp {
+    var size: i64 = 0;
+    if (GetFileSizeEx(handle, &size) == 0 or size < 0) return error.OpenFailed;
+    return .{ .id = try identity(handle), .size = @intCast(size), .mtime = (try basicInfo(handle)).written };
+}
+
+fn captureVersion(handle: windows.HANDLE, before: FileStamp) !FileVersion {
+    if (SetFilePointerEx(handle, 0, null, 0) == 0) return error.ReadFailed;
+    var hash = SaveHash.init(.{});
+    var buffer: [16 * 1024]u8 = undefined;
+    var remaining = before.size;
+    while (remaining != 0) {
+        var count: u32 = 0;
+        if (ReadFile(handle, &buffer, @intCast(@min(remaining, buffer.len)), &count, null) == 0) return error.ReadFailed;
+        if (count == 0) return error.FileChanged;
+        hash.update(buffer[0..count]);
+        remaining -= count;
+    }
+    if (!std.meta.eql(before, try fileStamp(handle))) return error.FileChanged;
+    var digest: SaveDigest = undefined;
+    hash.final(&digest);
+    return .{ .stamp = before, .digest = digest };
+}
+
+fn copyAccessControl(from: windows.HANDLE, to: windows.HANDLE) !void {
+    const file_object = 1;
+    const dacl_information = 4;
+    var dacl: ?*anyopaque = null;
+    var descriptor: ?*anyopaque = null;
+    if (GetSecurityInfo(from, file_object, dacl_information, null, null, &dacl, null, &descriptor) != 0) return error.MetadataCopyFailed;
+    defer _ = @import("dpapi.zig").LocalFree(descriptor);
+    var control: u16 = 0;
+    var revision: u32 = 0;
+    if (GetSecurityDescriptorControl(descriptor orelse return error.MetadataCopyFailed, &control, &revision) == 0) return error.MetadataCopyFailed;
+    const inheritance: u32 = if (control & 0x1000 != 0) 0x80000000 else 0x20000000;
+    if (SetSecurityInfo(to, file_object, dacl_information | inheritance, null, null, dacl, null) != 0) return error.MetadataCopyFailed;
+}
+
+fn copyBackupStreams(from: windows.HANDLE, to: windows.HANDLE) !void {
+    var read_context: ?*anyopaque = null;
+    var write_context: ?*anyopaque = null;
+    var bytes: u32 = 0;
+    var header: [20]u8 = undefined; // Serialized WIN32_STREAM_ID without cStreamName.
+    defer _ = BackupRead(from, &header, 0, &bytes, 1, 0, &read_context);
+    defer _ = BackupWrite(to, &header, 0, &bytes, 1, 0, &write_context);
+    var buffer: [16 * 1024]u8 = undefined;
+    while (true) {
+        if (BackupRead(from, &header, header.len, &bytes, 0, 0, &read_context) == 0) return error.MetadataCopyFailed;
+        if (bytes == 0) break;
+        if (bytes != header.len) return error.MetadataCopyFailed;
+        const stream = std.mem.readInt(u32, header[0..4], .little);
+        const size = std.mem.readInt(u64, header[8..16], .little);
+        const name_size = std.mem.readInt(u32, header[16..20], .little);
+        if (stream == 1) { // BACKUP_DATA, the unnamed stream being replaced.
+            if (name_size != 0) return error.MetadataCopyFailed;
+            if (size == 0) continue;
+            var low: u32 = 0;
+            var high: u32 = 0;
+            if (BackupSeek(from, @truncate(size), @truncate(size >> 32), &low, &high, &read_context) == 0 or
+                (@as(u64, high) << 32 | low) != size) return error.MetadataCopyFailed;
+            continue;
+        }
+        // Restore ordinary named streams and extended attributes. Files using
+        // other backup record types must keep the original if we cannot copy them.
+        if (stream != 2 and stream != 4) return error.MetadataCopyFailed;
+        if (BackupWrite(to, &header, header.len, &bytes, 0, 0, &write_context) == 0 or bytes != header.len) return error.MetadataCopyFailed;
+        var remaining = std.math.add(u64, size, name_size) catch return error.MetadataCopyFailed;
+        while (remaining != 0) {
+            const chunk: u32 = @intCast(@min(remaining, buffer.len));
+            if (BackupRead(from, &buffer, chunk, &bytes, 0, 0, &read_context) == 0 or bytes != chunk) return error.MetadataCopyFailed;
+            if (BackupWrite(to, &buffer, chunk, &bytes, 0, 0, &write_context) == 0 or bytes != chunk) return error.MetadataCopyFailed;
+            remaining -= chunk;
+        }
+    }
+}
+
+fn discardTemporary(handle: windows.HANDLE) void {
+    var delete_file: u32 = 1;
+    if (SetFileInformationByHandle(handle, 4, &delete_file, @sizeOf(u32)) == 0)
+        std.log.warn("no se pudo borrar el temporal confinado: win32={d}", .{GetLastError()});
+}
 
 /// Owns the final object AND all its parents until the mutation has finished.
-/// Root must outlive this value. No operation below reopens a pathname.
+/// Root must outlive this value.
 const WinMutation = struct {
     root: *const Root,
     handles: std.ArrayList(windows.HANDLE) = .empty,
     object: Identity = undefined,
+    version: ?FileVersion = null,
 
     pub fn handle(self: *const Mutation) windows.HANDLE {
         return self.handles.items[self.handles.items.len - 1];
@@ -438,6 +685,10 @@ const WinMutation = struct {
         self.handles.deinit(self.root.allocator);
     }
 
+    fn closeLeaf(self: *Mutation) void {
+        _ = CloseHandle(self.handles.pop().?);
+    }
+
     fn validate(self: *const Mutation) !void {
         for (self.root.handles.items) |h| _ = try attributes(h);
         for (self.handles.items) |h| _ = try attributes(h);
@@ -446,9 +697,16 @@ const WinMutation = struct {
         if (now.volume != self.object.volume or !std.mem.eql(u8, &now.file, &self.object.file)) return error.RootChanged;
     }
 
-    pub fn readAlloc(self: *const Mutation, a: std.mem.Allocator, max: usize) ![]u8 {
+    pub fn readAlloc(self: *Mutation, a: std.mem.Allocator, max: usize) ![]u8 {
         try self.validate();
-        return readHandleAlloc(self.handle(), a, max);
+        const before = try fileStamp(self.handle());
+        const data = try readHandleAlloc(self.handle(), a, max);
+        errdefer a.free(data);
+        if (before.size != data.len or !std.meta.eql(before, try fileStamp(self.handle()))) return error.FileChanged;
+        var digest: SaveDigest = undefined;
+        SaveHash.hash(data, &digest, .{});
+        self.version = .{ .stamp = before, .digest = digest };
+        return data;
     }
 
     pub fn writeAll(self: *const Mutation, data: []const u8) !void {
@@ -462,6 +720,65 @@ const WinMutation = struct {
             offset += count;
         }
         if (SetEndOfFile(self.handle()) == 0) return error.WriteFailed;
+    }
+
+    fn publish(self: *Mutation, relative: []const u8, target: ?*Mutation) !void {
+        try self.validate();
+        if (target) |file| {
+            // ReplaceFileW tries to reopen the parent for write and fails (1175)
+            // with our no-share-write directory handles. Copy by handle instead.
+            const old = try basicInfo(file.handle());
+            const ordinary_attributes = 0x31a7;
+            if (old.attributes & ~@as(u32, ordinary_attributes) != 0) return error.MetadataCopyFailed;
+            if (old.attributes & 1 != 0) return error.AccessDenied;
+            try copyBackupStreams(file.handle(), self.handle());
+            var info: BasicInfo = .{ .created = old.created, .accessed = old.accessed, .written = 0, .changed = 0, .attributes = old.attributes };
+            if (SetFileInformationByHandle(self.handle(), 0, &info, @sizeOf(BasicInfo)) == 0) return error.MetadataCopyFailed;
+        }
+        if (FlushFileBuffers(self.handle()) == 0) return error.WriteFailed;
+
+        const leaf = leafName(relative);
+        const RenameInfo = extern struct {
+            flags: u32 = 0,
+            root_directory: ?windows.HANDLE = null,
+            name_len: u32 = 0,
+            name: [256]u16 = undefined,
+        };
+        var info: RenameInfo = .{};
+        const len = try std.unicode.utf8ToUtf16Le(&info.name, leaf);
+        if (len >= info.name.len) return error.NameTooLong;
+        info.name[len] = 0;
+        info.name_len = @intCast(len * @sizeOf(u16));
+        const bytes = @offsetOf(RenameInfo, "name") + info.name_len + @sizeOf(u16);
+        if (@import("builtin").is_test) if (atomic_publish_hook) |hook| try hook();
+        if (target) |file| {
+            const a = self.root.allocator;
+            const parent = if (self.handles.items.len == 1) self.root.dir().handle else self.handles.items[self.handles.items.len - 2];
+            const current = openChildSharing(a, parent, leaf, 0x80000000 | DELETE_ACCESS | READ_ATTRIBUTES, 1, false, 7) catch |err| switch (err) {
+                error.FileNotFound => return error.FileChanged,
+                error.SharingViolation => return error.FileInUse,
+                else => return err,
+            };
+            defer _ = CloseHandle(current);
+            _ = try attributes(current);
+            try rejectHardLinks(current);
+            const expected = file.version orelse return error.FileChanged;
+            const stamp = try fileStamp(current);
+            if (!std.meta.eql(expected.stamp.id, stamp.id) or expected.stamp.size != stamp.size) return error.FileChanged;
+            const now = try captureVersion(current, stamp);
+            if (!std.mem.eql(u8, &expected.digest, &now.digest)) return error.FileChanged;
+            if ((try basicInfo(current)).attributes & 1 != 0) return error.AccessDenied;
+            file.closeLeaf();
+            info.flags = 1 | 2; // FILE_RENAME_REPLACE_IF_EXISTS | FILE_RENAME_POSIX_SEMANTICS
+        }
+        var status_block: windows.IO_STATUS_BLOCK = undefined;
+        const status = NtSetInformationFile(self.handle(), &status_block, &info, @intCast(bytes), 65); // FileRenameInformationEx
+        if (status != .SUCCESS) {
+            if (status == .OBJECT_NAME_COLLISION) return error.FileChanged;
+            if (status == .SHARING_VIOLATION) return error.FileInUse;
+            std.log.warn("no se pudo reemplazar el archivo confinado: {s}", .{@tagName(status)});
+            return error.WriteFailed;
+        }
     }
 
     pub fn remove(self: *const Mutation) !void {
@@ -988,4 +1305,335 @@ test "E5.20 E-127 ronda2: atributos del handle y raiz junction con ancestro alia
     // ocultase un reparse cuando ambos toplevels coinciden.
     try std.testing.expectError(error.SandboxDenied, validateOpened(a, regular_handle, parent, link));
     try std.testing.expectError(error.SandboxDenied, validateRootOpened(a, regular_handle, link));
+}
+
+test "G4f project writes replace the entry and discard a failed staged write" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "target.txt", .data = "original content" });
+    const path = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(path);
+    var root = try Root.initMutation(a, path);
+    defer root.deinit();
+    const old_identity = blk: {
+        const old = try root.open("target.txt");
+        defer old.close(io);
+        break :blk try identity(old.handle);
+    };
+    try root.writeFile("target.txt", "replacement");
+    const new = try root.open("target.txt");
+    const new_identity = blk: {
+        defer new.close(io);
+        break :blk try identity(new.handle);
+    };
+    try std.testing.expect(!std.mem.eql(u8, &old_identity.file, &new_identity.file));
+
+    const Injection = struct {
+        fn fail() error{WriteFailed}!void {
+            return error.WriteFailed;
+        }
+    };
+    atomic_publish_hook = Injection.fail;
+    defer atomic_publish_hook = null;
+    try std.testing.expectError(error.WriteFailed, root.writeFile("target.txt", "partial"));
+    try std.testing.expectError(error.WriteFailed, root.writeFile("new.txt", "partial"));
+    const content = try root.readFileAlloc(a, "target.txt", 128);
+    defer a.free(content);
+    try std.testing.expectEqualStrings("replacement", content);
+    var entries = tmp.dir.iterate();
+    try std.testing.expectEqualStrings("target.txt", (try entries.next(io)).?.name);
+    try std.testing.expect((try entries.next(io)) == null);
+}
+
+test "G4g preserves a save made after the edit was read" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "target.txt", .data = "old\r\nline\n" });
+    const path = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(path);
+    var root = try Root.initMutation(a, path);
+    defer root.deinit();
+    var edit = try root.openMutation("target.txt", .edit);
+    defer edit.deinit();
+    const original = try edit.readAlloc(a, 128);
+    defer a.free(original);
+    try std.testing.expectEqualStrings("old\r\nline\n", original);
+
+    const Editor = struct {
+        threadlocal var dir: std.Io.Dir = undefined;
+        fn save() error{WriteFailed}!void {
+            dir.writeFile(std.testing.io, .{ .sub_path = "target.txt", .data = "editor saved\n" }) catch return error.WriteFailed;
+        }
+    };
+    Editor.dir = tmp.dir;
+    atomic_publish_hook = Editor.save;
+    defer atomic_publish_hook = null;
+    try std.testing.expectError(error.FileChanged, root.replaceFile("target.txt", "new\r\nline\n", &edit));
+    const saved = try root.readFileAlloc(a, "target.txt", 128);
+    defer a.free(saved);
+    try std.testing.expectEqualStrings("editor saved\n", saved);
+    var entries = tmp.dir.iterate();
+    try std.testing.expectEqualStrings("target.txt", (try entries.next(io)).?.name);
+    try std.testing.expect((try entries.next(io)) == null);
+}
+
+test "G4g handles destination sharing while publishing a staged write" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "target.txt", .data = "original" });
+    const path = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(path);
+    var root = try Root.initMutation(a, path);
+    defer root.deinit();
+    const expected = if (is_windows) blk: {
+        const target = try std.fs.path.join(a, &.{ path, "target.txt" });
+        defer a.free(target);
+        const locked = try openNoFollowAccess(a, target, 0x80000000, null);
+        defer _ = CloseHandle(locked);
+        try std.testing.expectError(error.FileInUse, root.writeFile("target.txt", "replacement"));
+        break :blk "original";
+    } else blk: {
+        const reader = try root.open("target.txt");
+        defer reader.close(io);
+        try root.writeFile("target.txt", "replacement");
+        break :blk "replacement";
+    };
+    const saved = try root.readFileAlloc(a, "target.txt", 128);
+    defer a.free(saved);
+    try std.testing.expectEqualStrings(expected, saved);
+    var entries = tmp.dir.iterate();
+    try std.testing.expectEqualStrings("target.txt", (try entries.next(io)).?.name);
+    try std.testing.expect((try entries.next(io)) == null);
+}
+
+test "G4h digest detects a same-size save with the original mtime" {
+    try testSaveDigest("other", false);
+}
+
+test "G4h digest permits a timestamp-only update" {
+    try testSaveDigest(null, true);
+}
+
+fn testSaveDigest(concurrent_bytes: ?[]const u8, change_mtime: bool) !void {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    const Editor = struct {
+        threadlocal var dir: std.Io.Dir = undefined;
+        threadlocal var bytes: ?[]const u8 = null;
+        threadlocal var timestamp: std.Io.Timestamp = undefined;
+
+        fn setTimestamp() !void {
+            const file = try dir.openFile(std.testing.io, "target.txt", .{ .mode = .read_write });
+            defer file.close(std.testing.io);
+            try file.setTimestamps(std.testing.io, .{ .modify_timestamp = .{ .new = timestamp } });
+            const current = try file.stat(std.testing.io);
+            try std.testing.expectEqual(timestamp.nanoseconds, current.mtime.nanoseconds);
+            try std.testing.expectEqual(@as(u64, 5), current.size);
+        }
+
+        fn save() error{WriteFailed}!void {
+            if (bytes) |data| dir.writeFile(std.testing.io, .{ .sub_path = "target.txt", .data = data }) catch return error.WriteFailed;
+            setTimestamp() catch return error.WriteFailed;
+        }
+    };
+    Editor.dir = tmp.dir;
+    Editor.bytes = concurrent_bytes;
+    Editor.timestamp = .fromNanoseconds(1_700_000_000 * std.time.ns_per_s);
+    try tmp.dir.writeFile(io, .{ .sub_path = "target.txt", .data = "first" });
+    try Editor.setTimestamp();
+    const path = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(path);
+    var root = try Root.initMutation(a, path);
+    defer root.deinit();
+    var edit = try root.openMutation("target.txt", .edit);
+    defer edit.deinit();
+    const original = try edit.readAlloc(a, 128);
+    defer a.free(original);
+    try std.testing.expectEqualStrings("first", original);
+    if (change_mtime) Editor.timestamp.nanoseconds += 2 * std.time.ns_per_s;
+    atomic_publish_hook = Editor.save;
+    defer atomic_publish_hook = null;
+    if (concurrent_bytes != null) {
+        try std.testing.expectError(error.FileChanged, root.replaceFile("target.txt", "final", &edit));
+    } else {
+        try root.replaceFile("target.txt", "final", &edit);
+    }
+    const saved = try root.readFileAlloc(a, "target.txt", 128);
+    defer a.free(saved);
+    try std.testing.expectEqualStrings(concurrent_bytes orelse "final", saved);
+    var entries = tmp.dir.iterate();
+    try std.testing.expectEqualStrings("target.txt", (try entries.next(io)).?.name);
+    try std.testing.expect((try entries.next(io)) == null);
+}
+
+test "G4h rejects editing a read-only file without leaving a temporary" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "target.txt", .data = "original" });
+    const path = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(path);
+    var root = try Root.initMutation(a, path);
+    defer root.deinit();
+    {
+        var original = try root.openMutation("target.txt", .existing);
+        defer original.deinit();
+        if (is_windows) {
+            var info: BasicInfo = .{ .created = 0, .accessed = 0, .written = 0, .changed = 0, .attributes = 1 };
+            try std.testing.expect(SetFileInformationByHandle(original.handle(), 0, &info, @sizeOf(BasicInfo)) != 0);
+        } else {
+            try std.testing.expectEqual(@as(c_int, 0), std.c.fchmod(original.handle(), 0o444));
+        }
+    }
+    var edit = try root.openMutation("target.txt", .edit);
+    defer edit.deinit();
+    const original = try edit.readAlloc(a, 128);
+    defer a.free(original);
+    try std.testing.expectError(error.AccessDenied, root.replaceFile("target.txt", "replacement", &edit));
+    const saved = try root.readFileAlloc(a, "target.txt", 128);
+    defer a.free(saved);
+    try std.testing.expectEqualStrings("original", saved);
+    var entries = tmp.dir.iterate();
+    try std.testing.expectEqualStrings("target.txt", (try entries.next(io)).?.name);
+    try std.testing.expect((try entries.next(io)) == null);
+}
+
+test "G4g replacement preserves file metadata" {
+    if (is_windows) try testWindowsMetadata() else try posix.testMetadata();
+}
+
+fn testWindowsMetadata() !void {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "target.txt", .data = "original" });
+    const path = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(path);
+    const target = try std.fs.path.join(a, &.{ path, "target.txt" });
+    defer a.free(target);
+    const stream_path = try std.fmt.allocPrint(a, "{s}:note", .{target});
+    defer a.free(stream_path);
+    const wide = try extendedPath(a, stream_path);
+    defer a.free(wide);
+    {
+        const stream = CreateFileW(wide, 0x40000000, 0, null, 1, 0, null);
+        try std.testing.expect(stream != windows.INVALID_HANDLE_VALUE);
+        defer _ = CloseHandle(stream);
+        var count: u32 = 0;
+        try std.testing.expect(WriteFile(stream, "stream", 6, &count, null) != 0);
+        try std.testing.expectEqual(@as(u32, 6), count);
+    }
+    const Security = struct {
+        fn getDacl(h: windows.HANDLE, dacl: *?*anyopaque) !*anyopaque {
+            var descriptor: ?*anyopaque = null;
+            try std.testing.expectEqual(@as(u32, 0), GetSecurityInfo(h, 1, 4, null, null, dacl, null, &descriptor));
+            return descriptor orelse error.TestUnexpectedResult;
+        }
+    };
+    const created = blk: {
+        const old = try openNoFollowAccess(a, target, 0xc0040000, null);
+        defer _ = CloseHandle(old);
+        var dacl: ?*anyopaque = null;
+        const descriptor = try Security.getDacl(old, &dacl);
+        defer _ = @import("dpapi.zig").LocalFree(descriptor);
+        try std.testing.expectEqual(@as(u32, 0), SetSecurityInfo(old, 1, 0x80000004, null, null, dacl, null));
+        var info: BasicInfo = .{ .created = 0, .accessed = 0, .written = 0, .changed = 0, .attributes = 2 };
+        try std.testing.expect(SetFileInformationByHandle(old, 0, &info, @sizeOf(BasicInfo)) != 0);
+        break :blk (try basicInfo(old)).created;
+    };
+    var root = try Root.initMutation(a, path);
+    defer root.deinit();
+    try root.writeFile("target.txt", "replacement\r\n");
+    const saved = try root.readFileAlloc(a, "target.txt", 128);
+    defer a.free(saved);
+    try std.testing.expectEqualStrings("replacement\r\n", saved);
+    const new = try openNoFollow(a, target);
+    defer _ = CloseHandle(new);
+    const info = try basicInfo(new);
+    try std.testing.expect(info.attributes & 2 != 0);
+    try std.testing.expectEqual(created, info.created);
+    var dacl: ?*anyopaque = null;
+    const descriptor = try Security.getDacl(new, &dacl);
+    defer _ = @import("dpapi.zig").LocalFree(descriptor);
+    var control: u16 = 0;
+    var revision: u32 = 0;
+    try std.testing.expect(GetSecurityDescriptorControl(descriptor, &control, &revision) != 0);
+    try std.testing.expect(control & 0x1000 != 0);
+    const stream = try openNoFollow(a, stream_path);
+    defer _ = CloseHandle(stream);
+    const data = try readHandleAlloc(stream, a, 128);
+    defer a.free(data);
+    try std.testing.expectEqualStrings("stream", data);
+}
+
+test "G4g cleanup removes nested orphan temps but keeps a live save" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    try tmp.dir.createDir(io, "nested", .default_dir);
+    const orphan = try siblingTemporary(a, "nested/target.txt");
+    defer a.free(orphan);
+    const active = try siblingTemporary(a, "nested/target.txt");
+    defer a.free(active);
+    try tmp.dir.writeFile(io, .{ .sub_path = orphan, .data = "orphan" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "nested/keep.tmp", .data = "ordinary" });
+    const path = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(path);
+    var root = try Root.initMutation(a, path);
+    defer root.deinit();
+    var live = try root.openMutation(active, .exclusive_temporary);
+    defer live.deinit();
+    try live.writeAll("live");
+    cleanupSaveTemporaries(a, path);
+    try std.testing.expectError(error.FileNotFound, tmp.dir.access(io, orphan, .{}));
+    try tmp.dir.access(io, active, .{});
+    try tmp.dir.access(io, "nested/keep.tmp", .{});
+}
+
+test "G4h cleanup preserves lookalikes outside the generator format" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    const names = .{
+        ".devagents-save-notas.tmp",
+        ".devagents-save-0123456789abcdef0123456789abcdef0.tmp",
+        ".devagents-save-0123456789abcdef0123456789abcde.tmp",
+        ".devagents-save-0123456789Abcdef0123456789abcdef.tmp",
+        ".devagents-save-0123456789gbcdef0123456789abcdef.tmp",
+    };
+    inline for (names) |name| try tmp.dir.writeFile(io, .{ .sub_path = name, .data = "usuario" });
+    const path = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(path);
+    cleanupSaveTemporaries(a, path);
+    inline for (names) |name| try tmp.dir.access(io, name, .{});
+}
+
+test "G4h cleanup stops before deleting when the deadline or entry budget is exhausted" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    const orphan = try siblingTemporary(a, "target.txt");
+    defer a.free(orphan);
+    try tmp.dir.writeFile(io, .{ .sub_path = orphan, .data = "orphan" });
+    const path = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(path);
+    const now = std.Io.Clock.awake.now(io);
+    var elapsed: CleanupBudget = .{ .started = .fromNanoseconds(now.nanoseconds - cleanup_max_ms * std.time.ns_per_ms) };
+    try std.testing.expectError(error.CleanupLimit, cleanupRoot(a, io, path, &elapsed));
+    var exhausted: CleanupBudget = .{ .started = now, .remaining = 0 };
+    try std.testing.expectError(error.CleanupLimit, cleanupRoot(a, io, path, &exhausted));
+    try tmp.dir.access(io, orphan, .{});
 }

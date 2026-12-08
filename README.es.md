@@ -1,20 +1,31 @@
 # DevAgents
 
-[English](README.md)
+![DevAgents](docs/img/devagents-portada.png)
 
-**DevAgents es un entorno de desarrollo con agentes (ADE), libre y gratuito, en beta.** La cabina gráfica es para Windows 10/11 de 64 bits; el motor, la CLI y el servidor MCP también funcionan en Linux. Puedes trabajar con un modelo en Directo o repartir una orden entre varios modelos en Orquestado y Colmena. Las capacidades y sus límites se detallan abajo.
+**Trabaja con un agente o coordina un equipo con resultados que puedes revisar.**
 
-> **Corte documental: 23-nov-2026.** El código es público bajo Apache-2.0; todavía no hay binarios ni instalador publicados: hoy se compila desde el código fuente. Hay un paquete instalable construido y probado en el equipo de desarrollo; falta el recorrido en una máquina limpia. [Informe del paquete](docs/evidencia/FASE0-20261110/T4-informe-20261113.txt).
+[![Licencia Apache-2.0](https://img.shields.io/badge/licencia-Apache--2.0-blue)](LICENSE)
+![Windows 10/11](https://img.shields.io/badge/escritorio-Windows%2010%2F11-blue)
+![Versión 0.1.0 beta](https://img.shields.io/badge/versi%C3%B3n-0.1.0%20beta-amber)
 
-![DevAgents — entorno de desarrollo con agentes, local y verificable](docs/img/devagents-portada.png)
+**Español** · [English](README.md)
 
-![Maqueta de la cabina de DevAgents](docs/img/devagents-maqueta.png)
+DevAgents es un entorno de desarrollo con agentes libre y gratuito para Windows 10/11 de 64 bits, con motor, CLI y servidor MCP que también funcionan en Linux.
 
-![Esquema de orquestación: un agente central reparte el trabajo entre modelos y agentes](docs/img/devagents-esquema.png)
+> **Corte documental: 30-nov-2026.** Se compila desde el código fuente. El paquete de desarrollo se probó en el equipo de desarrollo y queda pendiente la instalación en una máquina limpia. [Informe del paquete](docs/evidencia/FASE0-20261110/T4-informe-20261113.txt)
 
-[Captura de la cabina](docs/img/devagents-cabina.png), tomada el 10-nov-2026 en el equipo de desarrollo.
+![Cabina de DevAgents con un proyecto, una conversación en Directo y controles de contexto](docs/img/readme-cabina-es.png)
 
-La interfaz gráfica está traducida al inglés y al español (se elige en Ajustes); la ayuda de la CLI responde en inglés con `DEVAGENTS_LANG=en`, aunque el resto de la salida de la CLI sigue en español.
+Capturas de la cabina de depuración en Windows del 30-nov-2026 con un proyecto de muestra. La conversación y el turno de Codex usan dobles locales. La lección muestra una lección guiada de Student generada sobre el proyecto de muestra.
+
+| | |
+| --- | --- |
+| **Directo con Codex**<br>Consulta la actividad del agente externo mientras corre el turno.<br>[![Actividad en vivo de Codex en Directo](docs/img/readme-directo-es.png)](docs/img/readme-directo-es.png) | **Ruta de Student**<br>Sigue el mapa de lecciones, prácticas y puntos de control.<br>[![Ruta de aprendizaje de Student](docs/img/readme-student-ruta-es.png)](docs/img/readme-student-ruta-es.png) |
+| **Lección de Student**<br>Estudia un tema paso a paso con fragmentos del proyecto.<br>[![Lección de Student con un fragmento de la fuente](docs/img/readme-student-leccion-es.png)](docs/img/readme-student-leccion-es.png) | **Gobernanza y presupuesto**<br>Elige cómo se asignan los modelos y fija un cupo de llamadas de pago.<br>[![Configuración de gobernanza y presupuesto](docs/img/readme-gobernanza-es.png)](docs/img/readme-gobernanza-es.png) |
+
+**También:** [Guía de usuario](docs/USER-GUIDE.md) · [Historial de cambios](https://github.com/ItlaStudent/DevAgents/commits/main/)
+
+La cabina, incluido Student, está disponible en español e inglés. La ayuda de la CLI está disponible en inglés con `DEVAGENTS_LANG=en`. Los límites de idioma de la CLI y MCP figuran abajo.
 
 ## Qué puedes hacer hoy
 
@@ -24,15 +35,16 @@ La interfaz gráfica está traducida al inglés y al español (se elige en Ajust
 - **Mejor de N**: comparar soluciones de varios proveedores en espacios separados.
 - **Modo DevAgents**: el agente principal delega partes independientes a subagentes.
 - **API y modelos locales**: registrar proveedores por API y conectar Ollama.
-- **CLI externas**: usar Claude Code, Codex, Gemini CLI u OpenCode con su configuración y acceso a modelos.
+- **Agentes externos**: usa Codex, Claude Code, OpenCode o Gemini CLI en Directo con actividad en vivo y un aviso tras 15 segundos sin eventos. Codex puede pedir aprobación durante el turno mediante `codex app-server`.
 - **Cuentas y reglas del proyecto**: cuentas aisladas de Codex y Claude Code, rotación por cuota y reglas editables por proyecto.
 - **MCP y CLI nativos**: `devagents-mcp.exe` por stdio y `devagents.exe` como CLI, con archivos, terminal, Git, planes y espacios.
-- **Navegador del agente**: herramientas para inspeccionar e interactuar con páginas y con un servidor de la aplicación.
+- **Navegador del agente**: inspecciona páginas, interactúa con ellas y gestiona vistas previas de aplicaciones. Los agentes externos pueden usar el navegador integrado mediante un puente MCP gobernado por orden, con aprobación de sitios en la cabina.
 - **Grafo de la orden**: ver tareas, auditorías, grupos paralelos, memoria y replanificación.
 - **Paquete y diagnóstico**: paquete instalable en el equipo de desarrollo y comando `doctor` para revisar el entorno.
 - **Actualizador**: avisar de versiones y aplicar al cerrar, con consentimiento y sin órdenes en curso.
 - **Entrega a una forja**: preparar rama, commit y pull request tras aprobación.
-- **Modo Student** (se activa en Configuración › Modo Student): estudiar una carpeta o un proyecto con ruta por temas, lecciones por pasos con citas a tus archivos, práctica, laboratorio, apuntes con repaso espaciado y un tutor. El examen de nivel es opcional. Los estudios se guardan en `.student/` de su carpeta. Ver la [guía de usuario](docs/USER-GUIDE.md#student-mode).
+- **Modo Student** (Configuración › Modo Student): estudia una carpeta o proyecto con una ruta por temas en su propia pestaña, examen de nivel opcional y lecciones a pantalla completa con fragmentos en **En tus fuentes**. Incluye práctica, laboratorio, apuntes con repaso espaciado y tutor. Los estudios se guardan en `.student/` de su carpeta. [Guía de usuario](docs/USER-GUIDE.md#student-mode)
+- **Detener y comandos de barra**: Detener cortó un turno activo en menos de dos segundos en la prueba E2E de la cabina. Usa `/cost`, `/context`, `/todos` y `/doctor` para consultar gasto, contexto, tareas y diagnóstico.
 
 El detalle pieza por pieza, con su estado y su evidencia, está en la [tabla de capacidades](#evidencia-y-estado-de-cada-pieza) y en la [guía de usuario](docs/USER-GUIDE.md).
 
@@ -94,7 +106,9 @@ No se encontró envío de sesiones a un servidor propio de DevAgents en el códi
 
 ## Pruebas y CI
 
-Hay integración continua en GitHub Actions (`.github/workflows/ci.yml`, acciones fijadas por SHA de commit): en cada push y PR corre formato, secretos, compilación, tipos, interfaz, puente y pruebas rápidas; la suite completa corre cada noche. **La ejecución nocturna está en rojo desde el 21-nov-2026** (21 y 22-nov) por un fallo de una prueba de integración del perfil de Codex que solo se da en el entorno del ejecutor alojado (`external_cli_policy.test.RELOJ Codex profile integration accepts resolved local sandbox writers`; el 22-nov, 1 de 2547 pruebas; el resto pasa). No se ha excluido la prueba: desde esta versión imprime los identificadores del sandbox antes de fallar, para localizar la causa en el ejecutor alojado. La última suite completa en el equipo de desarrollo, del **23-nov-2026** y sobre el código de esta versión, terminó con **151/151 pasos, 2565/2573 pruebas aprobadas y 8 omitidas**. [Resumen de la suite](docs/evidencia/FASE1-20261121/OP-suite-20261123.txt); el historial de ejecuciones está en [GitHub Actions](https://github.com/ItlaStudent/DevAgents/actions).
+GitHub Actions ejecuta comprobaciones de formato, secretos, compilación, tipos, interfaz, puente y pruebas rápidas en cada push y pull request. La suite completa corre cada noche. **La nocturna de GitHub está en rojo desde el 21-nov-2026**. Al ejecutor Windows sin Codex le faltaba el grupo de sandbox que exigía una prueba de perfil. Este código registra el motivo de omisión en ese caso y conserva el detalle del fallo en los registros. La corrección se probó en local. Queda pendiente confirmarla en una ejecución nocturna alojada. [GitHub Actions](https://github.com/ItlaStudent/DevAgents/actions)
+
+Ejecuta `zig build test` para la suite estándar o `zig build test-e2e-cabina` para el paso que además recorre 13 flujos de punta a punta de la cabina en Windows. Este último maneja la cabina WebView2 de depuración con datos desechables y dobles locales, y cubre arranque, chat, Detener, aprobaciones, Student, configuración y varias ventanas.
 
 ## Limitaciones conocidas
 
@@ -103,10 +117,11 @@ Todo lo que sigue está sin resolver hoy; ninguna de estas líneas es una funci�
 - No hay binarios ni instalador publicados, ni certificado de editor: la compilación es desde el código fuente y toda actualización exige aceptar «sin firma verificable».
 - La cabina gráfica es solo Windows; en Linux no hay interfaz.
 - Una orden con un modelo real en Linux no está probada en vivo; Debian 12 no está medido.
-- Mejor de N, la entrega a forjas reales, el login y la rotación reales de cuentas, las herramientas nuevas del navegador dentro de WebView2 y una actualización completa desde una versión publicada están sin probar en vivo.
+- Mejor de N, la entrega a forjas reales, el login y la rotación reales de cuentas, las herramientas del navegador dentro de WebView2 con un modelo real y una actualización completa desde una versión publicada están sin probar en vivo.
 - Colmena con un fallo de auditoría deliberado y corrección, el gobierno sin falsas alarmas y la conexión MCP desde una IDE externa real están pendientes de recorrido.
 - La i18n del runtime de la CLI y de las descripciones MCP está incompleta (la ayuda de la CLI sí responde en inglés con `DEVAGENTS_LANG=en`).
-- La suite nocturna de CI está en rojo por el fallo descrito arriba.
+- Un turno de CLI externa añade unos 4–6 segundos de sobrecoste medido en un proyecto de prueba de unos 5.000 archivos.
+- Queda por verificar de punta a punta un recorrido con modelo local real, incluida la navegación, la interacción y la entrega de la captura al modelo.
 - Los pendientes de verificación y los límites de cada pieza están en la [tabla de capacidades](#evidencia-y-estado-de-cada-pieza); los detalles de esta revisión documental, en el [informe T10](docs/evidencia/FASE0-20261110/T10-sol-informe.txt).
 
 ## Evidencia y estado de cada pieza
@@ -120,11 +135,11 @@ Todo lo que sigue está sin resolver hoy; ninguna de estas líneas es una funci�
 | **Colmena** | Elegir varios modelos y sus papeles para construir y auditar. | Recorrido en vivo el 20-nov-2026: orden real con 4 modelos gratuitos de 2 fabricantes, entrega verificada en disco y puerta semántica superada. Falta un recorrido con fallo de auditoría y corrección. [Validación integral](docs/evidencia/FASE1-20261120/VALIDACION-INTEGRAL-20261120.txt). |
 | **Mejor de N** | Comparar soluciones de varios proveedores en espacios separados. | Construido; sin probar en vivo. [Revisión de código](docs/evidencia/FASE0-20261110/T10-sol-informe.txt). |
 | **Modo DevAgents** | El agente principal delega partes independientes a subagentes. | Evidencia de dos subtareas integradas; la delegación propia tiene un nivel. [Contraste A16–A17](docs/evidencia/FASE0-20261110/R3-anuncio-contra-codigo-20261112.txt). |
-| **API y modelos locales** | Registrar proveedores por API y conectar Ollama. | API usadas en órdenes reales; Ollama probado en vivo el 17-nov-2026. [Contraste A7 y A12](docs/evidencia/FASE0-20261110/R3-anuncio-contra-codigo-20261112.txt). |
-| **CLI externas** | Usar Claude Code, Codex, Gemini CLI u OpenCode con su configuración. | Matriz real: 9 combinaciones de permisos con Claude Code, Codex y OpenCode; Gemini CLI sin orden real comprobada. [Salida de la matriz](docs/evidencia/FASE0-20261110/T2-matriz/matriz-1.log). |
+| **API y modelos locales** | Registrar proveedores por API y conectar Ollama. | API usadas en órdenes reales; Conexión con Ollama probada en vivo el 17-nov-2026. Falta un recorrido completo con herramientas y un modelo local real. [Contraste A7 y A12](docs/evidencia/FASE0-20261110/R3-anuncio-contra-codigo-20261112.txt). |
+| **CLI externas** | Usar Codex, Claude Code, OpenCode o Gemini CLI en Directo con actividad en vivo. Codex puede pedir aprobación durante el turno. | Matriz real: 9 combinaciones de permisos con Claude Code, Codex y OpenCode; Gemini CLI sin orden real comprobada. [Salida de la matriz](docs/evidencia/FASE0-20261110/T2-matriz/matriz-1.log). |
 | **Cuentas y reglas del proyecto** | Cuentas aisladas, rotación por cuota y reglas por proyecto. | Construidas y probadas con dobles; login y rotación reales sin probar en vivo. [Informe T7](docs/evidencia/FASE0-20261110/T7-informe-20261113.txt). |
 | **MCP y CLI nativos** | `devagents-mcp.exe` por stdio; `devagents.exe` alias de `devagents-core.exe`. MCP expone 117 herramientas; la CLI tiene ayuda en inglés con `DEVAGENTS_LANG=en`. | Protocolo y herramientas comprobados por pruebas y cliente stdio; sin probar en vivo desde una IDE externa real. [Superficie y límites](docs/MCP-SURFACE-MAP.md), [prueba stdio](docs/evidencia/FASE0-20261110/QA-B-mcp-real.txt). |
-| **Navegador del agente** | 15 herramientas para inspeccionar e interactuar con páginas. | Pruebas del host y de Chromium; falta el recorrido con orden real dentro de WebView2. [Informe T6](docs/evidencia/FASE0-20261110/T6-informe-20261113.txt). |
+| **Navegador del agente** | 15 herramientas para inspeccionar e interactuar con páginas. | Pruebas del host y Chromium, y recorrido del puente MCP en la cabina con un doble de Codex. Falta el recorrido con un modelo real. [Informe T6](docs/evidencia/FASE0-20261110/T6-informe-20261113.txt). |
 | **Grafo de la orden** | Tareas, auditorías, grupos paralelos, memoria y replanificación con eventos del motor. | Eventos y renderizado probados; la captura T8 es sintética. [Informe](docs/evidencia/FASE0-20261110/T8-eventos-y-grafo.txt), [captura sintética](docs/evidencia/FASE0-20261110/T8-grafo-sintetico.png). |
 | **Paquete y diagnóstico** | Paquete instalable en el equipo de desarrollo y comando `doctor`. | Instalación y prueba de humo en el equipo de desarrollo; falta máquina limpia y publicación. [Informe T4](docs/evidencia/FASE0-20261110/T4-informe-20261113.txt). |
 | **Actualizador** | Avisar de versiones y aplicar al cerrar, con consentimiento. | Piezas probadas; sin actualización completa en vivo. No hay certificado de editor: toda actualización exige aceptar «sin firma verificable». [Informe T5](docs/evidencia/FASE0-20261110/T5-informe-20261113.txt). |
